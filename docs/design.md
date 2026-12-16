@@ -180,7 +180,7 @@ Source (每句柄一份)
 1. 校验句柄、层号、网格坐标；计算实际像素范围（边缘块宽高可能小于 `tile_width`）
 2. 查缓存，命中则拷出并返回
 3. 取瓦片字节区间（偏移 + 长度），边界校验针对文件大小
-4. 解码：按压缩类型分发（JPEG → libjpeg-turbo；Deflate/LZW → libtiff / zlib；HTJ2K → openjpeg 或 kakadu 替代；未压缩 → 直接视图）
+4. 解码：按压缩类型分发（JPEG → libjpeg-turbo；Deflate/LZW → libtiff / zlib；HTJ2K → openjpeg 或同等实现；未压缩 → 直接视图）
 5. 像素规整：通道序/位深/色彩空间统一到请求的 `IVP_FORMAT_*`，`stride` 按宿主给的值填充
 6. 写入输出缓冲（或共享区），按需插入缓存，更新统计
 
@@ -272,7 +272,7 @@ src/source.cpp/.h             容器探测、索引、句柄表
 src/tile_decoder.cpp/.h       单块解码与像素规整
 src/tile_cache.cpp/.h         LRU 缓存与统计
 src/thread_pool.cpp/.h        解码与预取线程池
-include/imagoloader/          插件内部接口（非契约）
+include/imageloader/          插件内部接口（非契约）
 third_party/image-plugin-sdk  SDK 子模块，pin 到 sdk-v1.1.0
 ```
 
