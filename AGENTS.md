@@ -1,0 +1,198 @@
+# AGENTS.md — imageloader 开发指引
+
+本文件面向在本仓库中工作的 AI/自动化代理与开发者。开始修改前先读本文件、`README.md` 与 `docs/design.md`；契约细节以 `docs/design.md` 为准。
+
+## 项目概览
+
+imageloader 是 ImageViewer 的**十亿像素级大图硬件加速解码与视口采样传输插件**：
+
+- 以进程外插件形式由 `ivplugin-host` 沙箱加载，只导出 `ivPluginGetApiV1`。
+- 负责容器探测、索引、硬件优先的分块解码、金字塔选层、视口采样缩放与共享内存输出。
+- 契约来自独立仓库 `image-plugin-sdk`；本仓库不复制 SDK 头文件或契约声明。
+- 与 `imagegl-plugin` 平级：加载器负责解码与几何采样，`imagegl-plugin` 负责显示增强，两者互不依赖。
+
+依赖方向：
+
+```text
+ImageViewer 宿主
+    -> ivplugin-host（沙箱）
+        -> imageloader_plugin.dll（本仓库）
+            -> image-plugin-sdk（C ABI，只读依赖）
+```
+
+不要反向依赖 `ImageViewer` 源码、`imagegl-plugin` 或宿主内部结构。
+
+## 当前状态（重要）
+
+**本仓库目前处于设计阶段，只有 `README.md` 与 `docs/design.md`，没有可编译代码、CMake 工程、测试或已检出的 SDK 子模块。**
+
+- 不要假设存在构建目录、已有 target 或测试套件，也不要虚构构建/测试通过。
+- 当前 `src/`、`res/`、`third_party/` 只是空占位目录，Git 不跟踪空目录。
+- 实现新功能前先确认用户是否要进入实现阶段；未明确要求时，优先保持「文档先行」。
+- 设计文档中的结构体、opcode、阶段划分均为草案；落地到 SDK/宿主前需要另行评审。
+
+## 目录速览
+
+当前实际内容：
+
+```text
+AGENTS.md               本文件
+README.md               能力边界、opcode 表、格式矩阵与路线图
+docs/design.md          契约、数据模型、解码/视口管线、安全与分期
+```
+
+按 `docs/design.md` 第 17 节规划、尚未实现的目录（仅作实现时参考）：
+
+```text
+src/loader_plugin_entry.cpp  ivPluginGetApiV1 + opcode 分发 + 版本校验
+src/source.cpp/.h            容器探测、索引与句柄表
+src/format_tiff.cpp/.h       BigTIFF/TIFF IFD/SubIFD 与 tile 索引
+src/format_jpeg2000.cpp/.h   JP2/J2K/JPH codestream/tile-part 索引
+src/format_jpegxl.cpp/.h     JPEG XL 容器/渐进与预处理策略
+src/format_isobmff.cpp/.h    AVIF/HEIF grid 与 alpha item 解析
+src/decoder_backend.h        解码后端接口、能力探测与选择
+src/decoder_cpu.cpp/.h       CPU 公共规整、未压缩/Deflate/LZW
+src/decoder_openjpeg.cpp/.h  JPEG 2000 CPU 后端
+src/decoder_openjph.cpp/.h   HTJ2K CPU 后端
+src/decoder_libjxl.cpp/.h    JPEG XL CPU 后端
+src/decoder_dav1d.cpp/.h     AV1 CPU 后端
+src/decoder_hevc.cpp/.h      HEVC CPU/系统后端（按许可策略可选）
+src/decoder_d3d11.cpp/.h     Windows D3D11 Video 硬件解码（基线）
+src/decoder_d3d12.cpp/.h     Windows D3D12 Video 硬件解码（增强，可选）
+src/decoder_nv.cpp/.h        NVDEC/NVJPEG 可选后端
+src/gpu_context.cpp/.h       GPU 设备、队列、staging/回读
+src/viewport_renderer.cpp/.h 选层、覆盖计算、GPU 采样/缩放、视口输出
+src/tile_cache.cpp/.h        GPU 纹理 LRU + CPU 瓦片缓存与统计
+src/thread_pool.cpp/.h       解码、预取与拷贝调度
+shaders/                     视口采样、缩放、YUV→RGB、格式转换
+include/imageloader/         插件内部接口（不是契约的一部分）
+third_party/image-plugin-sdk SDK 子模块（规划 pin 到 sdk-v1.1.0）
+```
+
+## 架构与契约约束
+
+### 运行模型
+
+- 导出符号只能是 `ivPluginGetApiV1`；不新增导出符号，不改 `IVP_PLUGIN_ABI_VERSION`。
+- 宿主缓冲只在单次调用期间有效；插件不得跨调用持有宿主内存。
+- 同一实例内调用可被串行化，瓦片并行必须由插件内部线程池提供。
+- 插件在沙箱内使用自己的无界面 GPU 设备，不依赖宿主或 `imagegl-plugin` 的图形上下文。
+- GPU 纹理不跨进程共享；硬件解码 surface 在插件内完成采样、合成与格式转换，最终视口一次性回读共享内存。
+
+### vendor opcode 与配置
+
+| opcode | 名称 | 用途 |
+| --- | --- | --- |
+| `0x10001` | `IVP_LOAD_PROBE` | 只读头/索引，返回层、瓦片、codec 描述 |
+| `0x10002` | `IVP_LOAD_OPEN` | 打开数据源，返回句柄与后端状态 |
+| `0x10003` | `IVP_LOAD_INFO` | 查询能力、硬件后端、统计与缓存 |
+| `0x10004` | `IVP_LOAD_READ_TILE` | 原始瓦片；测试/回退用，保留 |
+| `0x10005` | `IVP_LOAD_PREFETCH` | 预取提示，不返回像素 |
+| `0x10006` | `IVP_LOAD_CLOSE` | 释放句柄、GPU 资源与缓存 |
+| `0x10007` | `IVP_LOAD_READ_VIEW` | 选层、采样、缩放，返回单张目标尺寸视口图 |
+
+- vendor opcode 位于 `IVP_OP_VENDOR_BASE`（`0x10000`）之上，握手只置 `IVP_CAP_VENDOR`；具体能力由 `LOAD_INFO` 的 `contract_version` 与能力位描述。
+- 配置块走 `IVP_CONFIG_VENDOR_BASE + n`；`READ_VIEW` 使用 `IVP_CONFIG_VENDOR_BASE + 7`。
+- `contract_version` 本方案为 2；只追加字段与 opcode，不重定义已发布的编号。
+- 所有结构体为 POD、固定宽度整数、首字段 `struct_size`、只追加字段。
+- 路径不上 config：路径以 `IVP_ROLE_INPUT` 缓冲传入，UTF-8，`desc.size` 不含结尾 `\0`。
+
+### 解码与视口管线红线
+
+- `PROBE` 只读文件头/索引：禁止解码像素、禁止初始化 GPU。
+- `OPEN` 延迟初始化解码后端；不要预读整个文件或一次性解析全部瓦片表。
+- 正常查看走 `READ_VIEW`，不要用宿主传输源分辨率瓦片再缩放的旧模式。
+- 硬件路径逐块可判定、逐块可回退 CPU；运行期探测能力，不按 codec 名称静态假定。
+- `READ_VIEW` 输出必须正好是目标尺寸视口像素；边缘瓦片按真实宽高，不补黑边。
+- 不静默整幅解码无原生随机访问的大图；超预算用 `APPROXIMATE` / `NEEDS_PRETILE` 明确回报。
+- 插件不写盘、不向宿主暴露文件句柄；当前不持久化自建金字塔。
+- 不可信输入：偏移/长度做 64 位溢出与边界检查，网格/像素数/预算有上限，解码 surface 有界，禁止无上限重试或排队。
+
+### 格式与后端要点
+
+- Windows 首版：D3D11 Video 为基线、D3D12 Video 为增强、可选 NVDEC/NVJPEG；JPEG baseline 是主硬件路径。
+- BigTIFF：解析 IFD/SubIFD、tile 偏移/长度、Predictor、PlanarConfiguration、JPEGTables；tile 是原生随机访问单位。
+- JPEG 2000 / HTJ2K：JP2/J2K/JPH 解析 + codestream tile/resolution level；CPU 用 OpenJPEG / OpenJPH，按 decode area + resolution factor 局部解码。
+- JPEG XL：libjxl 公共 API 是顺序解码，无通用精确 ROI；用 preview/DC/渐进出图，预算内整帧缓存/内存金字塔，超预算需预处理；group-selective 列为 v0.5 评估。
+- AVIF/HEIF：ISOBMFF 解析 `meta`/`iloc`/`iref`/`iprp`；只有 grid 的 cell 是独立可随机访问帧；非 grid 整帧受限。HEVC CPU 依赖与专利策略未定，需单独评审。
+- 第三方解码库按阶段用 CMake 选项启用；未启用格式要明确回报不支持，不留半链接状态。
+
+## 代码约定（进入实现阶段后适用）
+
+沿用 ImageViewer 的 C++ 风格，除非 `docs/design.md` 已有更具体规定：
+
+- C++17、CMake ≥ 3.16；MSVC 全局静态 CRT `/MT`（Release）/`/MTd`（Debug），不要按 target 覆盖 `CMAKE_MSVC_RUNTIME_LIBRARY`；全局 `/utf-8`、`/W3`。
+- 命名空间、类型、函数 PascalCase；变量 camelCase；缩写词全大写（`YUV`/`RGB`/`GPU`/`SDK`）。
+- 类/结构体私有成员 `camelCase_`（尾下划线，不用 `m_`）；聚合结构体公开成员纯 camelCase。
+- 编译期/静态常量 `kPascalCase`；全局变量 `g_` 前缀；宏 SCREAMING_SNAKE。
+- C ABI 的类型/枚举/字段使用 SDK 与设计文档规定的 `Ivp*` / `IVP_*` 命名，不要改 SDK 类型名或字段布局。
+- 头文件 include guard 与文件名一致；头文件内禁止 `using namespace std;`。
+- 源码与文档统一 UTF-8；注释解释「为什么」而不是复述代码。
+- 禁止修改第三方代码或子模块；`third_party/image-plugin-sdk` 只包含 SDK `include/`，不复制、不改写契约头。
+- 错误文本需可定位到句柄/层/块/`view_id`，长度受 `IVP_MAX_ERROR_TEXT`（256 B）限制，不泄漏密钥或本地路径。
+- 不写死性能/硬件支持结论；以运行期能力探测和实测为准。
+
+## 构建与验证
+
+### 当前阶段（文档）
+
+当前没有构建系统与测试；不要运行或声称通过不存在的 target。
+
+文档改动后的最低验证：
+
+```bash
+git -C imageloader diff --check
+git -C imageloader status --short
+git -C imageloader diff --stat
+```
+
+确认只改本仓库、未夹带生成物、未修改其他仓库/子模块、表格与代码块完整。
+
+### 实现阶段（规划）
+
+实现时再按实际 CMake 目标补充构建命令；遵循设计约束：
+
+- SDK 子模块未检出时在 configure 阶段 `FATAL_ERROR` 提示 `git submodule update --init --recursive`，不要留到链接期。
+- Windows 首版可选启用 D3D11/D3D12 后端；未启用或非 Windows 平台可编译 CPU 路径与空后端桩。
+- 新增/修改解码与视口逻辑要有对应测试或基准：32K×32K 随机视口与 `READ_TILE` 对齐参考解码；4K 视口仅含目标尺寸像素；边缘/越界/旋转正确；硬件/CPU 容差一致；强制硬件失败可回退；内存/显存不超预算。
+- 第三方库启用后补齐 LICENSE/专利说明；HEVC 依赖在 v0.4 前完成许可确认。
+
+## 常见陷阱
+
+- **不要越界修改其他仓库**：只改 `imageloader`；不要改 `image-plugin-sdk`、`imagegl-plugin`、`ImageViewer`、`ivplugin-host`、`ivplugin-client`。需要契约变更时先在 `docs/design.md` 写清并标注待评审。
+- 不要把 SDK 头文件复制进本仓库；不要把新增功能塞回标准 opcode（`FORMAT_CONVERT` 等）或新增导出符号。
+- 不要把路径放进 config，也不要让结构体含指针/变长数组。
+- 不要在 `PROBE` 阶段解码像素或初始化 GPU；不要让 `OPEN` 解析整个文件。
+- 不要把 `READ_VIEW` 实现成「返回源分辨率瓦片交给宿主缩放」，也不要每帧重新整幅解码 JXL/非 grid AVIF。
+- 不要把 JPEG XL 的 preview/DC 当成精确随机访问；不要把 HEIF 单帧当成可切 tile。
+- 不要无界分配 GPU surface/staging、不要静默吞掉硬件回退；设备丢失要降级并记录诊断。
+- 不要提交构建目录、缓存、日志、`out/`、`.vs/` 等生成物。
+- 不要在未实测时宣称达到性能目标或硬件覆盖范围。
+- 只改文档时同步检查 `README.md` 与 `docs/design.md` 的表述一致，避免矩阵、路线图与分期互相矛盾。
+
+## 提交与协作
+
+- **仅在用户明确要求时提交/推送**；提交前检查 `git status`、`git diff`、`git log --oneline -10`。
+- 与 ImageViewer 仓库一致，提交固定使用作者 `starsgreen <starsgreen@sina.com>`，不要改全局 git 配置：
+  ```bash
+  git -C imageloader -c user.name=starsgreen -c user.email=starsgreen@sina.com commit -m "<message>"
+  ```
+- 提交信息用 Conventional Commits，英文短句，scope 可用模块名，例如：
+  - `docs: expand hardware decoding, viewport, and format schemes`
+  - `feat(tiff): index SubIFD pyramid levels for tiled BigTIFF`
+  - `fix(viewport): keep hardware fallback per tile`
+- 一次提交聚焦一件事；不要夹带无关格式化、生成物或子模块指针变更。
+- 新写的方案/说明文档默认留在本地工作区；未经用户明确指令，不要推送到远端（与代码强相关的同步更新除外）。
+
+## 关键文件索引
+
+- 当前能力与 opcode 总览：`README.md`
+- 契约与结构体草案：`docs/design.md` 第 4 节
+- 探测/打开与降级：`docs/design.md` 第 6 节
+- 解码后端与硬件范围：`docs/design.md` 第 7 节
+- 视口采样管线：`docs/design.md` 第 8 节
+- 缓存/预算/线程/错误/安全：`docs/design.md` 第 9–12 节
+- 格式解码方案：`docs/design.md` 第 13 节
+- 性能目标、待定项、分期与目录：`docs/design.md` 第 14–17 节
+- 参考实现/宿主集成约定（只读参考，勿修改）：`../ImageViewer/AGENTS.md`
+- 同构插件仓库（只读参考，勿修改）：`../imagegl-plugin`
