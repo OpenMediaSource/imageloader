@@ -1,0 +1,96 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(imageloader-plugin VERSION 0.1.0 LANGUAGES C CXX)
+
+# Out-of-process big-image loading plugin for ImageViewer, released from this
+# repository alone. image-plugin-sdk is a git submodule (see .gitmodules) and is
+# the single declaration site for the plugin ABI, so this repository implements
+# the contract instead of carrying a copy of it.
+#
+# The skeleton is deliberately contract-first: the entry point answers the
+# handshake, advertises IVP_CAP_VENDOR and routes the vendor opcodes of
+# docs/design.md section 4.2 to a session object whose operations report
+# IVP_STATUS_UNSUPPORTED until they are implemented. No decoder, GPU context or
+# license gate is linked yet.
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(UNIX)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
+if(MSVC)
+    # Match ImageViewer's static CRT so the plugin can be dropped into the
+    # portable app without an app-local MSVCP/VCRUNTIME DLL.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY
+        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/utf-8 /W3)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+endif()
+
+if(APPLE)
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING
+            "Minimum macOS version for ImageLoader plugin builds" FORCE)
+    endif()
+endif()
+
+# --- Third-party submodules ---
+# A submodule that was never fetched leaves an empty directory behind, and the
+# failure would surface later as a missing header; check a marker file and name
+# the command that fixes it.
+set(IMAGELOADER_THIRD_PARTY ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+
+macro(imageloader_require_submodule name marker)
+    if(NOT EXISTS "${IMAGELOADER_THIRD_PARTY}/${name}/${marker}")
+        message(FATAL_ERROR
+            "third_party/${name} is empty: it is a git submodule that was not checked out.\n"
+            "Run: git submodule update --init --recursive")
+    endif()
+endmacro()
+
+# --- image-plugin-sdk ---
+# Header-only INTERFACE target; adding it as a subdirectory is what puts
+# <imageplugin/...> on the include path for every target below.
+imageloader_require_submodule(image-plugin-sdk include/imageplugin/plugin.h)
+add_subdirectory(${IMAGELOADER_THIRD_PARTY}/image-plugin-sdk
+    ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk EXCLUDE_FROM_ALL)
+
+# --- Plugin shared library ---
+# GLOB is intentional here: the skeleton grows one source per decoder/format
+# stage (see docs/design.md section 17) and CONFIGURE_DEPENDS keeps the build
+# graph honest without editing this file for every new .cpp.
+file(GLOB IMAGELOADER_SRC CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c
+)
+
+add_library(imageloader_plugin SHARED ${IMAGELOADER_SRC})
+target_compile_definitions(imageloader_plugin PRIVATE IVP_PLUGIN_BUILD)
+target_include_directories(imageloader_plugin PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(imageloader_plugin PRIVATE ImagePluginSdk)
+
+set_target_properties(imageloader_plugin PROPERTIES OUTPUT_NAME "imageloader_plugin")
+
+# --- Headless unit tests ----------------------------------------------------
+# Off by default, like imagegl-plugin: CI builds the plugin binary only. The
+# contract test needs neither a GPU nor a source file, which is the point of
+# keeping it separate - it pins the opcode numbering the host will call.
+option(IMAGELOADER_BUILD_TESTS "Build headless unit tests" OFF)
+if(IMAGELOADER_BUILD_TESTS)
+    enable_testing()
+    add_executable(imageloader_contract_test
+        tests/contract_test.cpp
+        src/loader_contract_names.cpp)
+    target_include_directories(imageloader_contract_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(imageloader_contract_test PRIVATE ImagePluginSdk)
+    add_test(NAME imageloader_contract_test COMMAND imageloader_contract_test)
+endif()

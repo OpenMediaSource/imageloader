@@ -1,0 +1,14 @@
+# Build trees (build/, build-win-x64/, build-linux-arm64/, ...) and the
+# standalone signing CLI output directory used by the sibling plugin repos.
+build/
+build-*/
+out/
+dist/
+*.user
+
+# Signed licenses and any copy of a private key must never be committed; the
+# signing key for the plugin family lives in the private vault repo
+# OpenMediaSource/license-officer.
+licchk.key
+*.lic
+.license-sign/

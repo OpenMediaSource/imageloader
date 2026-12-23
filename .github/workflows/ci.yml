@@ -1,0 +1,95 @@
+# Pull-request / push gate: compile the plugin shared library and run the
+# headless contract test. This is a build gate only; plugin loading, decoding
+# and the viewport pipeline are not exercised here (they need real sources and a
+# GPU sandbox).
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+    tags-ignore: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+
+jobs:
+  windows:
+    name: Windows / ${{ matrix.arch }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Only the x64 build can run the contract test binary on this runner.
+      - name: Build
+        shell: cmd
+        run: scripts\build_windows.cmd -Arch ${{ matrix.arch }} ${{ matrix.arch == 'x64' && '-Tests' || '' }}
+
+  linux:
+    name: Linux / ${{ matrix.arch }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install cross toolchain (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-aarch64-linux-gnu
+
+      - name: Configure
+        run: |
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            cmake -S . -B build-linux-arm64 -DIMAGELOADER_BUILD_TESTS=ON \
+              -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake
+          else
+            cmake -S . -B build-linux-x64 -DIMAGELOADER_BUILD_TESTS=ON
+          fi
+
+      - name: Build
+        run: cmake --build build-linux-${{ matrix.arch }} --config Release --parallel
+
+      - name: Contract test (native only)
+        if: matrix.arch == 'x64'
+        run: ./build-linux-x64/imageloader_contract_test
+
+  macos:
+    name: macOS / ${{ matrix.arch }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -S . -B build-macos-${{ matrix.arch }} -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DIMAGELOADER_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build-macos-${{ matrix.arch }} --config Release --parallel
+
+      - name: Contract test
+        run: ./build-macos-${{ matrix.arch }}/imageloader_contract_test

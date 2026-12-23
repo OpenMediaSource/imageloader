@@ -23,27 +23,37 @@ ImageViewer 宿主
 
 ## 当前状态（重要）
 
-**本仓库目前处于设计阶段，只有 `README.md` 与 `docs/design.md`，没有可编译代码、CMake 工程、测试或已检出的 SDK 子模块。**
+**契约骨架已落地，解码未实现。** 仓库现在可编译：CMake 工程、SDK 子模块（pin `sdk-v1.2.0`）、插件入口与七个 vendor opcode 的分发骨架都在 `src/` 下，`scripts\build_windows.cmd -Arch x64 -Tests` 能产出 `imageloader_plugin.dll` 并跑通 `imageloader_contract_test`。
 
-- 不要假设存在构建目录、已有 target 或测试套件，也不要虚构构建/测试通过。
-- 当前 `src/`、`res/`、`third_party/` 只是空占位目录，Git 不跟踪空目录。
-- 实现新功能前先确认用户是否要进入实现阶段；未明确要求时，优先保持「文档先行」。
-- 设计文档中的结构体、opcode、阶段划分均为草案；落地到 SDK/宿主前需要另行评审。
+- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 均已路由到 `Session`，当前统一返回 `IVP_STATUS_UNSUPPORTED` 并在 `error_text` 说明“契约已定义、本构建未实现”。
+- 句柄表（`OPEN` 分配、`CLOSE` 释放）与取消记录已就位；解码器、瓦片缓存、视口管线从 `Session` 的对应成员函数接入，不要把 opcode 分支加回入口文件。
+- 尚未实现：容器探测、任何解码器、GPU 上下文、视口采样、缓存、线程池与预取。
+- 设计文档中的契约结构体（`docs/design.md` 4.3）仍只在文档里；落地到代码时同步更新 `include/imageloader/loader_contract.h` 并补契约测试。
+- 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）。
 
 ## 目录速览
 
 当前实际内容：
 
 ```text
-AGENTS.md               本文件
-README.md               能力边界、opcode 表、格式矩阵与路线图
-docs/design.md          契约、数据模型、解码/视口管线、安全与分期
+AGENTS.md                        本文件
+README.md                        能力边界、opcode 表、格式矩阵、构建与路线图
+docs/design.md                   契约、数据模型、解码/视口管线、安全与分期
+CMakeLists.txt                   插件库 imageloader_plugin + 契约测试
+include/imageloader/loader_contract.h  vendor opcode / config kind / 契约版本 / 能力位
+src/loader_plugin_entry.cpp      ivPluginGetApiV1 + 握手 + opcode 路由
+src/loader_session.h/.cpp        实例、句柄表、七个操作的接入点
+src/loader_contract_names.h/.cpp opcode/config 名称（error_text 与测试共用）
+tests/contract_test.cpp          opcode 编号与契约版本一致性（headless）
+cmake/aarch64-linux-gnu.cmake    Linux arm64 交叉工具链
+scripts/build_windows.cmd        Visual Studio 2022 本地构建
+.github/workflows/ci.yml         三平台编译门禁 + 契约测试
+third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.2.0）
 ```
 
-按 `docs/design.md` 第 17 节规划、尚未实现的目录（仅作实现时参考）：
+按 `docs/design.md` 第 17 节规划、尚未实现的源文件（实现时加入 `src/`，`CONFIGURE_DEPENDS` glob 会自动收进构建）：
 
 ```text
-src/loader_plugin_entry.cpp  ivPluginGetApiV1 + opcode 分发 + 版本校验
 src/source.cpp/.h            容器探测、索引与句柄表
 src/format_tiff.cpp/.h       BigTIFF/TIFF IFD/SubIFD 与 tile 索引
 src/format_jpeg2000.cpp/.h   JP2/J2K/JPH codestream/tile-part 索引
@@ -64,8 +74,6 @@ src/viewport_renderer.cpp/.h 选层、覆盖计算、GPU 采样/缩放、视口�
 src/tile_cache.cpp/.h        GPU 纹理 LRU + CPU 瓦片缓存与统计
 src/thread_pool.cpp/.h       解码、预取与拷贝调度
 shaders/                     视口采样、缩放、YUV→RGB、格式转换
-include/imageloader/         插件内部接口（不是契约的一部分）
-third_party/image-plugin-sdk SDK 子模块（规划 pin 到 sdk-v1.1.0）
 ```
 
 ## 架构与契约约束
@@ -133,11 +141,21 @@ third_party/image-plugin-sdk SDK 子模块（规划 pin 到 sdk-v1.1.0）
 
 ## 构建与验证
 
-### 当前阶段（文档）
+### 当前阶段（契约骨架）
 
-当前没有构建系统与测试；不要运行或声称通过不存在的 target。
+```powershell
+# 配置 + 构建 + 契约测试（Windows）
+scripts\build_windows.cmd -Arch x64 -Tests
 
-文档改动后的最低验证：
+# 或手动
+cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64 -DIMAGELOADER_BUILD_TESTS=ON
+cmake --build build-win-x64 --config Release --parallel
+.\build-win-x64\Release\imageloader_contract_test.exe
+```
+
+通过标准：产出 `imageloader_plugin.dll`、导出表只有 `ivPluginGetApiV1`、契约测试打印 `imageloader contract test: OK`。
+
+改动后同时确认只动本仓库、未夹带生成物：
 
 ```bash
 git -C imageloader diff --check
@@ -145,16 +163,15 @@ git -C imageloader status --short
 git -C imageloader diff --stat
 ```
 
-确认只改本仓库、未夹带生成物、未修改其他仓库/子模块、表格与代码块完整。
+### 实现阶段（后续）
 
-### 实现阶段（规划）
+遵循设计约束：
 
-实现时再按实际 CMake 目标补充构建命令；遵循设计约束：
-
-- SDK 子模块未检出时在 configure 阶段 `FATAL_ERROR` 提示 `git submodule update --init --recursive`，不要留到链接期。
+- SDK 子模块未检出时在 configure 阶段 `FATAL_ERROR` 提示 `git submodule update --init --recursive`，不要留到链接期（已实现）。
 - Windows 首版可选启用 D3D11/D3D12 后端；未启用或非 Windows 平台可编译 CPU 路径与空后端桩。
 - 新增/修改解码与视口逻辑要有对应测试或基准：32K×32K 随机视口与 `READ_TILE` 对齐参考解码；4K 视口仅含目标尺寸像素；边缘/越界/旋转正确；硬件/CPU 容差一致；强制硬件失败可回退；内存/显存不超预算。
 - 第三方库启用后补齐 LICENSE/专利说明；HEVC 依赖在 v0.4 前完成许可确认。
+- 许可门禁策略尚未拍板；落地前不要照抄 imagegl-plugin 的 licchk 流程。
 
 ## 常见陷阱
 
