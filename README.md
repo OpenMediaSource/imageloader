@@ -1,8 +1,8 @@
 # ImageLoaderPlugin
 
-ImageViewer 的**十亿像素级大图加载与解码插件**。它以**进程外插件**的形式工作：宿主在独立沙箱进程中加载 `imageloader_plugin.dll`，完成 `HELLO` 握手后按视口逐块请求瓦片（tile），插件负责容器探测、金字塔索引、分块解码与瓦片缓存。
+ImageViewer 的**十亿像素级大图硬件加速解码与视口采样传输插件**。它以**进程外插件**的形式工作：宿主在独立沙箱进程中加载 `imageloader_plugin.dll`，完成 `HELLO` 握手后按视口请求图像；插件负责容器探测、金字塔索引、硬件优先的分块解码、视口选层采样与缩放，并只把目标显示尺寸的视口像素传回宿主。
 
-插件实现 [ImagePluginSDK](https://github.com/OpenMediaSource/image-plugin-sdk) 定义的契约，不是自己的一套私有接口；本仓库不携带任何契约声明的副本，只按 SDK 的 `include/` 编译。与 `imagegl-plugin`（GPU 算子）同构：独立仓库、独立 pin 的 SDK 子模块、由 `ivplugin-host` 沙箱加载、只导出 `ivPluginGetApiV1` 一个符号。
+插件实现 [ImagePluginSDK](https://github.com/OpenMediaSource/image-plugin-sdk) 定义的契约，不是自己的一套私有接口；本仓库不携带任何契约声明的副本，只按 SDK 的 `include/` 编译。与 `imagegl-plugin`（GPU 增强算子）同构：独立仓库、独立 pin 的 SDK 子模块、由 `ivplugin-host` 沙箱加载、只导出 `ivPluginGetApiV1` 一个符号。
 
 ## 要解决的问题
 
@@ -15,65 +15,123 @@ ImageViewer 的**十亿像素级大图加载与解码插件**。它以**进程�
 | 32768 × 32768 | 10.7 亿 | 4.29 GB | 整幅解码不可行 |
 | 100000 × 100000 | 100 亿 | 40 GB | 必须换模型 |
 
-十亿像素的关键不是「解码更快」，而是**不解码用不到的部分**：显示 4K 视口只需要约 800 万像素，数据量与整幅相差三个数量级。因此插件以「数据源 + 金字塔 + 瓦片」为一等公民，解码按块发生、结果按块缓存、跨进程按块传输。
+十亿像素的关键不是「解码更快」，而是**不解码用不到的部分，也不传输用不到的像素**：
+
+- 概览时只从合适的金字塔层取视口覆盖的瓦片，在插件内采样缩放成 4K 视口（约 800 万像素、RGBA8 约 33 MB），与整幅相差三个数量级。
+- 放大时只采样当前视口对应的源像素，不读取整个高分辨率层；需要 1:1 像素时可交给宿主或 `imagegl-plugin` 再做显示放大/增强。
+- 对常见分块格式优先走硬件解码（Windows 首版 D3D11/D3D12 Video，JPEG baseline），不可用时逐块自动回退 CPU。
+
+因此插件以「数据源 + 金字塔 + 瓦片 + 解码后端 + 视口渲染」为一等公民：解码按块发生、纹理按块缓存、视口按显示尺寸输出。
 
 ## 能力边界
 
 负责：
 
-- 容器探测：只读文件头与索引，给出层数、每层尺寸、瓦片网格、压缩方式，不解码像素
+- 容器探测：只读文件头与索引，给出层数、每层尺寸、瓦片网格、codec/profile，不解码像素
 - 数据源打开与索引：按需解析 IFD / 目录，建立瓦片偏移表，不整幅读入
-- 单块解码：一次请求一块（含边缘不整块），输出规整到 `IVP_FORMAT_*`
-- 瓦片缓存：进程内 LRU，按字节计预算，命中不走解码
-- 传输优化：支持 `IVP_BUFFER_FLAG_QUERY_SIZE` 两段式分配与大瓦片共享内存零拷贝
-- 并行与取消：多瓦片并行解码，响应 `IvpPluginApi::cancel`
+- 硬件优先解码：按 codec/profile/尺寸选择硬件固定功能、GPU Compute 或 CPU 后端；单块失败自动回退，Windows 首版支持 D3D11/D3D12 Video（JPEG baseline），可选 NVDEC/NVJPEG
+- 视口采样与缩放：`READ_VIEW` 根据源视口与目标显示尺寸选择金字塔层、计算覆盖瓦片与滤波边缘、在 GPU 内采样/缩放/转换色彩与格式，只返回一张目标尺寸视口图
+- 放大视口采样：缩放比 > 1 时只取当前视口源像素；支持 `NATIVE_CROP` 返回 1:1 像素，便于宿主或 `imagegl-plugin` 做显示放大或超分
+- 瓦片缓存：GPU 解码纹理 LRU 与 CPU 回读/瓦片 LRU，分别按显存与内存预算计费，命中不走解码
+- 传输优化：支持 `IVP_BUFFER_FLAG_QUERY_SIZE` 两段式分配、大输出共享内存零拷贝
+- 并行、预取与取消：多瓦片并行解码、视口方向预取、`IvpPluginApi::cancel` 与 `view_id` 代次取消；GPU 设备丢失可降级 CPU
 
 不负责：
 
-- 显示、缩放交互、视口裁剪（ImageViewer App 侧）
-- GPU 算子、色调映射、格式转换等逐像素处理（`imagegl-plugin`）
+- UI 手势、窗口管理、显示合成（ImageViewer App 侧）
+- 超分、降噪、锐化、色调映射等增强算子（`imagegl-plugin`）
 - 普通小图格式的日常读写（`ImageViewLib` 的 `ImRead` / `ImWrite` 已覆盖）
 
 ## 契约落位
 
-SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换」，没有「按坐标取一块已解码像素」的语义；用 `IVP_OP_SCALE` 一类去承载加载会把缓冲约定搅混。加载能力因此放在 **vendor 空间**，不新增导出符号、不改 `IVP_PLUGIN_ABI_VERSION`：
+SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换」，没有「按坐标从数据源取一块」或「按视口采样合成」的语义；用 `IVP_OP_SCALE` 一类去承载加载会把缓冲约定搅混。加载能力因此放在 **vendor 空间**，不新增导出符号、不改 `IVP_PLUGIN_ABI_VERSION`：
 
 | opcode | 名称 | 作用 | buffer 约定 |
 | --- | --- | --- | --- |
-| `IVP_OP_VENDOR_BASE + 1` | `IVP_LOAD_PROBE` | 只读头部/索引，返回层与瓦片描述 | `[0]` 输出：描述结构 |
-| `+ 2` | `IVP_LOAD_OPEN` | 打开数据源，返回实例内句柄 | `[0]` 输出：句柄 |
-| `+ 3` | `IVP_LOAD_INFO` | 查询某层/某瓦片的元信息 | `[0]` 输出：描述结构 |
-| `+ 4` | `IVP_LOAD_READ_TILE` | 解码一块瓦片 | `[0]` 输出：像素（可 `QUERY_SIZE`）|
+| `IVP_OP_VENDOR_BASE + 1` | `IVP_LOAD_PROBE` | 只读头部/索引，返回层、瓦片与 codec 描述 | `[0]` 输出：描述结构 |
+| `+ 2` | `IVP_LOAD_OPEN` | 打开数据源，返回实例内句柄与后端状态 | `[0]` 输出：描述结构 |
+| `+ 3` | `IVP_LOAD_INFO` | 查询句柄能力、硬件后端、统计与缓存状态 | `[0]` 输出：描述结构 |
+| `+ 4` | `IVP_LOAD_READ_TILE` | 解码一块原始瓦片（测试/回退用） | `[0]` 输出：像素（可 `QUERY_SIZE`）|
 | `+ 5` | `IVP_LOAD_PREFETCH` | 预取提示，不返回像素 | 无 |
-| `+ 6` | `IVP_LOAD_CLOSE` | 释放句柄 | 无 |
+| `+ 6` | `IVP_LOAD_CLOSE` | 释放句柄、GPU 资源与缓存 | 无 |
+| `+ 7` | `IVP_LOAD_READ_VIEW` | 选层、采样、缩放并返回单张目标尺寸视口图 | config 请求；`[0]` 像素，`[1]` 可选元数据 |
 
-要点：`IVP_CAP_BIT(op)` 是 `1u << (op - 1)`，vendor opcode 落在 `0x10000` 之后无法用该宏表达能力位，所以握手时只置 `IVP_CAP_VENDOR`，具体支持的 vendor op 由 `IVP_LOAD_INFO` 的版本字段回报。配置块走 `IVP_CONFIG_VENDOR_BASE + n`，结构体全部 POD 且带 `struct_size`，字段只追加。
+要点：
 
-细节（每个 op 的 config 与输出布局、句柄表、缓存与线程模型、格式支持矩阵、性能目标、开放问题）见 [`docs/design.md`](docs/design.md)。
+- `IVP_CAP_BIT(op)` 是 `1u << (op - 1)`，vendor opcode 落在 `0x10000` 之后无法用该宏表达能力位，所以握手时只置 `IVP_CAP_VENDOR`，具体支持的 vendor op 由 `IVP_LOAD_INFO` 的 `contract_version` 与能力位回报。
+- 配置块走 `IVP_CONFIG_VENDOR_BASE + n`，结构体全部 POD 且带 `struct_size`，字段只追加。`READ_VIEW` 使用 `IVP_CONFIG_VENDOR_BASE + 7`，`contract_version` 由 1 升到 2。
+- `READ_VIEW` 请求携带源图视口、目标显示尺寸、旋转/翻转、滤波与质量档、输出格式、`view_id` 等；输出为最终显示尺寸像素，推荐走 shared arena，元数据回报实际层、是否部分结果/硬件回退/放大裁剪等。
+- `READ_TILE` 保留为底层原始瓦片接口，正常查看使用 `READ_VIEW`，避免宿主传输源分辨率瓦片后再缩放。
+
+## 硬件解码与格式
+
+Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU：
+
+| 格式/codec | 解码路径 | 随机访问与大图策略 | 阶段 |
+| --- | --- | --- | --- |
+| 未压缩 / Deflate / LZW / PackBits | 直接视图、libdeflate/zlib、libtiff | BigTIFF 按 tile 直接访问 | v0.1 / v0.2 |
+| JPEG baseline | D3D11/D3D12 Video；可选 NVJPEG/NVDEC；libjpeg-turbo 兜底 | BigTIFF tile；受 surface/profile 上限约束 | v0.2 |
+| JPEG progressive | CPU libjpeg-turbo | BigTIFF tile | v0.2 |
+| JPEG 2000 / HTJ2K | CPU OpenJPEG / OpenJPH | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
+| JPEG XL | CPU libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
+| AVIF/HEIF grid | dav1d（AV1）/ HEVC CPU（按许可）+ 可选 D3D 硬件 | 每个 grid cell 是独立帧，按 cell 解码与合成 | v0.4 |
+| AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存、`thmb` 预览；超预算返回 `NEEDS_PRETILE` | v0.4 |
+| JPEG / PNG / WebP | CPU | 无原生分块，受限降级（见设计文档 6.3） | 降级路径 |
+
+BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG 2000 按 decode area + resolution factor 只解视口相关 tile。JPEG XL 与非 grid AVIF/HEIF 没有可用的通用 ROI：插件不会每帧静默整帧解码，超预算时用 `APPROXIMATE`（DRAFT）或 `NEEDS_PRETILE`（NORMAL/HIGH）明确回报；group-selective 与离线预瓦片列在 v0.5 评估。HEVC 解码库与专利许可需在 v0.4 前单独确认。
+
+硬件解码得到的 GPU surface（NV12/P010/YUV 等）在插件 GPU shader 内完成色彩/格式转换、视口采样与合成；只对最终视口做一次回读并写入共享内存。GPU 纹理不跨进程共享，跨进程只传最终视口图像。
+
+## 视口查看体验
+
+- **缩小时**：选择满足目标分辨率的最小金字塔层，只解码视口覆盖的瓦片；插件内做抗混叠采样后按目标尺寸传输，避免下载高分辨率瓦片。
+- **放大时**：主层取 level 0，只采样当前视口源像素；默认可上采样到显示尺寸，或用 `NATIVE_CROP` 返回 1:1 源像素交给宿主/`imagegl-plugin` 放大与增强。
+- **平移/缩放交互**：手势中可先用 `DRAFT` 低层/轻量采样快速出图，稳定后细化；`view_id` 递增取消过期请求，保留已解码瓦片，预取相邻瓦片与下一层。
+- **无金字塔输入**：`DRAFT` 有界稀疏采样；`NORMAL/HIGH` 在预算内全量覆盖，否则明确提示需要金字塔，不静默整幅解码。
+
+细节（`READ_VIEW` 结构体与枚举、选层与采样管线、BigTIFF/JPEG 2000/JPEG XL/AVIF/HEIF 解码方案、硬件后端矩阵与回退、缓存/显存预算、线程与取消、错误与安全、性能目标、开放问题与分期）见 [`docs/design.md`](docs/design.md)。
 
 ## 状态
 
-**设计阶段。** 本仓库当前只有 README 与设计文档，没有可编译代码；契约扩展的结论也尚未反馈到 SDK 与宿主侧。
+**设计阶段。** 本仓库当前只有 README 与设计文档，没有可编译代码；契约扩展（含 `READ_VIEW`）目前只在本仓库文档中定义，尚未反馈到 SDK 与宿主侧。
 
 ## 路线图
 
 | 版本 | 内容 |
 | --- | --- |
-| v0.1 | `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `CLOSE`；BigTIFF（tiled）单线程同步解码，无缓存 |
-| v0.2 | 瓦片 LRU 缓存、`QUERY_SIZE` 两段式输出、共享内存传输、多线程并行 tile |
-| v0.3 | 金字塔生成与持久化（stripped TIFF、单块 JPEG/PNG 转瓦片金字塔）；SVS / DICOM WSI |
-| v0.4 | 异步预取队列、更多容器（JPEG XL / HEIF 分块）、统计与调优参数 |
+| v0.1 | 契约 v2：`PROBE` / `OPEN` / `INFO` / `READ_TILE` / `READ_VIEW` / `PREFETCH` / `CLOSE`；BigTIFF（tiled）；CPU 单线程解码与视口采样；共享内存输出；无缓存 |
+| v0.2 | Windows 硬件解码（D3D11 基线 / D3D12 增强，JPEG baseline；可选 NVDEC/NVJPEG）；GPU 视口合成与采样；GPU 纹理缓存 + CPU 缓存；`QUERY_SIZE`；多线程、预取与取消；CPU 回退 |
+| v0.3 | LOD 选层与相邻层混合、渐进细化、`NATIVE_CROP`；stripped TIFF 金字塔；SVS / OME-TIFF / DICOM WSI；JP2/J2K/JPH 与内嵌 J2K/HTJ2K CPU 解码 |
+| v0.4 | AVIF/HEIF grid 与非 grid 预算内路径；JPEG XL 整帧/预览与预算内金字塔；JPEG-LS；J2K/HTJ2K GPU Compute 评估；统计与调优 |
+| v0.5 | JPEG XL group-selective 验证、预瓦片持久化/离线预处理工具、AVIF/HEIF 自动金字塔、更多 codec |
 
 ## 目录规划
 
 ```text
 docs/design.md          设计文档（当前唯一的实质内容）
-src/                    插件入口与瓦片管线（待实现）
+src/                    插件入口、解码后端与视口管线（待实现）
   loader_plugin_entry.cpp  ivPluginGetApiV1 + vendor op 分发
-  source.cpp             容器探测、索引与句柄表
-  tile_decoder.cpp       单块解码与像素规整
-  tile_cache.cpp         LRU 缓存
-include/imageloader/    插件内部接口（不是契约的一部分）
+  source.cpp              容器探测、索引与句柄表
+  format_tiff.cpp         BigTIFF/TIFF IFD/SubIFD 与 tile 索引
+  format_jpeg2000.cpp     JP2/J2K/JPH codestream 与 tile-part 索引
+  format_jpegxl.cpp       JPEG XL 容器/渐进与预处理策略
+  format_isobmff.cpp      AVIF/HEIF grid 与 alpha item 解析
+  decoder_backend.h       解码后端接口、能力探测与选择
+  decoder_cpu.cpp         CPU 公共规整、未压缩/Deflate/LZW
+  decoder_openjpeg.cpp    JPEG 2000 CPU 解码
+  decoder_openjph.cpp     HTJ2K CPU 解码
+  decoder_libjxl.cpp      JPEG XL CPU 解码
+  decoder_dav1d.cpp       AV1 CPU 解码
+  decoder_hevc.cpp        HEVC CPU/系统后端（按许可策略可选）
+  decoder_d3d11.cpp       Windows D3D11 Video 硬件解码（基线）
+  decoder_d3d12.cpp       Windows D3D12 Video 硬件解码（增强，可选）
+  decoder_nv.cpp          NVDEC/NVJPEG 可选后端
+  gpu_context.cpp         GPU 设备、队列、staging/回读
+  viewport_renderer.cpp   选层、覆盖计算、GPU 采样/缩放与视口输出
+  tile_cache.cpp          GPU 纹理 LRU + CPU 瓦片/回读缓存
+  thread_pool.cpp         解码、预取与拷贝调度
+shaders/                  视口采样、缩放、YUV→RGB、格式转换着色器
+include/imageloader/      插件内部接口（不是契约的一部分）
 third_party/image-plugin-sdk  SDK 子模块（计划 pin 到 sdk-v1.1.0）
 ```
 
