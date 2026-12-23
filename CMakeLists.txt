@@ -53,8 +53,12 @@ endmacro()
 
 # --- image-plugin-sdk ---
 # Header-only INTERFACE target; adding it as a subdirectory is what puts
-# <imageplugin/...> on the include path for every target below.
+# <imageplugin/...> and <imageloader/...> on the include path for every target
+# below. The loading contract lives there, not in this repository: the SDK is
+# the single declaration site, and the second marker check makes an old pin fail
+# at configure time instead of at the first missing include.
 imageloader_require_submodule(image-plugin-sdk include/imageplugin/plugin.h)
+imageloader_require_submodule(image-plugin-sdk include/imageloader/loader_contract.h)
 add_subdirectory(${IMAGELOADER_THIRD_PARTY}/image-plugin-sdk
     ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk EXCLUDE_FROM_ALL)
 
@@ -71,7 +75,6 @@ add_library(imageloader_plugin SHARED ${IMAGELOADER_SRC})
 target_compile_definitions(imageloader_plugin PRIVATE IVP_PLUGIN_BUILD)
 target_include_directories(imageloader_plugin PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_link_libraries(imageloader_plugin PRIVATE ImagePluginSdk)
 
@@ -89,7 +92,6 @@ if(IMAGELOADER_BUILD_TESTS)
         src/loader_contract_names.cpp)
     target_include_directories(imageloader_contract_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     target_link_libraries(imageloader_contract_test PRIVATE ImagePluginSdk)
     add_test(NAME imageloader_contract_test COMMAND imageloader_contract_test)

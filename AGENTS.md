@@ -23,12 +23,12 @@ ImageViewer 宿主
 
 ## 当前状态（重要）
 
-**契约骨架已落地，解码未实现。** 仓库现在可编译：CMake 工程、SDK 子模块（pin `sdk-v1.2.0`）、插件入口与七个 vendor opcode 的分发骨架都在 `src/` 下，`scripts\build_windows.cmd -Arch x64 -Tests` 能产出 `imageloader_plugin.dll` 并跑通 `imageloader_contract_test`。
+**契约骨架已落地，解码未实现。** 仓库现在可编译：CMake 工程、SDK 子模块（pin `sdk-v1.3.0`）、插件入口与七个 vendor opcode 的分发骨架都在 `src/` 下，`scripts\build_windows.cmd -Arch x64 -Tests` 能产出 `imageloader_plugin.dll` 并跑通 `imageloader_contract_test`。
 
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 均已路由到 `Session`，当前统一返回 `IVP_STATUS_UNSUPPORTED` 并在 `error_text` 说明“契约已定义、本构建未实现”。
 - 句柄表（`OPEN` 分配、`CLOSE` 释放）与取消记录已就位；解码器、瓦片缓存、视口管线从 `Session` 的对应成员函数接入，不要把 opcode 分支加回入口文件。
 - 尚未实现：容器探测、任何解码器、GPU 上下文、视口采样、缓存、线程池与预取。
-- 设计文档中的契约结构体（`docs/design.md` 4.3）仍只在文档里；落地到代码时同步更新 `include/imageloader/loader_contract.h` 并补契约测试。
+- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.3.0）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
 - 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）。
 
 ## 目录速览
@@ -40,7 +40,6 @@ AGENTS.md                        本文件
 README.md                        能力边界、opcode 表、格式矩阵、构建与路线图
 docs/design.md                   契约、数据模型、解码/视口管线、安全与分期
 CMakeLists.txt                   插件库 imageloader_plugin + 契约测试
-include/imageloader/loader_contract.h  vendor opcode / config kind / 契约版本 / 能力位
 src/loader_plugin_entry.cpp      ivPluginGetApiV1 + 握手 + opcode 路由
 src/loader_session.h/.cpp        实例、句柄表、七个操作的接入点
 src/loader_contract_names.h/.cpp opcode/config 名称（error_text 与测试共用）
@@ -48,7 +47,7 @@ tests/contract_test.cpp          opcode 编号与契约版本一致性（headles
 cmake/aarch64-linux-gnu.cmake    Linux arm64 交叉工具链
 scripts/build_windows.cmd        Visual Studio 2022 本地构建
 .github/workflows/ci.yml         三平台编译门禁 + 契约测试
-third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.2.0）
+third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.3.0；契约头 include/imageloader/loader_contract.h 在这里）
 ```
 
 按 `docs/design.md` 第 17 节规划、尚未实现的源文件（实现时加入 `src/`，`CONFIGURE_DEPENDS` glob 会自动收进构建）：

@@ -1,6 +1,6 @@
 # ImageLoader 插件设计
 
-> 状态：草案 v0.2（硬件解码、视口渲染与格式解码方案更新）。本文描述契约、数据模型与实现分期；所有结构体均为草案，未实现前可改。契约变更只在本仓库文档中定义，落地到 SDK/宿主前需另行评审。
+> 状态：草案 v0.3（契约已上收到 SDK 1.3.0，硬件解码、视口渲染与格式解码方案不变）。本文描述契约、数据模型与实现分期；4.2–4.3 的 opcode、config kind、结构体与枚举已发布为 SDK 的 `include/imageloader/loader_contract.h`（`IVP_LOAD_CONTRACT_VERSION 2`），本文与 SDK 头不一致时以 SDK 为准，本文只保留设计意图与实现分期。
 
 ## 1. 目标与非目标
 
@@ -664,7 +664,7 @@ enum
 ## 15. 与宿主侧的待定项
 
 1. **发现机制**：宿主怎么知道某文件应该走 loader 插件？倾向于「`PROBE` 成功即可用」，但需要 `ImageViewLib` 提供不解码像素的能力查询，或宿主按扩展名 + magic 试探后调 `PROBE`。
-2. **契约归属**：loader 语义目前放 vendor 空间。如果宿主长期依赖，需要评估是否上收进 SDK 成为 typed loader 接口；本文档只给方案，不单方面修改 SDK。
+2. **契约归属**：已定——loader 语义留在 vendor 空间，但契约本身已上收到 SDK 1.3.0 的 `include/imageloader/loader_contract.h`，宿主与插件编译同一份声明。后续字段/枚举追加走 SDK 侧提交并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只升 pin，不再自带契约头。
 3. **金字塔持久化**：是否允许插件写 `.ivptile` 旁路缓存（会改变「插件不写盘」约束），需要宿主侧的缓存目录约定。
 4. **内存/显存预算来源**：倾向宿主按可用物理内存与显存下发预算，插件只做上限保护；显存探测与多进程共享预算需宿主约定。
 5. **色彩管理**：ICC、传递函数、线性/非线性空间中的滤波精度放在 loader 还是 `imagegl-plugin`，需要和宿主显示路径一起定；当前请求只保留 `color_space` 字段。
@@ -710,8 +710,7 @@ src/viewport_renderer.cpp/.h    选层、覆盖计算、GPU 采样/缩放/色彩
 src/tile_cache.cpp/.h           GPU 纹理 LRU + CPU 瓦片/回读缓存与统计
 src/thread_pool.cpp/.h          解码、预取与拷贝调度
 shaders/                        视口采样、缩放、YUV→RGB、格式转换着色器
-include/imageloader/            插件内部接口（非契约）
-third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.1.0
+third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头在此）
 ```
 
 构建约束（与 `imagegl-plugin` 保持一致）：C++17、CMake ≥ 3.16、MSVC 使用静态 CRT `/MT`、`/utf-8 /W3`；子模块未检出时在 configure 阶段用 `FATAL_ERROR` 明确提示 `git submodule update --init --recursive`，不要留到链接期报缺符号。Windows 首版构建可选启用 D3D11/D3D12 后端；未启用或非 Windows 平台编译 CPU 路径与空后端桩，保证同一套契约可构建。第三方格式/解码库按阶段用 CMake 选项启用（JPEG/Deflate → J2K/HTJ2K → JXL/AVIF/HEIF），未启用时 `PROBE`/`OPEN` 明确回报不支持，不留半链接状态；发布包附带对应 LICENSE 与专利说明。

@@ -58,6 +58,7 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 
 要点：
 
+- 契约本身由 SDK 发布：`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`（SDK 1.3.0，`sdk-v1.3.0`）。本仓库不再持有契约头，`src/` 直接 `#include "imageloader/loader_contract.h"` 编译 SDK 的那一份，宿主侧读同一个文件，不存在两份编号。
 - `IVP_CAP_BIT(op)` 是 `1u << (op - 1)`，vendor opcode 落在 `0x10000` 之后无法用该宏表达能力位，所以握手时只置 `IVP_CAP_VENDOR`，具体支持的 vendor op 由 `IVP_LOAD_INFO` 的 `contract_version` 与能力位回报。
 - 配置块走 `IVP_CONFIG_VENDOR_BASE + n`，结构体全部 POD 且带 `struct_size`，字段只追加。`READ_VIEW` 使用 `IVP_CONFIG_VENDOR_BASE + 7`，`contract_version` 由 1 升到 2。
 - `READ_VIEW` 请求携带源图视口、目标显示尺寸、旋转/翻转、滤波与质量档、输出格式、`view_id` 等；输出为最终显示尺寸像素，推荐走 shared arena，元数据回报实际层、是否部分结果/硬件回退/放大裁剪等。
@@ -93,7 +94,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 
 ## 状态
 
-**契约骨架已落地，解码未实现。** 仓库现在有可编译的 CMake 工程、SDK 子模块（pin `sdk-v1.2.0`）、插件入口与七个 vendor opcode 的分发骨架：
+**契约骨架已落地，解码未实现。** 仓库现在有可编译的 CMake 工程、SDK 子模块（pin `sdk-v1.3.0`）、插件入口与七个 vendor opcode 的分发骨架：
 
 - `imageloader_plugin`（Windows `imageloader_plugin.dll` / Linux `libimageloader_plugin.so`）按 SDK 契约导出唯一符号 `ivPluginGetApiV1`，握手里置 `IVP_CAP_VENDOR`，`IVP_PLUGIN_ABI_VERSION` 保持 1。
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 全部路由到会话对象，当前统一返回 `IVP_STATUS_UNSUPPORTED` 并在 `error_text` 写明“契约已定义、本构建未实现”。
@@ -147,8 +148,6 @@ cmake --build build-win-x64 --config Release --target imageloader_plugin
 
 ```text
 CMakeLists.txt                插件库与契约测试的构建定义
-include/imageloader/          插件内部接口（不是契约的一部分）
-  loader_contract.h *         vendor opcode、config kind、契约版本与能力位
 src/                          插件入口、解码后端与视口管线
   loader_plugin_entry.cpp *   ivPluginGetApiV1 + 握手 + opcode 路由
   loader_session.h/.cpp *     实例、句柄表、七个操作的接入点
@@ -177,7 +176,7 @@ cmake/aarch64-linux-gnu.cmake *  Linux arm64 交叉编译工具链
 scripts/build_windows.cmd *   Visual Studio 2022 本地构建
 .github/workflows/ci.yml *    三平台编译门禁 + 契约测试
 shaders/                      视口采样、缩放、YUV→RGB、格式转换着色器（待实现）
-third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.2.0）
+third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.3.0，加载契约来自这里）
 docs/design.md                设计文档（契约、数据模型、解码与视口管线）
 ```
 
@@ -185,7 +184,7 @@ docs/design.md                设计文档（契约、数据模型、解码与�
 
 ```bash
 git submodule add https://github.com/OpenMediaSource/image-plugin-sdk.git third_party/image-plugin-sdk
-cd third_party/image-plugin-sdk && git checkout sdk-v1.2.0
+cd third_party/image-plugin-sdk && git checkout sdk-v1.3.0
 ```
 
 宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
