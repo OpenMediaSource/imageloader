@@ -9,7 +9,6 @@ imageloader 是 ImageViewer 的**十亿像素级大图硬件加速解码与视�
 - 以进程外插件形式由 `ivplugin-host` 沙箱加载，只导出 `ivPluginGetApiV1`。
 - 负责容器探测、索引、硬件优先的分块解码、金字塔选层、视口采样缩放与共享内存输出。
 - 契约来自独立仓库 `image-plugin-sdk`；本仓库不复制 SDK 头文件或契约声明。
-- 与 `imagegl-plugin` 平级：加载器负责解码与几何采样，`imagegl-plugin` 负责显示增强，两者互不依赖。
 
 依赖方向：
 
@@ -20,7 +19,7 @@ ImageViewer 宿主
             -> image-plugin-sdk（C ABI，只读依赖）
 ```
 
-不要反向依赖 `ImageViewer` 源码、`imagegl-plugin` 或宿主内部结构。
+不要反向依赖 `ImageViewer` 源码或宿主内部结构。
 
 ## 当前状态（重要）
 
@@ -76,7 +75,7 @@ third_party/image-plugin-sdk SDK 子模块（规划 pin 到 sdk-v1.1.0）
 - 导出符号只能是 `ivPluginGetApiV1`；不新增导出符号，不改 `IVP_PLUGIN_ABI_VERSION`。
 - 宿主缓冲只在单次调用期间有效；插件不得跨调用持有宿主内存。
 - 同一实例内调用可被串行化，瓦片并行必须由插件内部线程池提供。
-- 插件在沙箱内使用自己的无界面 GPU 设备，不依赖宿主或 `imagegl-plugin` 的图形上下文。
+- 插件在沙箱内使用自己的无界面 GPU 设备，不依赖宿主的图形上下文。
 - GPU 纹理不跨进程共享；硬件解码 surface 在插件内完成采样、合成与格式转换，最终视口一次性回读共享内存。
 
 ### vendor opcode 与配置
@@ -173,7 +172,7 @@ git -C imageloader diff --stat
 ## 提交与协作
 
 - **仅在用户明确要求时提交/推送**；提交前检查 `git status`、`git diff`、`git log --oneline -10`。
-- 与 ImageViewer 仓库一致，提交固定使用作者 `starsgreen <starsgreen@sina.com>`，不要改全局 git 配置：
+- 提交固定使用作者 `starsgreen <starsgreen@sina.com>`，不要改全局 git 配置：
   ```bash
   git -C imageloader -c user.name=starsgreen -c user.email=starsgreen@sina.com commit -m "<message>"
   ```
@@ -194,5 +193,3 @@ git -C imageloader diff --stat
 - 缓存/预算/线程/错误/安全：`docs/design.md` 第 9–12 节
 - 格式解码方案：`docs/design.md` 第 13 节
 - 性能目标、待定项、分期与目录：`docs/design.md` 第 14–17 节
-- 参考实现/宿主集成约定（只读参考，勿修改）：`../ImageViewer/AGENTS.md`
-- 同构插件仓库（只读参考，勿修改）：`../imagegl-plugin`
