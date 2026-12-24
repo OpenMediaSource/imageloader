@@ -19,7 +19,7 @@ ImageViewer 的**十亿像素级大图硬件加速解码与视口采样传输插
 
 - 概览时只从合适的金字塔层取视口覆盖的瓦片，在插件内采样缩放成 4K 视口（约 800 万像素、RGBA8 约 33 MB），与整幅相差三个数量级。
 - 放大时只采样当前视口对应的源像素，不读取整个高分辨率层；需要 1:1 像素时可交给宿主或 `imagegl-plugin` 再做显示放大/增强。
-- 对常见分块格式优先走硬件解码（Windows 首版 D3D11/D3D12 Video，JPEG baseline），不可用时逐块自动回退 CPU。
+- 对常见分块格式优先走硬件解码（Windows 首版 D3D11 Video；D3D 无 JPEG profile，故 JPEG 暂由 CPU 兜底），不可用时逐块自动回退 CPU。
 
 因此插件以「数据源 + 金字塔 + 瓦片 + 解码后端 + 视口渲染」为一等公民：解码按块发生、纹理按块缓存、视口按显示尺寸输出。
 
@@ -29,7 +29,7 @@ ImageViewer 的**十亿像素级大图硬件加速解码与视口采样传输插
 
 - 容器探测：只读文件头与索引，给出层数、每层尺寸、瓦片网格、codec/profile，不解码像素
 - 数据源打开与索引：按需解析 IFD / 目录，建立瓦片偏移表，不整幅读入
-- 硬件优先解码：按 codec/profile/尺寸选择硬件固定功能、GPU Compute 或 CPU 后端；单块失败自动回退，Windows 首版支持 D3D11/D3D12 Video（JPEG baseline），可选 NVDEC/NVJPEG
+- 硬件优先解码：按 codec/profile/尺寸选择硬件固定功能、GPU Compute 或 CPU 后端；单块失败自动回退，Windows 首版为 D3D11 Video（设备与能力探测已就位；D3D 无 JPEG profile，实际可覆盖的是 HEVC/AV1），可选 NVDEC/NVJPEG
 - 视口采样与缩放：`READ_VIEW` 根据源视口与目标显示尺寸选择金字塔层、计算覆盖瓦片与滤波边缘、在 GPU 内采样/缩放/转换色彩与格式，只返回一张目标尺寸视口图
 - 放大视口采样：缩放比 > 1 时只取当前视口源像素；支持 `NATIVE_CROP` 返回 1:1 像素，便于宿主或 `imagegl-plugin` 做显示放大或超分
 - 瓦片缓存：GPU 解码纹理 LRU 与 CPU 回读/瓦片 LRU，分别按显存与内存预算计费，命中不走解码
@@ -68,12 +68,12 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 
 ## 硬件解码与格式
 
-Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底——当前只注册了 CPU 后端，硬件后端按下面的规划接入。
+Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底。D3D11 硬件后端已落地设备与接缝（`gpu_context.*` / `decoder_d3d11.*`，构建开关 `IMAGELOADER_WITH_D3D11`，默认关）：它建自己的无界面 D3D11 设备、按驱动的真实 profile 判定每个块能否硬件解码，设备不可用或驱动不支持时整条路径退回 CPU 且不误报能力——但实测 D3D11/D3D12/DXVA 都没有 JPEG decoder profile，所以 **JPEG 目前恒走 CPU**，D3D 后端只对 HEVC/AV1 有前景（它们的位流解析尚未实现，能力位暂不外报）。
 
 | 格式/codec | 解码路径 | 随机访问与大图策略 | 阶段 |
 | --- | --- | --- | --- |
 | 未压缩 / Deflate / LZW / PackBits | 直接视图、libdeflate/zlib、libtiff | BigTIFF 按 tile 直接访问 | v0.1 / v0.2 |
-| JPEG baseline | D3D11/D3D12 Video；可选 NVJPEG/NVDEC；libjpeg-turbo 兜底 | BigTIFF tile；受 surface/profile 上限约束 | v0.2 |
+| JPEG baseline | CPU（stb/libjpeg-turbo）；D3D 无 JPEG profile，硬件路线只剩 oneVPL 直连或自研 compute shader（未立项） | BigTIFF tile；受 surface/profile 上限约束 | v0.2 |
 | JPEG progressive | CPU libjpeg-turbo | BigTIFF tile | v0.2 |
 | JPEG 2000 / HTJ2K | CPU OpenJPEG / OpenJPH | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
 | JPEG XL | CPU libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
@@ -112,7 +112,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `INFO` 如实描述后端：`backend_active` 是最近一次成功解码实际用的后端，`hardware_fallbacks` 只统计“非 CPU 后端尝试后失败”，`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导——当前是 CPU-only 构建，故该位为 0。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 
-尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存、共享内存输出；GPU 预算字段已进契约并在 `INFO` 回传，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：真正的 D3D11/D3D12 硬件像素解码（设备与接缝已就位，HEVC/AV1 位流解析未写，JPEG 无 D3D profile）、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 

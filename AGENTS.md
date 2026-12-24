@@ -37,7 +37,9 @@ ImageViewer 宿主
 - 解码已抽出后端接缝（`IDecodeBackend` + `BackendSet`，见下「格式与后端要点」）：`FormatAdapter` 只做块定位与 predictor/planar 交织，熵解码与像素产出都在后端；新增硬件后端只注册、不改 `format_tiff`。
 - 内存预算由宿主下发（`IvpLoadOpenRequest` / `IVP_LOAD_SET_BUDGET`，能力位 `IVP_LOAD_CAP_HOST_BUDGET`）：下限 32 MiB、过小抬到下限而不报错，预取预算为 `max(8 MiB, 预算/4)`。
 - 相邻层混合：`PlanView` 在选定层 `footprint > 1` 且更细层存在时给出 `blend_level` 与 `log2(footprint)` 权重，`RenderView` 为两层各取一次瓦片（槽位带层号）后逐像素在预乘空间混合；只有真正混合时才置 `IVP_LOAD_INFO_LOD_BLEND`，`NEAREST`（含 DRAFT）不混合。启用混合时 `tiles_hit/tiles_decoded/tiles_missing` 统计的是两层合计。
-- GPU/D3D11/D3D12、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、持久化预瓦片与真实 GPU 纹理缓存尚未实现，对应格式应明确返回不支持；`preferred_backend` 目前是会话级提示，`HARDWARE`/`GPU_COMPUTE` 会落到 CPU 并计回退。
+- GPU/D3D11/D3D12、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、持久化预瓦片与真实 GPU 纹理缓存尚未实现，对应格式应明确返回不支持；`preferred_backend` 目前是会话级提示，`HARDWARE`/`GPU_COMPUTE` 会落到 CPU 且**不**计回退（那是“没有能力”，不是“硬件失败”）。
+- D3D11 后端（`IMAGELOADER_WITH_D3D11=ON`）只做设备、profile 探测与每块能力判定，**不对任何 codec 声称支持**：D3D11/D3D12/DXVA 都没有 JPEG decoder profile（JPEG 恒走 CPU），HEVC/AV1 需要自写 picture-parameter 解析才能 `DecodePixels`。不要把 `SupportsBytes/SupportsPixels` 提前改成 true——那会让每块都变成 `hardware_fallbacks`。
+- 后端可用性走 `IDecodeBackend::Available()`：`BackendSet::Ordered()` 排序前剔除不可用后端，`HasAcceleratedCodec(codec)` 供 INFO 按本源各层 codec 判定 `IVP_LOAD_CAP_HARDWARE_DECODE`；新增后端要同时实现这两条，不要绕过它们直接置能力位。
 - 畸形容器必须被有界拒绝，而不是先分配再失败：`FileReader::ReadVector` 先校验 `offset/size` 再 `resize`；TIFF 的目录链/SubIFD 用 visited 集合与 `depth < 8` 限深，`tiles_x*tiles_y*planes` 受 `kMaxIndexEntries` 约束，标签读取受 `kMaxTagBytes`、瓦片载荷受 `kMaxCompressedTileBytes`/`kMaxTilePayloadBytes` 约束。新增解析路径时沿用这些上限，不要在 `resize`/`assign` 之后再校验长度。
 - 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.4.0、契约版本 3）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
 - 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）；`third_party/stb` 随附 stb 许可证。
@@ -60,6 +62,8 @@ src/format_single.h/.cpp         单块 JPEG/PNG 头解析
 src/decoder_backend.h            解码后端接口（DecodeBytes / DecodePixels）
 src/backend_select.h/.cpp        BackendSet：注册、首选排序、逐候选尝试与回退计数
 src/decoder_cpu.h/.cpp           CPU 后端：none/PackBits/LZW/Deflate 与 JPEG(+JPEGTables)
+src/gpu_context.h/.cpp           D3D11 无界面设备、adapter/profile 探测、GPU 字节计账（仅 IMAGELOADER_WITH_D3D11=ON 编译）
+src/decoder_d3d11.h/.cpp         D3D11 硬件后端（Kind=HARDWARE；位流解析未实现，能力轴仍为 false）
 src/decoder_tiff_codecs.cpp      TIFF 压缩块解码原语
 src/decoder_stb.cpp              stb 单块 JPEG/PNG 解码
 src/view_renderer.h/.cpp         选层、覆盖计算、采样/缩放、视口输出
@@ -86,12 +90,12 @@ src/decoder_openjph.cpp/.h   HTJ2K CPU 后端
 src/decoder_libjxl.cpp/.h    JPEG XL CPU 后端
 src/decoder_dav1d.cpp/.h     AV1 CPU 后端
 src/decoder_hevc.cpp/.h      HEVC CPU/系统后端（按许可策略可选）
-src/decoder_d3d11.cpp/.h     Windows D3D11 Video 硬件解码（基线）
 src/decoder_d3d12.cpp/.h     Windows D3D12 Video 硬件解码（增强，可选）
 src/decoder_nv.cpp/.h        NVDEC/NVJPEG 可选后端
-src/gpu_context.cpp/.h       GPU 设备、队列、staging/回读
 shaders/                     视口采样、缩放、YUV→RGB、格式转换
 ```
+
+D3D11 的设备与接缝已经落地（`src/gpu_context.*`、`src/decoder_d3d11.*`），剩下的 HEVC/AV1 picture-parameter 解析与真正的 `DecodePixels` 才算完成 P1-2 的解码部分。
 
 ## 架构与契约约束
 
