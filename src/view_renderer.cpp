@@ -1,0 +1,562 @@
+#include "view_renderer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+#include "pixel_format.h"
+
+namespace imageloader
+{
+    namespace
+    {
+        constexpr uint32_t kAllowedViewFlags =
+            IVP_LOAD_VIEW_ALLOW_PARTIAL | IVP_LOAD_VIEW_ALLOW_UPSCALE |
+            IVP_LOAD_VIEW_NATIVE_CROP | IVP_LOAD_VIEW_FLIP_X |
+            IVP_LOAD_VIEW_FLIP_Y | IVP_LOAD_VIEW_NO_CACHE;
+
+        bool IsFinite(double v)
+        {
+            return std::isfinite(v) != 0;
+        }
+
+        Rgba16 Lerp(const Rgba16& a, const Rgba16& b, double t)
+        {
+            auto mix = [t](uint16_t x, uint16_t y) -> uint16_t {
+                const double v = static_cast<double>(x) * (1.0 - t) +
+                    static_cast<double>(y) * t;
+                if (v <= 0.0)
+                    return 0;
+                if (v >= 65535.0)
+                    return 65535;
+                return static_cast<uint16_t>(v + 0.5);
+            };
+            return {mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b),
+                mix(a.a, b.a)};
+        }
+
+        uint64_t AlignTileKey(uint32_t tx, uint32_t ty)
+        {
+            return (static_cast<uint64_t>(tx) << 32) | ty;
+        }
+
+        bool TileRange(const LevelInfo& level, double left, double top,
+            double right, double bottom, uint32_t& tx0, uint32_t& ty0,
+            uint32_t& tx1, uint32_t& ty1)
+        {
+            const double w = static_cast<double>(level.width);
+            const double h = static_cast<double>(level.height);
+            if (!(right > 0.0 && bottom > 0.0 && left < w && top < h))
+                return false;
+            left = std::max(0.0, left);
+            top = std::max(0.0, top);
+            right = std::min(w, right);
+            bottom = std::min(h, bottom);
+            if (!(right > left && bottom > top))
+                return false;
+            const double tile_w = level.tile_width == 0
+                ? static_cast<double>(level.width)
+                : static_cast<double>(level.tile_width);
+            const double tile_h = level.tile_height == 0
+                ? static_cast<double>(level.height)
+                : static_cast<double>(level.tile_height);
+            const uint32_t tiles_x = level.tile_width == 0 ? 1u : level.tiles_x;
+            const uint32_t tiles_y = level.tile_height == 0 ? 1u : level.tiles_y;
+            const double last_x = std::nextafter(right, 0.0);
+            const double last_y = std::nextafter(bottom, 0.0);
+            const double fx0 = std::floor(left / tile_w);
+            const double fy0 = std::floor(top / tile_h);
+            const double fx1 = std::floor(last_x / tile_w);
+            const double fy1 = std::floor(last_y / tile_h);
+            tx0 = static_cast<uint32_t>(std::max(0.0, std::min(fx0,
+                static_cast<double>(tiles_x - 1))));
+            ty0 = static_cast<uint32_t>(std::max(0.0, std::min(fy0,
+                static_cast<double>(tiles_y - 1))));
+            tx1 = static_cast<uint32_t>(std::max(0.0, std::min(fx1,
+                static_cast<double>(tiles_x - 1))));
+            ty1 = static_cast<uint32_t>(std::max(0.0, std::min(fy1,
+                static_cast<double>(tiles_y - 1))));
+            return true;
+        }
+    } // namespace
+
+    IvpStatus PlanView(const Source& source, const IvpLoadViewRequest& request,
+        ViewPlan& plan, std::string& error)
+    {
+        if (!IsFinite(request.src_x) || !IsFinite(request.src_y) ||
+            !IsFinite(request.src_width) || !IsFinite(request.src_height))
+        {
+            error = "view coordinates must be finite";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        if (!(request.src_width > 0.0) || !(request.src_height > 0.0) ||
+            request.dst_width == 0 || request.dst_height == 0)
+        {
+            error = "view extents and destination size must be positive";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        if (request.rotation != 0 && request.rotation != 90 &&
+            request.rotation != 180 && request.rotation != 270)
+        {
+            error = "rotation must be 0, 90, 180 or 270";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        if (request.filter > IVP_LOAD_FILTER_LANCZOS3)
+        {
+            error = "unknown viewport filter";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        if (request.quality > IVP_LOAD_QUALITY_HIGH)
+        {
+            error = "unknown viewport quality";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        if ((request.flags & ~kAllowedViewFlags) != 0)
+        {
+            error = "unknown viewport flags";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        if (source.LevelCount() == 0)
+        {
+            error = "source has no levels";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+
+        plan = ViewPlan{};
+        plan.rotation = request.rotation;
+        plan.filter = request.filter;
+        plan.quality = request.quality;
+        plan.partial_allowed = (request.flags & IVP_LOAD_VIEW_ALLOW_PARTIAL) != 0;
+        plan.no_cache = (request.flags & IVP_LOAD_VIEW_NO_CACHE) != 0;
+        plan.flip_x = (request.flags & IVP_LOAD_VIEW_FLIP_X) != 0;
+        plan.flip_y = (request.flags & IVP_LOAD_VIEW_FLIP_Y) != 0;
+
+        const LevelInfo& base = source.Level(0);
+        if (base.width == 0 || base.height == 0)
+        {
+            error = "level 0 has zero dimensions";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        const bool rotated_quarter = request.rotation == 90 ||
+            request.rotation == 270;
+        const double dst_x_extent = rotated_quarter
+            ? request.src_height
+            : request.src_width;
+        const double dst_y_extent = rotated_quarter
+            ? request.src_width
+            : request.src_height;
+        const double scale_x = static_cast<double>(request.dst_width) /
+            dst_x_extent;
+        const double scale_y = static_cast<double>(request.dst_height) /
+            dst_y_extent;
+        const double scale = std::max(scale_x, scale_y);
+
+        uint32_t chosen = 0;
+        if (source.LevelCount() > 1)
+        {
+            double best_f = 1.0;
+            for (uint32_t i = 1; i < source.LevelCount(); ++i)
+            {
+                const LevelInfo& li = source.Level(i);
+                const double fx = static_cast<double>(li.width) /
+                    static_cast<double>(base.width);
+                const double fy = static_cast<double>(li.height) /
+                    static_cast<double>(base.height);
+                const double f = std::min(fx, fy);
+                if (f + 1e-9 < scale || f >= 1.0)
+                    continue;
+                if (f < best_f)
+                {
+                    best_f = f;
+                    chosen = i;
+                }
+            }
+        }
+        const LevelInfo& level = source.Level(chosen);
+        plan.level = chosen;
+
+        const double lx_scale = static_cast<double>(level.width) /
+            static_cast<double>(base.width);
+        const double ly_scale = static_cast<double>(level.height) /
+            static_cast<double>(base.height);
+        plan.lx0 = request.src_x * lx_scale;
+        plan.ly0 = request.src_y * ly_scale;
+        plan.lw = request.src_width * lx_scale;
+        plan.lh = request.src_height * ly_scale;
+
+        const bool native_crop = (request.flags & IVP_LOAD_VIEW_NATIVE_CROP) != 0
+            && scale > 1.0 + 1e-12;
+        if (native_crop)
+        {
+            const double cw = std::ceil(request.src_width - 1e-9);
+            const double ch = std::ceil(request.src_height - 1e-9);
+            if (!(cw >= 1.0) || !(ch >= 1.0) || cw > static_cast<double>(UINT32_MAX) ||
+                ch > static_cast<double>(UINT32_MAX))
+            {
+                error = "native crop dimensions are out of range";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            plan.out_width = static_cast<uint32_t>(rotated_quarter ? ch : cw);
+            plan.out_height = static_cast<uint32_t>(rotated_quarter ? cw : ch);
+            plan.native_crop = true;
+        }
+        else
+        {
+            if (scale > 1.0 + 1e-12 &&
+                (request.flags & IVP_LOAD_VIEW_ALLOW_UPSCALE) == 0)
+            {
+                error = "upscaling viewport requires ALLOW_UPSCALE or NATIVE_CROP";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            plan.out_width = request.dst_width;
+            plan.out_height = request.dst_height;
+            if (scale > 1.0 + 1e-12)
+            {
+                plan.upscaled = true;
+                plan.info_flags |= IVP_LOAD_INFO_UPSCALED;
+            }
+        }
+
+        const uint32_t target_format = request.format == IVP_FORMAT_UNKNOWN
+            ? (IsSupportedOutputFormat(level.format)
+                   ? ChooseDisplayFormat(level.format)
+                   : IVP_FORMAT_RGBA8)
+            : request.format;
+        if (!IsSupportedOutputFormat(target_format))
+        {
+            error = "requested viewport format is not supported";
+            return IVP_STATUS_UNSUPPORTED;
+        }
+        plan.format = target_format;
+        plan.internal_format = IsSixteenBitFormat(level.format)
+            ? IVP_FORMAT_RGBA16
+            : IVP_FORMAT_RGBA8;
+
+        const uint64_t out_pixels = static_cast<uint64_t>(plan.out_width) *
+            plan.out_height;
+        if (out_pixels == 0 ||
+            out_pixels > 512ull * 1024ull * 1024ull)
+        {
+            error = "viewport output size is too large";
+            return IVP_STATUS_OUT_OF_MEMORY;
+        }
+        const uint64_t out_bytes = out_pixels * FormatBytesPerPixel(plan.format);
+        if (out_bytes > 256ull * 1024ull * 1024ull)
+        {
+            error = "viewport output exceeds the default 256 MiB payload budget";
+            return IVP_STATUS_OUT_OF_MEMORY;
+        }
+        if (source.IsSingleBlock() &&
+            static_cast<uint64_t>(level.width) * level.height > 64ull * 1024ull * 1024ull)
+        {
+            error = "single-block source exceeds the full-decode budget; pretiling required";
+            return IVP_STATUS_OUT_OF_MEMORY;
+        }
+
+        plan.footprint_x = (rotated_quarter ? plan.lh : plan.lw) /
+            static_cast<double>(plan.out_width);
+        plan.footprint_y = (rotated_quarter ? plan.lw : plan.lh) /
+            static_cast<double>(plan.out_height);
+
+        uint32_t eff = request.filter;
+        if (eff == IVP_LOAD_FILTER_AUTO)
+        {
+            if (request.quality == IVP_LOAD_QUALITY_DRAFT)
+                eff = IVP_LOAD_FILTER_NEAREST;
+            else if (std::max(plan.footprint_x, plan.footprint_y) > 1.25)
+                eff = IVP_LOAD_FILTER_AREA;
+            else
+                eff = IVP_LOAD_FILTER_BILINEAR;
+        }
+        if (eff == IVP_LOAD_FILTER_LANCZOS3 ||
+            eff == IVP_LOAD_FILTER_BICUBIC)
+        {
+            // v0.1 ships the bilinear kernel for these; the result is still
+            // correctly scaled and antialiased by the AREA path when shrinking.
+            eff = IVP_LOAD_FILTER_BILINEAR;
+        }
+        if (request.quality == IVP_LOAD_QUALITY_DRAFT &&
+            request.filter == IVP_LOAD_FILTER_AUTO)
+            eff = IVP_LOAD_FILTER_NEAREST;
+        plan.effective_filter = eff;
+
+        const double base_w = static_cast<double>(base.width);
+        const double base_h = static_cast<double>(base.height);
+        const double eps = 1e-9;
+        if (request.src_x < -eps || request.src_y < -eps ||
+            request.src_x + request.src_width > base_w + eps ||
+            request.src_y + request.src_height > base_h + eps)
+        {
+            plan.info_flags |= IVP_LOAD_INFO_OUT_OF_BOUNDS;
+        }
+        return IVP_STATUS_OK;
+    }
+
+    IvpStatus RenderView(Source& source, const ViewPlan& plan,
+        std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
+        const std::function<bool()>& cancelled, std::string& error)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const uint32_t bpp = FormatBytesPerPixel(plan.format);
+        if (bpp == 0 || plan.out_width == 0 || plan.out_height == 0)
+        {
+            error = "invalid viewport plan";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        const size_t out_bytes = static_cast<size_t>(plan.out_width) *
+            plan.out_height * bpp;
+        pixels.assign(out_bytes, 0);
+
+        const LevelInfo& level = source.Level(plan.level);
+        const uint32_t tile_w = level.tile_width == 0 ? level.width
+                                                      : level.tile_width;
+        const uint32_t tile_h = level.tile_height == 0 ? level.height
+                                                       : level.tile_height;
+        const uint32_t tiles_x = level.tile_width == 0 ? 1u : level.tiles_x;
+        const uint32_t tiles_y = level.tile_height == 0 ? 1u : level.tiles_y;
+
+        const double margin = 2.0;
+        uint32_t tx0 = 0;
+        uint32_t ty0 = 0;
+        uint32_t tx1 = 0;
+        uint32_t ty1 = 0;
+        const bool has_tiles = TileRange(level, plan.lx0 - margin,
+            plan.ly0 - margin, plan.lx0 + plan.lw + margin,
+            plan.ly0 + plan.lh + margin, tx0, ty0, tx1, ty1);
+
+        std::unordered_map<uint64_t, std::shared_ptr<const DecodedTile>> tiles;
+        uint64_t hits = 0;
+        uint64_t decoded = 0;
+        uint64_t missing = 0;
+        uint64_t source_bytes = 0;
+        bool partial = false;
+
+        if (has_tiles)
+        {
+            for (uint32_t ty = ty0; ty <= ty1; ++ty)
+            {
+                for (uint32_t tx = tx0; tx <= tx1; ++tx)
+                {
+                    if (cancelled && cancelled())
+                    {
+                        error = "request cancelled";
+                        return IVP_STATUS_CANCELLED;
+                    }
+                    std::shared_ptr<const DecodedTile> tile;
+                    bool hit = false;
+                    uint64_t bytes = 0;
+                    const IvpStatus st = source.GetTile(plan.level, tx, ty,
+                        plan.internal_format, kDefaultMaxTilePixels,
+                        plan.no_cache, tile, hit, bytes, error, cancelled);
+                    if (st == IVP_STATUS_CANCELLED)
+                        return st;
+                    if (st != IVP_STATUS_OK)
+                    {
+                        if (!plan.partial_allowed)
+                            return st;
+                        ++missing;
+                        partial = true;
+                        continue;
+                    }
+                    source_bytes += bytes;
+                    if (hit)
+                        ++hits;
+                    else
+                        ++decoded;
+                    tiles.emplace(AlignTileKey(tx, ty), std::move(tile));
+                }
+            }
+        }
+
+        auto FetchLevelPixel = [&](int64_t ix, int64_t iy, Rgba16& out) -> bool {
+            if (ix < 0 || iy < 0 ||
+                ix >= static_cast<int64_t>(level.width) ||
+                iy >= static_cast<int64_t>(level.height))
+                return false;
+            const uint32_t ux = static_cast<uint32_t>(ix);
+            const uint32_t uy = static_cast<uint32_t>(iy);
+            const uint32_t tx = ux / tile_w;
+            const uint32_t ty = uy / tile_h;
+            auto it = tiles.find(AlignTileKey(tx, ty));
+            if (it == tiles.end() || !it->second)
+                return false;
+            return ReadRgba16(*it->second, ux - tx * tile_w, uy - ty * tile_h,
+                out);
+        };
+
+        auto SampleAt = [&](double sx, double sy, double fw_x, double fw_y,
+                            uint32_t filter, Rgba16& out) -> bool {
+            const double w = static_cast<double>(level.width);
+            const double h = static_cast<double>(level.height);
+            if (!(sx >= 0.0 && sx < w && sy >= 0.0 && sy < h))
+                return false;
+            if (filter == IVP_LOAD_FILTER_NEAREST)
+            {
+                const int64_t ix = static_cast<int64_t>(std::floor(sx));
+                const int64_t iy = static_cast<int64_t>(std::floor(sy));
+                if (!FetchLevelPixel(ix, iy, out))
+                {
+                    out = {0, 0, 0, 0};
+                    return false;
+                }
+                return true;
+            }
+            if (filter == IVP_LOAD_FILTER_AREA &&
+                (fw_x > 1.0 || fw_y > 1.0) &&
+                std::ceil(std::min(fw_x, 64.0)) <= 32.0 &&
+                std::ceil(std::min(fw_y, 64.0)) <= 32.0)
+            {
+                const double x0 = sx - fw_x * 0.5;
+                const double x1 = sx + fw_x * 0.5;
+                const double y0 = sy - fw_y * 0.5;
+                const double y1 = sy + fw_y * 0.5;
+                const double cx0 = std::max(0.0, x0);
+                const double cx1 = std::min(w, x1);
+                const double cy0 = std::max(0.0, y0);
+                const double cy1 = std::min(h, y1);
+                if (!(cx1 > cx0 && cy1 > cy0))
+                    return false;
+                double acc_r = 0.0;
+                double acc_g = 0.0;
+                double acc_b = 0.0;
+                double acc_a = 0.0;
+                double acc_w = 0.0;
+                const int64_t ix0 = static_cast<int64_t>(std::floor(cx0));
+                const int64_t ix1 = static_cast<int64_t>(std::ceil(cx1));
+                const int64_t iy0 = static_cast<int64_t>(std::floor(cy0));
+                const int64_t iy1 = static_cast<int64_t>(std::ceil(cy1));
+                for (int64_t iy = iy0; iy < iy1; ++iy)
+                {
+                    const double wy = std::min(cy1, static_cast<double>(iy + 1)) -
+                        std::max(cy0, static_cast<double>(iy));
+                    if (wy <= 0.0)
+                        continue;
+                    for (int64_t ix = ix0; ix < ix1; ++ix)
+                    {
+                        const double wx = std::min(cx1, static_cast<double>(ix + 1)) -
+                            std::max(cx0, static_cast<double>(ix));
+                        if (wx <= 0.0)
+                            continue;
+                        Rgba16 p{0, 0, 0, 0};
+                        FetchLevelPixel(ix, iy, p);
+                        const double weight = wx * wy;
+                        acc_r += static_cast<double>(p.r) * weight;
+                        acc_g += static_cast<double>(p.g) * weight;
+                        acc_b += static_cast<double>(p.b) * weight;
+                        acc_a += static_cast<double>(p.a) * weight;
+                        acc_w += weight;
+                    }
+                }
+                if (acc_w <= 0.0)
+                    return false;
+                auto finish = [acc_w](double sum) -> uint16_t {
+                    const double value = sum / acc_w;
+                    if (value <= 0.0)
+                        return 0;
+                    if (value >= 65535.0)
+                        return 65535;
+                    return static_cast<uint16_t>(value + 0.5);
+                };
+                out = {finish(acc_r), finish(acc_g), finish(acc_b), finish(acc_a)};
+                return true;
+            }
+
+            const double fx = sx - 0.5;
+            const double fy = sy - 0.5;
+            const int64_t x0 = static_cast<int64_t>(std::floor(fx));
+            const int64_t y0 = static_cast<int64_t>(std::floor(fy));
+            const double ax = fx - static_cast<double>(x0);
+            const double ay = fy - static_cast<double>(y0);
+            const int64_t x1 = x0 + 1;
+            const int64_t y1 = y0 + 1;
+            auto clamp_x = [&](int64_t x) -> int64_t {
+                return std::max<int64_t>(0, std::min<int64_t>(
+                    static_cast<int64_t>(level.width) - 1, x));
+            };
+            auto clamp_y = [&](int64_t y) -> int64_t {
+                return std::max<int64_t>(0, std::min<int64_t>(
+                    static_cast<int64_t>(level.height) - 1, y));
+            };
+            const int64_t cx0 = clamp_x(x0);
+            const int64_t cx1 = clamp_x(x1);
+            const int64_t cy0 = clamp_y(y0);
+            const int64_t cy1 = clamp_y(y1);
+            Rgba16 p00{0, 0, 0, 0};
+            Rgba16 p10{0, 0, 0, 0};
+            Rgba16 p01{0, 0, 0, 0};
+            Rgba16 p11{0, 0, 0, 0};
+            const bool any = FetchLevelPixel(cx0, cy0, p00) |
+                FetchLevelPixel(cx1, cy0, p10) |
+                FetchLevelPixel(cx0, cy1, p01) |
+                FetchLevelPixel(cx1, cy1, p11);
+            if (!any)
+                return false;
+            const Rgba16 top = Lerp(p00, p10, ax);
+            const Rgba16 bottom = Lerp(p01, p11, ax);
+            out = Lerp(top, bottom, ay);
+            return true;
+        };
+
+        const double d_out_w = static_cast<double>(plan.out_width);
+        const double d_out_h = static_cast<double>(plan.out_height);
+        double fw_x = plan.footprint_x;
+        double fw_y = plan.footprint_y;
+
+        for (uint32_t dy = 0; dy < plan.out_height; ++dy)
+        {
+            if ((dy & 63u) == 0 && cancelled && cancelled())
+            {
+                error = "request cancelled";
+                return IVP_STATUS_CANCELLED;
+            }
+            uint8_t* row = pixels.data() + static_cast<size_t>(dy) *
+                plan.out_width * bpp;
+            const double v = (static_cast<double>(dy) + 0.5) / d_out_h;
+            for (uint32_t dx = 0; dx < plan.out_width; ++dx)
+            {
+                const double u = (static_cast<double>(dx) + 0.5) / d_out_w;
+                double u0 = u;
+                double v0 = v;
+                switch (plan.rotation)
+                {
+                case 90: u0 = v; v0 = 1.0 - u; break;
+                case 180: u0 = 1.0 - u; v0 = 1.0 - v; break;
+                case 270: u0 = 1.0 - v; v0 = u; break;
+                default: break;
+                }
+                if (plan.flip_x)
+                    u0 = 1.0 - u0;
+                if (plan.flip_y)
+                    v0 = 1.0 - v0;
+                const double sx = plan.lx0 + u0 * plan.lw;
+                const double sy = plan.ly0 + v0 * plan.lh;
+                Rgba16 pixel{0, 0, 0, 0};
+                if (!SampleAt(sx, sy, fw_x, fw_y, plan.effective_filter, pixel))
+                    pixel = {0, 0, 0, 0};
+                WriteRgba16(plan.format, row, dx, pixel);
+            }
+        }
+
+        const auto end = std::chrono::steady_clock::now();
+        const uint64_t us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                end - start).count());
+        source.SetLastViewUs(us);
+
+        info = IvpLoadViewInfo{};
+        info.struct_size = sizeof(IvpLoadViewInfo);
+        info.level = plan.level;
+        info.flags = plan.info_flags | (partial ? IVP_LOAD_INFO_PARTIAL : 0u);
+        info.quality_achieved = plan.quality;
+        info.source_bytes = source_bytes;
+        info.tiles_hit = hits;
+        info.tiles_decoded = decoded;
+        info.tiles_missing = missing;
+        info.elapsed_us = us > UINT32_MAX ? UINT32_MAX
+                                          : static_cast<uint32_t>(us);
+        info.reserved = 0;
+        return IVP_STATUS_OK;
+    }
+} // namespace imageloader

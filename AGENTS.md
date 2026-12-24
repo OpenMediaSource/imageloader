@@ -23,13 +23,13 @@ ImageViewer 宿主
 
 ## 当前状态（重要）
 
-**契约骨架已落地，解码未实现。** 仓库现在可编译：CMake 工程、SDK 子模块（pin `sdk-v1.3.0`）、插件入口与七个 vendor opcode 的分发骨架都在 `src/` 下，`scripts\build_windows.cmd -Arch x64 -Tests` 能产出 `imageloader_plugin.dll` 并跑通 `imageloader_contract_test`。
+**v0.1 CPU 加载与视口路径已实现，硬件后端与高级格式待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test` 与 `imageloader_decode_test`。
 
-- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 均已路由到 `Session`，当前统一返回 `IVP_STATUS_UNSUPPORTED` 并在 `error_text` 说明“契约已定义、本构建未实现”。
-- 句柄表（`OPEN` 分配、`CLOSE` 释放）与取消记录已就位；解码器、瓦片缓存、视口管线从 `Session` 的对应成员函数接入，不要把 opcode 分支加回入口文件。
-- 尚未实现：容器探测、任何解码器、GPU 上下文、视口采样、缓存、线程池与预取。
-- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.3.0）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
-- 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）。
+- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录与内存瓦片缓存到 `Session`；不要把 opcode 分支加回入口文件。
+- TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、Predictor、Planar、调色板、JPEG tile）与单块 JPEG/PNG 解码、`READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现。
+- `PREFETCH` 当前只校验请求；GPU/D3D11/D3D12、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、持久化预瓦片、多线程调度与真实 GPU 缓存尚未实现，对应格式应明确返回不支持。
+- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.3.0、契约版本 2）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
+- 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）；`third_party/stb` 随附 stb 许可证。
 
 ## 目录速览
 

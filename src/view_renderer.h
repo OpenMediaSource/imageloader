@@ -1,0 +1,49 @@
+#ifndef IMAGELOADER_VIEW_RENDERER_H
+#define IMAGELOADER_VIEW_RENDERER_H
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "imageplugin/plugin.h"
+#include "imageloader/loader_contract.h"
+#include "source.h"
+
+namespace imageloader
+{
+    struct ViewPlan
+    {
+        uint32_t level = 0;
+        uint32_t out_width = 0;
+        uint32_t out_height = 0;
+        uint32_t format = IVP_FORMAT_UNKNOWN;
+        uint32_t internal_format = IVP_FORMAT_RGBA8;
+        uint32_t info_flags = 0;
+        uint32_t rotation = 0;
+        uint32_t filter = IVP_LOAD_FILTER_AUTO;
+        uint32_t effective_filter = IVP_LOAD_FILTER_BILINEAR;
+        uint32_t quality = IVP_LOAD_QUALITY_NORMAL;
+        bool native_crop = false;
+        bool upscaled = false;
+        bool partial_allowed = false;
+        bool no_cache = false;
+        bool flip_x = false;
+        bool flip_y = false;
+        double lx0 = 0.0;
+        double ly0 = 0.0;
+        double lw = 0.0;
+        double lh = 0.0;
+        double footprint_x = 0.0;
+        double footprint_y = 0.0;
+    };
+
+    IvpStatus PlanView(const Source& source, const IvpLoadViewRequest& request,
+        ViewPlan& plan, std::string& error);
+
+    IvpStatus RenderView(Source& source, const ViewPlan& plan,
+        std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
+        const std::function<bool()>& cancelled, std::string& error);
+} // namespace imageloader
+
+#endif // IMAGELOADER_VIEW_RENDERER_H

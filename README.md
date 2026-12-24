@@ -94,13 +94,14 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 
 ## 状态
 
-**契约骨架已落地，解码未实现。** 仓库现在有可编译的 CMake 工程、SDK 子模块（pin `sdk-v1.3.0`）、插件入口与七个 vendor opcode 的分发骨架：
+**v0.1 CPU 加载与视口路径已实现。** 仓库可编译插件库与无界面测试：
 
 - `imageloader_plugin`（Windows `imageloader_plugin.dll` / Linux `libimageloader_plugin.so`）按 SDK 契约导出唯一符号 `ivPluginGetApiV1`，握手里置 `IVP_CAP_VENDOR`，`IVP_PLUGIN_ABI_VERSION` 保持 1。
-- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 全部路由到会话对象，当前统一返回 `IVP_STATUS_UNSUPPORTED` 并在 `error_text` 写明“契约已定义、本构建未实现”。
-- 句柄表（`OPEN` 分配、`CLOSE` 释放）与取消记录已就位，解码器、瓦片缓存与视口管线从这些位置接入。
+- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录和瓦片缓存。
+- TIFF/BigTIFF 支持 tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、水平预测器、Planar 1/2、调色板与 JPEG-compressed tile；JPEG/PNG 支持单块整图解码。
+- `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/近似 AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`。
 
-尚未实现：任何容器探测与解码、GPU 上下文、视口采样、瓦片缓存、线程池与预取；契约结构体（`docs/design.md` 4.3）仍只在文档中定义，未落到代码。许可证策略同样待定，本构建不含许可门禁。
+尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、实际预取、持久化预瓦片与多线程调度；`PREFETCH` 当前只做请求校验。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 ## 路线图
 
@@ -137,45 +138,38 @@ cmake --build build-win-x64 --config Release --target imageloader_plugin
 
 构建开关：
 
-- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`。该测试不需要 GPU、源文件或沙箱进程，只校验 opcode 编号、config kind 与契约版本三者一致——这几项改错只会在运行时静默失败，所以先钉在构建期。
+- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test` 与 `imageloader_decode_test`。前者不需要 GPU、源文件或沙箱进程，校验 opcode 编号、config kind 与契约版本一致性；后者使用临时文件覆盖 TIFF/BigTIFF/PNG/JPEG 解码、瓦片访问与 `READ_VIEW`。
 - 源码用 `src/*.cpp` 的 `CONFIGURE_DEPENDS` glob 收集，新增解码/格式/视口阶段的文件不需要改 `CMakeLists.txt`。
 
 `.github/workflows/ci.yml` 在 push/PR 上编译 Windows x64/ARM64、Linux x64/arm64、macOS arm64/x86_64，并在能本地执行的目标上跑契约测试；流水线只做编译，不加载插件、不解码真实图像。
 
 ## 目录规划
 
-已落地（`*` 为骨架阶段已有文件）：
+已落地：
 
 ```text
-CMakeLists.txt                插件库与契约测试的构建定义
-src/                          插件入口、解码后端与视口管线
-  loader_plugin_entry.cpp *   ivPluginGetApiV1 + 握手 + opcode 路由
-  loader_session.h/.cpp *     实例、句柄表、七个操作的接入点
-  loader_contract_names.h/.cpp *  opcode/config 名称（error_text 与测试共用）
-  source.cpp                  容器探测、索引与句柄表（待实现）
-  format_tiff.cpp             BigTIFF/TIFF IFD/SubIFD 与 tile 索引
-  format_jpeg2000.cpp         JP2/J2K/JPH codestream 与 tile-part 索引
-  format_jpegxl.cpp           JPEG XL 容器/渐进与预处理策略
-  format_isobmff.cpp          AVIF/HEIF grid 与 alpha item 解析
-  decoder_backend.h           解码后端接口、能力探测与选择
-  decoder_cpu.cpp             CPU 公共规整、未压缩/Deflate/LZW
-  decoder_openjpeg.cpp        JPEG 2000 CPU 解码
-  decoder_openjph.cpp         HTJ2K CPU 解码
-  decoder_libjxl.cpp          JPEG XL CPU 解码
-  decoder_dav1d.cpp           AV1 CPU 解码
-  decoder_hevc.cpp            HEVC CPU/系统后端（按许可策略可选）
-  decoder_d3d11.cpp           Windows D3D11 Video 硬件解码（基线）
-  decoder_d3d12.cpp           Windows D3D12 Video 硬件解码（增强，可选）
-  decoder_nv.cpp              NVDEC/NVJPEG 可选后端
-  gpu_context.cpp             GPU 设备、队列、staging/回读
-  viewport_renderer.cpp       选层、覆盖计算、GPU 采样/缩放与视口输出
-  tile_cache.cpp              GPU 纹理 LRU + CPU 瓦片/回读缓存
-  thread_pool.cpp             解码、预取与拷贝调度
-tests/contract_test.cpp *     opcode 编号与契约版本的一致性校验（headless）
-cmake/aarch64-linux-gnu.cmake *  Linux arm64 交叉编译工具链
-scripts/build_windows.cmd *   Visual Studio 2022 本地构建
-.github/workflows/ci.yml *    三平台编译门禁 + 契约测试
-shaders/                      视口采样、缩放、YUV→RGB、格式转换着色器（待实现）
+CMakeLists.txt                插件库、核心库与无界面测试构建定义
+src/                          插件入口、容器探测、解码与视口管线
+  loader_plugin_entry.cpp     ivPluginGetApiV1 + 握手 + opcode 路由
+  loader_session.h/.cpp       实例、句柄表、七个操作的接入点
+  loader_contract_names.h/.cpp opcode/config 名称（error_text 与测试共用）
+  source.h/.cpp               容器识别、数据源与瓦片访问
+  format_tiff.h/.cpp          TIFF/BigTIFF IFD/SubIFD、tile/strip 与像素解码
+  format_single.h/.cpp        JPEG/PNG 单块容器适配
+  decoder_backend.h           解码后端接口
+  decoder_tiff_codecs.cpp     PackBits/LZW/Deflate 与块解码
+  decoder_stb.cpp             JPEG/PNG 字节解码
+  file_reader.h/.cpp          有界文件读取
+  image_types.h               层与瓦片内部类型
+  pixel_format.h/.cpp         像素格式转换与写入
+  tile_cache.h/.cpp           内存瓦片 LRU 缓存
+  view_renderer.h/.cpp        选层、采样、旋转/翻转与视口输出
+tests/contract_test.cpp       契约编号与版本一致性校验（headless）
+tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG 与 READ_VIEW 测试
+cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
+scripts/build_windows.cmd     Visual Studio 2022 本地构建
+.github/workflows/ci.yml      三平台编译门禁 + 契约测试
+third_party/stb               JPEG/PNG 解码支持与许可证
 third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.3.0，加载契约来自这里）
 docs/design.md                设计文档（契约、数据模型、解码与视口管线）
 ```

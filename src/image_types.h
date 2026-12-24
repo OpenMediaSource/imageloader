@@ -1,0 +1,73 @@
+#ifndef IMAGELOADER_IMAGE_TYPES_H
+#define IMAGELOADER_IMAGE_TYPES_H
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "imageloader/loader_contract.h"
+
+namespace imageloader
+{
+    constexpr uint64_t kDefaultMaxTilePixels = 64ull * 1024ull * 1024ull;
+    constexpr uint64_t kMaxTileBytes = 1024ull * 1024ull * 1024ull;
+    constexpr uint64_t kDefaultCacheBytes = 512ull * 1024ull * 1024ull;
+
+    struct LevelInfo
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t tile_width = 0;
+        uint32_t tile_height = 0;
+        uint32_t tiles_x = 0;
+        uint32_t tiles_y = 0;
+        uint32_t format = IVP_FORMAT_UNKNOWN;
+        uint32_t compression = IVP_LOAD_CODEC_UNKNOWN;
+        uint32_t codec_profile = 0;
+        uint32_t flags = 0;
+    };
+
+    struct DecodedTile
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = IVP_FORMAT_UNKNOWN;
+        uint32_t stride = 0;
+        std::vector<uint8_t> pixels;
+        uint64_t source_bytes = 0;
+        uint64_t decode_us = 0;
+    };
+
+    struct TileLocation
+    {
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+
+    class FormatAdapter
+    {
+    public:
+        virtual ~FormatAdapter() = default;
+
+        virtual uint32_t Container() const = 0;
+        virtual uint32_t SourceFlags() const = 0;
+        virtual const char* FormatName() const = 0;
+        virtual uint32_t LevelCount() const = 0;
+        virtual const LevelInfo& Level(uint32_t index) const = 0;
+        virtual bool IsSingleBlock() const { return false; }
+        virtual uint32_t PlaneCount(uint32_t level) const
+        {
+            (void)level;
+            return 1;
+        }
+        virtual bool EnsureTileIndex(uint32_t level, std::string& error) = 0;
+        virtual bool GetTileLocation(uint32_t level, uint32_t plane, uint32_t tx,
+            uint32_t ty, TileLocation& out, std::string& error) = 0;
+        virtual IvpStatus DecodeTile(uint32_t level, uint32_t tx, uint32_t ty,
+            uint32_t format, uint64_t max_pixels, DecodedTile& out,
+            std::string& error) = 0;
+        virtual uint64_t FileSize() const = 0;
+    };
+} // namespace imageloader
+
+#endif // IMAGELOADER_IMAGE_TYPES_H

@@ -1,10 +1,17 @@
 #include "loader_session.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <utility>
+#include <vector>
 
 #include "imageloader/loader_contract.h"
 #include "loader_contract_names.h"
+#include "pixel_format.h"
+#include "view_renderer.h"
 
 namespace imageloader
 {
@@ -15,15 +22,219 @@ namespace imageloader
             std::strncpy(response.error_text, text.c_str(), IVP_MAX_ERROR_TEXT - 1);
             response.error_text[IVP_MAX_ERROR_TEXT - 1] = '\0';
         }
+
+        void SetOk(IvpInvokeResponse& response)
+        {
+            response.status = static_cast<uint32_t>(IVP_STATUS_OK);
+            response.error_text[0] = '\0';
+        }
+
+        int FindRoleIndex(const IvpInvokeRequest& request, uint32_t role,
+            uint32_t ordinal)
+        {
+            if (request.buffers == nullptr)
+                return -1;
+            uint32_t seen = 0;
+            for (uint32_t i = 0; i < request.buffer_count; ++i)
+            {
+                if (request.buffers[i].desc.role != role)
+                    continue;
+                if (seen == ordinal)
+                    return static_cast<int>(i);
+                ++seen;
+            }
+            return -1;
+        }
+
+        IvpBuffer* BufferAt(IvpInvokeRequest const& request,
+            IvpInvokeResponse& response, int index)
+        {
+            if (index < 0)
+                return nullptr;
+            if (response.buffers != nullptr &&
+                static_cast<uint32_t>(index) < response.buffer_count)
+            {
+                return &response.buffers[index];
+            }
+            if (request.buffers != nullptr &&
+                static_cast<uint32_t>(index) < request.buffer_count)
+            {
+                return const_cast<IvpBuffer*>(&request.buffers[index]);
+            }
+            return nullptr;
+        }
+
+        IvpBuffer* OutputBuffer(const IvpInvokeRequest& request,
+            IvpInvokeResponse& response, uint32_t ordinal)
+        {
+            return BufferAt(request, response,
+                FindRoleIndex(request, IVP_ROLE_OUTPUT, ordinal));
+        }
+
+        int32_t ToI32(uint64_t value)
+        {
+            return value > static_cast<uint64_t>(INT32_MAX)
+                ? INT32_MAX
+                : static_cast<int32_t>(value);
+        }
+
+        void SetBufferDesc(IvpBuffer& buffer, uint64_t size_bytes,
+            uint32_t width, uint32_t height, uint32_t channels, uint32_t stride,
+            uint32_t format)
+        {
+            IvpBufferDesc& desc = buffer.desc;
+            desc.struct_size = sizeof(IvpBufferDesc);
+            desc.format = format;
+            desc.width = ToI32(width);
+            desc.height = ToI32(height);
+            desc.channels = static_cast<int32_t>(channels);
+            desc.stride = ToI32(stride);
+            desc.size = size_bytes;
+        }
+
+        bool ReadPath(const IvpInvokeRequest& request, std::string& path,
+            std::string& error)
+        {
+            const int index = FindRoleIndex(request, IVP_ROLE_INPUT, 0);
+            if (index < 0)
+            {
+                error = "missing input path buffer";
+                return false;
+            }
+            const IvpBuffer& buffer = request.buffers[index];
+            if (buffer.data == nullptr || buffer.desc.size == 0)
+            {
+                error = "input path buffer is empty";
+                return false;
+            }
+            if (buffer.desc.size > 1024u * 1024u)
+            {
+                error = "input path is too long";
+                return false;
+            }
+            path.assign(static_cast<const char*>(buffer.data),
+                static_cast<size_t>(buffer.desc.size));
+            if (path.find('\0') != std::string::npos)
+            {
+                error = "input path contains an embedded NUL";
+                return false;
+            }
+            return true;
+        }
+
+        template <typename T>
+        bool ReadConfigStruct(const IvpInvokeRequest& request,
+            uint32_t expected_kind, T& out, std::string& error)
+        {
+            if (request.config.data == nullptr ||
+                request.config.size < sizeof(T))
+            {
+                error = "config blob is too small";
+                return false;
+            }
+            if (request.config.kind != expected_kind)
+            {
+                error = "unexpected config kind";
+                return false;
+            }
+            std::memcpy(&out, request.config.data, sizeof(T));
+            if (out.struct_size < sizeof(T))
+            {
+                error = "config struct_size is too small";
+                return false;
+            }
+            return true;
+        }
+
+        bool ExtractHandle(const IvpConfigBlob& blob, uint32_t expected_kind,
+            uint32_t& handle, std::string& error)
+        {
+            if (blob.kind != expected_kind)
+            {
+                error = "unexpected config kind";
+                return false;
+            }
+            if (blob.data == nullptr || blob.size < 4)
+            {
+                error = "config blob does not carry a handle";
+                return false;
+            }
+            uint32_t first = 0;
+            std::memcpy(&first, blob.data, 4);
+            uint32_t value = first;
+            if (blob.size >= 8)
+            {
+                uint32_t second = 0;
+                std::memcpy(&second, static_cast<const uint8_t*>(blob.data) + 4, 4);
+                if (first >= 8 && first <= blob.size && (first % 4u) == 0 &&
+                    second != 0)
+                {
+                    value = second;
+                }
+            }
+            if (value == 0)
+            {
+                error = "invalid zero handle";
+                return false;
+            }
+            handle = value;
+            return true;
+        }
+
+        void FillInstanceDesc(IvpLoadInstanceDesc& desc, uint32_t handle,
+            const Source& source)
+        {
+            const SourceStats stats = source.Stats();
+            desc = IvpLoadInstanceDesc{};
+            desc.struct_size = sizeof(IvpLoadInstanceDesc);
+            desc.contract_version = IVP_LOAD_CONTRACT_VERSION;
+            desc.handle = handle;
+            desc.capabilities = IVP_LOAD_CAP_VIEW_SAMPLE;
+            if (source.HasNativePyramid())
+                desc.capabilities |= IVP_LOAD_CAP_NATIVE_PYRAMID;
+            desc.backend_active = IVP_LOAD_BACKEND_CPU;
+            desc.flags = 0;
+            desc.reserved = 0;
+            desc.width = source.Width();
+            desc.height = source.Height();
+            desc.pixel_count = source.PixelCount();
+            desc.cpu_budget_bytes = stats.cache_budget_bytes;
+            desc.gpu_budget_bytes = 0;
+            desc.cpu_cache_bytes = stats.cache_bytes;
+            desc.gpu_cache_bytes = 0;
+            desc.cache_hits = stats.cache_hits;
+            desc.cache_misses = stats.cache_misses;
+            desc.hardware_fallbacks = stats.hardware_fallbacks;
+            desc.last_decode_us = stats.last_decode_us;
+            desc.last_view_us = stats.last_view_us;
+        }
+
+        void FillLevelDesc(IvpLoadLevelDesc& desc, const LevelInfo& level)
+        {
+            desc = IvpLoadLevelDesc{};
+            desc.struct_size = sizeof(IvpLoadLevelDesc);
+            desc.width = level.width;
+            desc.height = level.height;
+            desc.tile_width = level.tile_width;
+            desc.tile_height = level.tile_height;
+            desc.tiles_x = level.tiles_x;
+            desc.tiles_y = level.tiles_y;
+            desc.format = level.format;
+            desc.compression = level.compression;
+            desc.codec_profile = level.codec_profile;
+            desc.flags = level.flags;
+        }
     } // namespace
 
     IvpStatus Session::Fail(IvpInvokeResponse& response, IvpStatus status,
         std::string message)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        last_error_ = std::move(message);
-        response.status = static_cast<uint32_t>(status);
-        CopyError(response, last_error_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_error_ = std::move(message);
+            response.status = static_cast<uint32_t>(status);
+            CopyError(response, last_error_);
+        }
         return status;
     }
 
@@ -37,76 +248,523 @@ namespace imageloader
         return Fail(response, IVP_STATUS_UNSUPPORTED, std::move(message));
     }
 
+    std::shared_ptr<Source> Session::FindSource(uint32_t handle) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sources_.find(handle);
+        if (it == sources_.end())
+            return nullptr;
+        return it->second.source;
+    }
+
+    bool Session::IsCancelled(uint32_t requestId) const
+    {
+        if (requestId == 0)
+            return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return cancelled_.find(requestId) != cancelled_.end();
+    }
+
     IvpStatus Session::Dispatch(const IvpInvokeRequest& request,
         IvpInvokeResponse& response)
     {
-        switch (request.opcode)
+        response.status = static_cast<uint32_t>(IVP_STATUS_OK);
+        response.error_text[0] = '\0';
+        IvpStatus status = IVP_STATUS_UNSUPPORTED;
+        try
         {
-        case IVP_LOAD_PROBE: return Probe(request, response);
-        case IVP_LOAD_OPEN: return Open(request, response);
-        case IVP_LOAD_INFO: return Info(request, response);
-        case IVP_LOAD_READ_TILE: return ReadTile(request, response);
-        case IVP_LOAD_PREFETCH: return Prefetch(request, response);
-        case IVP_LOAD_CLOSE: return Close(request, response);
-        case IVP_LOAD_READ_VIEW: return ReadView(request, response);
-        default:
-            return Fail(response, IVP_STATUS_UNSUPPORTED, "unknown opcode");
+            switch (request.opcode)
+            {
+            case IVP_LOAD_PROBE: status = Probe(request, response); break;
+            case IVP_LOAD_OPEN: status = Open(request, response); break;
+            case IVP_LOAD_INFO: status = Info(request, response); break;
+            case IVP_LOAD_READ_TILE: status = ReadTile(request, response); break;
+            case IVP_LOAD_PREFETCH: status = Prefetch(request, response); break;
+            case IVP_LOAD_CLOSE: status = Close(request, response); break;
+            case IVP_LOAD_READ_VIEW: status = ReadView(request, response); break;
+            default:
+                status = Fail(response, IVP_STATUS_UNSUPPORTED, "unknown opcode");
+                break;
+            }
         }
+        catch (const std::bad_alloc&)
+        {
+            status = Fail(response, IVP_STATUS_OUT_OF_MEMORY, "out of memory");
+        }
+        catch (const std::exception&)
+        {
+            status = Fail(response, IVP_STATUS_PLUGIN_ERROR, "internal error");
+        }
+        catch (...)
+        {
+            status = Fail(response, IVP_STATUS_PLUGIN_ERROR, "internal error");
+        }
+        if (request.request_id != 0)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            cancelled_.erase(request.request_id);
+        }
+        return status;
     }
 
-    // Each operation below is the attachment point named in docs/design.md
-    // section 17. They stay one-line stubs until the stage that owns them lands;
-    // keeping them separate (instead of one generic branch) is what makes the
-    // diff of that landing readable.
-
-    IvpStatus Session::Probe(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::Probe(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_PROBE, response);
+        if (request.config.kind != IVP_LOAD_CONFIG_PROBE &&
+            request.config.kind != IVP_CONFIG_DEFAULT)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "PROBE config kind is wrong");
+        std::string error;
+        std::string path;
+        if (!ReadPath(request, path, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        std::shared_ptr<Source> source;
+        const IvpStatus st = Source::Open(path, source, error);
+        if (st != IVP_STATUS_OK)
+            return Fail(response, st, error);
+        if (!source)
+            return Fail(response, IVP_STATUS_PLUGIN_ERROR, "source open returned null");
+
+        const uint32_t level_count = source->LevelCount();
+        const uint64_t need = sizeof(IvpLoadSourceDesc) +
+            static_cast<uint64_t>(level_count) * sizeof(IvpLoadLevelDesc);
+        IvpBuffer* out = OutputBuffer(request, response, 0);
+        if (out == nullptr)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "PROBE needs output buffer [0]");
+
+        std::vector<uint8_t> blob(static_cast<size_t>(need), 0);
+        IvpLoadSourceDesc source_desc{};
+        source_desc.struct_size = sizeof(IvpLoadSourceDesc);
+        source_desc.contract_version = IVP_LOAD_CONTRACT_VERSION;
+        source_desc.container = source->Container();
+        source_desc.flags = source->SourceFlags();
+        source_desc.level_count = level_count;
+        source_desc.reserved = 0;
+        source_desc.width = source->Width();
+        source_desc.height = source->Height();
+        source_desc.pixel_count = source->PixelCount();
+        std::memcpy(blob.data(), &source_desc, sizeof(source_desc));
+        for (uint32_t i = 0; i < level_count; ++i)
+        {
+            IvpLoadLevelDesc level_desc{};
+            FillLevelDesc(level_desc, source->Level(i));
+            std::memcpy(blob.data() + sizeof(IvpLoadSourceDesc) +
+                    static_cast<size_t>(i) * sizeof(IvpLoadLevelDesc),
+                &level_desc, sizeof(level_desc));
+        }
+
+        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
+        if (query)
+        {
+            SetBufferDesc(*out, need, level_count, 1, 1,
+                static_cast<uint32_t>(std::min<uint64_t>(need, INT32_MAX)),
+                IVP_FORMAT_BYTES);
+            SetOk(response);
+            return IVP_STATUS_OK;
+        }
+        if (out->data == nullptr || out->desc.size < need)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "PROBE output buffer is too small");
+        std::memcpy(out->data, blob.data(), blob.size());
+        SetBufferDesc(*out, need, level_count, 1, 1,
+            static_cast<uint32_t>(std::min<uint64_t>(need, INT32_MAX)),
+            IVP_FORMAT_BYTES);
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
-    IvpStatus Session::Open(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::Open(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_OPEN, response);
+        if (request.config.kind != IVP_LOAD_CONFIG_OPEN)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "OPEN config kind is wrong");
+        std::string error;
+        std::string path;
+        if (!ReadPath(request, path, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        std::shared_ptr<Source> source;
+        const IvpStatus st = Source::Open(path, source, error);
+        if (st != IVP_STATUS_OK)
+            return Fail(response, st, error);
+
+        IvpBuffer* out = OutputBuffer(request, response, 0);
+        if (out == nullptr)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "OPEN needs output buffer [0]");
+        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
+        if (query)
+        {
+            IvpLoadInstanceDesc desc;
+            FillInstanceDesc(desc, 0, *source);
+            SetBufferDesc(*out, sizeof(desc), 1, 1, 1, sizeof(desc),
+                IVP_FORMAT_BYTES);
+            SetOk(response);
+            return IVP_STATUS_OK;
+        }
+        if (out->data == nullptr || out->desc.size < sizeof(IvpLoadInstanceDesc))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "OPEN output buffer is too small");
+
+        uint32_t handle = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            handle = next_handle_;
+            if (handle == 0)
+                handle = 1;
+            while (sources_.find(handle) != sources_.end())
+            {
+                ++handle;
+                if (handle == 0)
+                    handle = 1;
+            }
+            next_handle_ = handle + 1u;
+            if (next_handle_ == 0)
+                next_handle_ = 1;
+            SourceSlot slot;
+            slot.source = source;
+            sources_.emplace(handle, std::move(slot));
+        }
+        IvpLoadInstanceDesc desc;
+        FillInstanceDesc(desc, handle, *source);
+        std::memcpy(out->data, &desc, sizeof(desc));
+        SetBufferDesc(*out, sizeof(desc), 1, 1, 1, sizeof(desc),
+            IVP_FORMAT_BYTES);
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
-    IvpStatus Session::Info(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::Info(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_INFO, response);
+        std::string error;
+        uint32_t handle = 0;
+        if (!ExtractHandle(request.config, IVP_LOAD_CONFIG_INFO, handle, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        std::shared_ptr<Source> source = FindSource(handle);
+        if (!source)
+            return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        IvpBuffer* out = OutputBuffer(request, response, 0);
+        if (out == nullptr)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "INFO needs output buffer [0]");
+        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
+        if (query)
+        {
+            SetBufferDesc(*out, sizeof(IvpLoadInstanceDesc), 1, 1, 1,
+                sizeof(IvpLoadInstanceDesc), IVP_FORMAT_BYTES);
+            SetOk(response);
+            return IVP_STATUS_OK;
+        }
+        if (out->data == nullptr || out->desc.size < sizeof(IvpLoadInstanceDesc))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "INFO output buffer is too small");
+        IvpLoadInstanceDesc desc;
+        FillInstanceDesc(desc, handle, *source);
+        std::memcpy(out->data, &desc, sizeof(desc));
+        SetBufferDesc(*out, sizeof(desc), 1, 1, 1, sizeof(desc),
+            IVP_FORMAT_BYTES);
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
-    IvpStatus Session::ReadTile(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::ReadTile(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_READ_TILE, response);
+        IvpLoadTileRequest tile_req{};
+        std::string error;
+        if (!ReadConfigStruct(request, IVP_LOAD_CONFIG_READ_TILE, tile_req, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        if (tile_req.flags != 0)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_TILE flags must be zero");
+        std::shared_ptr<Source> source = FindSource(tile_req.handle);
+        if (!source)
+            return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        if (tile_req.level >= source->LevelCount())
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "level index out of range");
+        const LevelInfo& level = source->Level(tile_req.level);
+        uint32_t actual_w = 0;
+        uint32_t actual_h = 0;
+        if (level.tile_width == 0)
+        {
+            if (tile_req.tile_x != 0 || tile_req.tile_y != 0)
+                return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                    "tile coordinate out of range");
+            actual_w = level.width;
+            actual_h = level.height;
+        }
+        else
+        {
+            if (tile_req.tile_x >= level.tiles_x ||
+                tile_req.tile_y >= level.tiles_y)
+                return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                    "tile coordinate out of range");
+            actual_w = std::min(level.tile_width,
+                level.width - tile_req.tile_x * level.tile_width);
+            actual_h = std::min(level.tile_height,
+                level.height - tile_req.tile_y * level.tile_height);
+        }
+        const uint64_t limit = tile_req.max_tile_pixels != 0
+            ? tile_req.max_tile_pixels
+            : kDefaultMaxTilePixels;
+        if (static_cast<uint64_t>(actual_w) * actual_h > limit)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "tile exceeds max_tile_pixels");
+        uint32_t format = tile_req.format == IVP_FORMAT_UNKNOWN
+            ? level.format
+            : tile_req.format;
+        if (format == IVP_FORMAT_UNKNOWN || !IsSupportedOutputFormat(format))
+            return Fail(response, IVP_STATUS_UNSUPPORTED,
+                "requested tile output format is not supported");
+        const uint32_t bpp = FormatBytesPerPixel(format);
+        const uint32_t row_bytes = actual_w * bpp;
+        const uint64_t need = static_cast<uint64_t>(row_bytes) * actual_h;
+        IvpBuffer* out = OutputBuffer(request, response, 0);
+        if (out == nullptr)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_TILE needs output buffer [0]");
+        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
+        if (query)
+        {
+            SetBufferDesc(*out, need, actual_w, actual_h,
+                FormatChannels(format), row_bytes, format);
+            SetOk(response);
+            return IVP_STATUS_OK;
+        }
+        const uint32_t stride = out->desc.stride > 0
+            ? static_cast<uint32_t>(out->desc.stride)
+            : row_bytes;
+        if (stride < row_bytes)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "output stride is smaller than a tile row");
+        const uint64_t total = static_cast<uint64_t>(stride) * actual_h;
+        if (out->data == nullptr || out->desc.size < total)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_TILE output buffer is too small");
+
+        std::shared_ptr<const DecodedTile> tile;
+        bool cache_hit = false;
+        uint64_t bytes_read = 0;
+        const auto cancelled = [this, &request]() {
+            return IsCancelled(request.request_id);
+        };
+        const IvpStatus st = source->GetTile(tile_req.level, tile_req.tile_x,
+            tile_req.tile_y, format, limit, false, tile, cache_hit,
+            bytes_read, error, cancelled);
+        (void)bytes_read;
+        if (st != IVP_STATUS_OK)
+            return Fail(response, st, error);
+        if (!tile || tile->width != actual_w || tile->height != actual_h ||
+            tile->format != format)
+            return Fail(response, IVP_STATUS_PLUGIN_ERROR,
+                "decoded tile geometry or format mismatch");
+        uint8_t* dst = static_cast<uint8_t*>(out->data);
+        for (uint32_t y = 0; y < actual_h; ++y)
+        {
+            std::memcpy(dst + static_cast<size_t>(y) * stride,
+                tile->pixels.data() + static_cast<size_t>(y) * tile->stride,
+                row_bytes);
+        }
+        SetBufferDesc(*out, total, actual_w, actual_h, FormatChannels(format),
+            stride, format);
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
-    IvpStatus Session::Prefetch(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::Prefetch(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_PREFETCH, response);
+        IvpLoadPrefetchRequest header{};
+        std::string error;
+        if (!ReadConfigStruct(request, IVP_LOAD_CONFIG_PREFETCH, header, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        if (header.reserved != 0)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "PREFETCH reserved field must be zero");
+        const uint64_t items_bytes = static_cast<uint64_t>(header.item_count) *
+            sizeof(IvpLoadPrefetchItem);
+        if (items_bytes > request.config.size - sizeof(header))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "PREFETCH item array is truncated");
+        std::shared_ptr<Source> source = FindSource(header.handle);
+        if (!source)
+            return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        const uint8_t* base = static_cast<const uint8_t*>(request.config.data) +
+            sizeof(header);
+        for (uint32_t i = 0; i < header.item_count; ++i)
+        {
+            IvpLoadPrefetchItem item{};
+            std::memcpy(&item, base + static_cast<size_t>(i) * sizeof(item),
+                sizeof(item));
+            if (item.flags != 0)
+                return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                    "PREFETCH item flags must be zero");
+            if (item.level >= source->LevelCount())
+                return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                    "PREFETCH level index out of range");
+            const LevelInfo& level = source->Level(item.level);
+            if (level.tile_width == 0)
+            {
+                if (item.tile_x != 0 || item.tile_y != 0)
+                    return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                        "PREFETCH tile coordinate out of range");
+            }
+            else if (item.tile_x >= level.tiles_x ||
+                item.tile_y >= level.tiles_y)
+            {
+                return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                    "PREFETCH tile coordinate out of range");
+            }
+        }
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
-    IvpStatus Session::Close(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::Close(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_CLOSE, response);
+        std::string error;
+        uint32_t handle = 0;
+        if (!ExtractHandle(request.config, IVP_LOAD_CONFIG_CLOSE, handle, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            erased = sources_.erase(handle) != 0;
+        }
+        if (!erased)
+            return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
-    IvpStatus Session::ReadView(const IvpInvokeRequest& request, IvpInvokeResponse& response)
+    IvpStatus Session::ReadView(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
     {
-        (void)request;
-        return NotYet(IVP_LOAD_READ_VIEW, response);
+        IvpLoadViewRequest view_req{};
+        std::string error;
+        if (!ReadConfigStruct(request, IVP_LOAD_CONFIG_READ_VIEW, view_req, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        if (view_req.reserved != 0 ||
+            view_req.preferred_backend > IVP_LOAD_BACKEND_CPU)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "invalid READ_VIEW reserved/backend field");
+        std::shared_ptr<Source> source = FindSource(view_req.handle);
+        if (!source)
+            return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        IvpBuffer* out = OutputBuffer(request, response, 0);
+        IvpBuffer* info_buf = OutputBuffer(request, response, 1);
+        if (out == nullptr)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_VIEW needs output buffer [0]");
+        auto write_meta = [&](const IvpLoadViewInfo& meta) -> bool {
+            if (info_buf == nullptr)
+                return true;
+            if ((info_buf->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0)
+                return true;
+            if (info_buf->data == nullptr ||
+                info_buf->desc.size < sizeof(IvpLoadViewInfo))
+                return false;
+            std::memcpy(info_buf->data, &meta, sizeof(meta));
+            SetBufferDesc(*info_buf, sizeof(meta), 1, 1, 1, sizeof(meta),
+                IVP_FORMAT_BYTES);
+            return true;
+        };
+        ViewPlan plan;
+        IvpStatus st = PlanView(*source, view_req, plan, error);
+        if (st != IVP_STATUS_OK)
+        {
+            if (st == IVP_STATUS_OUT_OF_MEMORY && source->IsSingleBlock())
+            {
+                IvpLoadViewInfo meta{};
+                meta.struct_size = sizeof(meta);
+                meta.flags = IVP_LOAD_INFO_NEEDS_PRETILE;
+                meta.quality_achieved = view_req.quality;
+                write_meta(meta);
+            }
+            return Fail(response, st, error);
+        }
+        const uint32_t bpp = FormatBytesPerPixel(plan.format);
+        const uint32_t row_bytes = plan.out_width * bpp;
+        const uint64_t need = static_cast<uint64_t>(row_bytes) * plan.out_height;
+        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
+        if (query)
+        {
+            SetBufferDesc(*out, need, plan.out_width, plan.out_height,
+                FormatChannels(plan.format), row_bytes, plan.format);
+            if (info_buf != nullptr)
+            {
+                SetBufferDesc(*info_buf, sizeof(IvpLoadViewInfo), 1, 1, 1,
+                    sizeof(IvpLoadViewInfo), IVP_FORMAT_BYTES);
+            }
+            SetOk(response);
+            return IVP_STATUS_OK;
+        }
+        const uint32_t stride = out->desc.stride > 0
+            ? static_cast<uint32_t>(out->desc.stride)
+            : row_bytes;
+        if (stride < row_bytes)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "viewport output stride is too small");
+        const uint64_t total = static_cast<uint64_t>(stride) * plan.out_height;
+        if (out->data == nullptr || out->desc.size < total)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_VIEW output buffer is too small");
+        if (info_buf != nullptr &&
+            (info_buf->data == nullptr ||
+                info_buf->desc.size < sizeof(IvpLoadViewInfo)))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_VIEW metadata buffer is too small");
+
+        std::vector<uint8_t> pixels;
+        IvpLoadViewInfo meta{};
+        const auto cancelled = [this, &request]() {
+            return IsCancelled(request.request_id);
+        };
+        st = RenderView(*source, plan, pixels, meta, cancelled, error);
+        if (st != IVP_STATUS_OK)
+        {
+            if (meta.struct_size == 0)
+            {
+                meta.struct_size = sizeof(meta);
+                meta.level = plan.level;
+                meta.quality_achieved = plan.quality;
+            }
+            if (st == IVP_STATUS_OUT_OF_MEMORY && source->IsSingleBlock())
+                meta.flags |= IVP_LOAD_INFO_NEEDS_PRETILE;
+            write_meta(meta);
+            return Fail(response, st, error);
+        }
+
+        uint8_t* dst = static_cast<uint8_t*>(out->data);
+        for (uint32_t y = 0; y < plan.out_height; ++y)
+        {
+            std::memcpy(dst + static_cast<size_t>(y) * stride,
+                pixels.data() + static_cast<size_t>(y) * row_bytes, row_bytes);
+        }
+        SetBufferDesc(*out, total, plan.out_width, plan.out_height,
+            FormatChannels(plan.format), stride, plan.format);
+        if (info_buf != nullptr)
+        {
+            std::memcpy(info_buf->data, &meta, sizeof(meta));
+            SetBufferDesc(*info_buf, sizeof(meta), 1, 1, 1, sizeof(meta),
+                IVP_FORMAT_BYTES);
+        }
+        SetOk(response);
+        return IVP_STATUS_OK;
     }
 
     void Session::Cancel(uint32_t requestId)
     {
-        // Nothing is in flight yet, so cancellation only records the id. The
-        // decoders will check it at tile boundaries once they exist.
+        if (requestId == 0)
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
-        last_cancelled_request_ = requestId;
+        if (cancelled_.size() >= 1024)
+            cancelled_.clear();
+        cancelled_.insert(requestId);
     }
 
     const char* Session::LastError() const

@@ -1,0 +1,1661 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "imageloader/loader_contract.h"
+#include "loader_session.h"
+#include "pixel_format.h"
+
+namespace
+{
+    int g_failures = 0;
+
+    void Check(bool condition, const char* what)
+    {
+        if (condition)
+            return;
+        std::printf("FAIL %s\n", what);
+        ++g_failures;
+    }
+
+    void Put16(std::vector<uint8_t>& out, uint16_t v)
+    {
+        out.push_back(static_cast<uint8_t>(v & 0xffu));
+        out.push_back(static_cast<uint8_t>(v >> 8));
+    }
+
+    void Put32(std::vector<uint8_t>& out, uint32_t v)
+    {
+        out.push_back(static_cast<uint8_t>(v & 0xffu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+    }
+
+    struct Entry
+    {
+        uint16_t tag;
+        uint16_t type;
+        uint32_t count;
+        uint32_t value;
+    };
+
+    std::vector<uint8_t> MakeTiledTiff()
+    {
+        const uint32_t width = 4;
+        const uint32_t height = 4;
+        const uint32_t tile_w = 2;
+        const uint32_t tile_h = 2;
+        const uint32_t tiles_x = 2;
+        const uint32_t tiles_y = 2;
+        auto pixel = [](uint32_t x, uint32_t y) {
+            return std::array<uint8_t, 3>{
+                static_cast<uint8_t>(10 + x * 20),
+                static_cast<uint8_t>(20 + y * 20),
+                30};
+        };
+        std::vector<uint8_t> data;
+        for (uint32_t ty = 0; ty < tiles_y; ++ty)
+        {
+            for (uint32_t tx = 0; tx < tiles_x; ++tx)
+            {
+                for (uint32_t y = 0; y < tile_h; ++y)
+                {
+                    for (uint32_t x = 0; x < tile_w; ++x)
+                    {
+                        const auto p = pixel(tx * tile_w + x, ty * tile_h + y);
+                        data.insert(data.end(), p.begin(), p.end());
+                    }
+                }
+            }
+        }
+        const uint32_t tile_bytes = tile_w * tile_h * 3;
+        const uint32_t tile_count = tiles_x * tiles_y;
+        const uint32_t ifd_offset = static_cast<uint32_t>(8 + data.size());
+        const uint32_t entry_count = 12;
+        const uint32_t ifd_size = 2 + entry_count * 12 + 4;
+        const uint32_t bits_offset = ifd_offset + ifd_size;
+        const uint32_t tile_offsets_offset = bits_offset + 6;
+        const uint32_t tile_counts_offset = tile_offsets_offset + tile_count * 4;
+
+        std::vector<uint8_t> out;
+        out.push_back('I');
+        out.push_back('I');
+        Put16(out, 42);
+        Put32(out, ifd_offset);
+        out.insert(out.end(), data.begin(), data.end());
+
+        Put16(out, entry_count);
+        auto add = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
+            Put16(out, tag);
+            Put16(out, type);
+            Put32(out, count);
+            Put32(out, value);
+        };
+        add(256, 4, 1, width);
+        add(257, 4, 1, height);
+        add(258, 3, 3, bits_offset);
+        add(259, 3, 1, 1);
+        add(262, 3, 1, 2);
+        add(277, 3, 1, 3);
+        add(284, 3, 1, 1);
+        add(322, 4, 1, tile_w);
+        add(323, 4, 1, tile_h);
+        add(324, 4, tile_count, tile_offsets_offset);
+        add(325, 4, tile_count, tile_counts_offset);
+        add(339, 3, 1, 1);
+        Put32(out, 0);
+
+        Put16(out, 8); Put16(out, 8); Put16(out, 8);
+        for (uint32_t i = 0; i < tile_count; ++i)
+            Put32(out, static_cast<uint32_t>(8 + i * tile_bytes));
+        for (uint32_t i = 0; i < tile_count; ++i)
+            Put32(out, tile_bytes);
+        return out;
+    }
+
+    void Put64(std::vector<uint8_t>& out, uint64_t v)
+    {
+        Put32(out, static_cast<uint32_t>(v & 0xffffffffull));
+        Put32(out, static_cast<uint32_t>(v >> 32));
+    }
+
+    std::vector<uint8_t> MakeBigTiffPyramid()
+    {
+        const uint64_t base_offset = 16;
+        const uint64_t lvl1_offset = 64;
+        const uint64_t ifd0_offset = 76;
+        const uint64_t ifd0_size = 8 + 12 * 20 + 8;
+        const uint64_t bits0_offset = ifd0_offset + ifd0_size;
+        const uint64_t offsets0_offset = bits0_offset + 6;
+        const uint64_t counts0_offset = offsets0_offset + 32;
+        const uint64_t ifd1_offset = counts0_offset + 32;
+        const uint64_t bits1_offset = ifd1_offset + (8 + 11 * 20 + 8);
+
+        std::vector<uint8_t> out;
+        out.push_back('I');
+        out.push_back('I');
+        Put16(out, 43);
+        Put16(out, 8);
+        Put16(out, 0);
+        Put64(out, ifd0_offset);
+
+        auto pixel0 = [](uint32_t x, uint32_t y) {
+            return std::array<uint8_t, 3>{static_cast<uint8_t>(10 + x * 20),
+                static_cast<uint8_t>(20 + y * 20), 30};
+        };
+        for (uint32_t ty = 0; ty < 2; ++ty)
+            for (uint32_t tx = 0; tx < 2; ++tx)
+                for (uint32_t y = 0; y < 2; ++y)
+                    for (uint32_t x = 0; x < 2; ++x)
+                    {
+                        const auto p = pixel0(tx * 2 + x, ty * 2 + y);
+                        out.insert(out.end(), p.begin(), p.end());
+                    }
+        auto pixel1 = [](uint32_t x, uint32_t y) {
+            return std::array<uint8_t, 3>{static_cast<uint8_t>(90 + x * 10),
+                static_cast<uint8_t>(100 + y * 10), 110};
+        };
+        for (uint32_t y = 0; y < 2; ++y)
+            for (uint32_t x = 0; x < 2; ++x)
+            {
+                const auto p = pixel1(x, y);
+                out.insert(out.end(), p.begin(), p.end());
+            }
+
+        auto put_entry = [&](uint16_t tag, uint16_t type, uint64_t count,
+                             uint64_t value) {
+            Put16(out, tag);
+            Put16(out, type);
+            Put64(out, count);
+            Put64(out, value);
+        };
+        const uint64_t bits_inline = 8ull | (8ull << 16) | (8ull << 32);
+        Put64(out, 12);
+        put_entry(256, 4, 1, 4);
+        put_entry(257, 4, 1, 4);
+        put_entry(258, 3, 3, bits_inline);
+        put_entry(259, 3, 1, 1);
+        put_entry(262, 3, 1, 2);
+        put_entry(277, 3, 1, 3);
+        put_entry(284, 3, 1, 1);
+        put_entry(322, 4, 1, 2);
+        put_entry(323, 4, 1, 2);
+        put_entry(324, 16, 4, offsets0_offset);
+        put_entry(325, 16, 4, counts0_offset);
+        put_entry(330, 18, 1, ifd1_offset);
+        Put64(out, 0);
+        Put16(out, 8); Put16(out, 8); Put16(out, 8);
+        for (uint32_t i = 0; i < 4; ++i)
+            Put64(out, base_offset + i * 12);
+        for (uint32_t i = 0; i < 4; ++i)
+            Put64(out, 12);
+
+        Put64(out, 11);
+        put_entry(256, 4, 1, 2);
+        put_entry(257, 4, 1, 2);
+        put_entry(258, 3, 3, bits_inline);
+        put_entry(259, 3, 1, 1);
+        put_entry(262, 3, 1, 2);
+        put_entry(277, 3, 1, 3);
+        put_entry(284, 3, 1, 1);
+        put_entry(322, 4, 1, 2);
+        put_entry(323, 4, 1, 2);
+        put_entry(324, 16, 1, lvl1_offset);
+        put_entry(325, 16, 1, 12);
+        Put64(out, 0);
+        Put16(out, 8); Put16(out, 8); Put16(out, 8);
+        return out;
+    }
+
+    std::vector<uint8_t> PackBitsEncode(const std::vector<uint8_t>& raw)
+    {
+        std::vector<uint8_t> out;
+        size_t i = 0;
+        while (i < raw.size())
+        {
+            size_t run = 1;
+            while (i + run < raw.size() && run < 128 && raw[i + run] == raw[i])
+                ++run;
+            if (run >= 2)
+            {
+                out.push_back(static_cast<uint8_t>(1 - static_cast<int>(run)));
+                out.push_back(raw[i]);
+                i += run;
+            }
+            else
+            {
+                size_t literal = 0;
+                while (i + literal < raw.size() && literal < 128)
+                {
+                    if (i + literal + 1 < raw.size() &&
+                        raw[i + literal] == raw[i + literal + 1])
+                        break;
+                    ++literal;
+                }
+                if (literal == 0)
+                    literal = 1;
+                out.push_back(static_cast<uint8_t>(literal - 1));
+                out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(i),
+                    raw.begin() + static_cast<ptrdiff_t>(i + literal));
+                i += literal;
+            }
+        }
+        return out;
+    }
+
+    std::vector<uint8_t> LzwLiteralEncode(const std::vector<uint8_t>& raw)
+    {
+        std::vector<uint8_t> bits;
+        auto write = [&](uint32_t code, int width) {
+            for (int b = width - 1; b >= 0; --b)
+                bits.push_back(static_cast<uint8_t>((code >> b) & 1u));
+        };
+        write(256, 9);
+        for (uint8_t byte : raw)
+            write(byte, 9);
+        write(257, 9);
+        std::vector<uint8_t> out((bits.size() + 7) / 8, 0);
+        for (size_t i = 0; i < bits.size(); ++i)
+            out[i / 8] |= static_cast<uint8_t>(bits[i] << (7 - (i % 8)));
+        return out;
+    }
+
+    struct TiffSpec
+    {
+        uint32_t width = 4;
+        uint32_t height = 4;
+        uint32_t tile_width = 2;
+        uint32_t tile_height = 2;
+        uint16_t bits = 8;
+        uint16_t samples = 3;
+        uint16_t photometric = 2;
+        uint16_t compression = 1;
+        uint16_t planar = 1;
+        uint16_t predictor = 1;
+        uint16_t sample_format = 1;
+        bool tiled = true;
+        bool omit_counts = false;
+        std::vector<uint8_t> color_map;
+        std::vector<std::vector<uint8_t>> blocks;
+    };
+
+    std::vector<uint8_t> BuildClassicTiff(const TiffSpec& spec)
+    {
+        struct TagDef
+        {
+            uint16_t tag;
+            uint16_t type;
+            uint32_t count;
+            uint32_t value;
+            std::vector<uint8_t> ext;
+        };
+        std::vector<TagDef> tags;
+        auto add = [&](uint16_t tag, uint16_t type, uint32_t count,
+                       uint32_t value) {
+            tags.push_back(TagDef{tag, type, count, value, {}});
+        };
+        std::vector<uint8_t> bits;
+        for (uint16_t i = 0; i < spec.samples; ++i)
+            Put16(bits, spec.bits);
+        if (bits.size() <= 4)
+        {
+            uint32_t inline_bits = 0;
+            for (size_t i = 0; i < bits.size(); ++i)
+                inline_bits |= static_cast<uint32_t>(bits[i]) << (i * 8);
+            add(258, 3, spec.samples, inline_bits);
+        }
+        else
+        {
+            tags.push_back(TagDef{258, 3, spec.samples, 0, bits});
+        }
+        add(256, 4, 1, spec.width);
+        add(257, 4, 1, spec.height);
+        add(259, 3, 1, spec.compression);
+        add(262, 3, 1, spec.photometric);
+        add(277, 3, 1, spec.samples);
+        add(284, 3, 1, spec.planar);
+        if (spec.predictor != 1)
+            add(317, 3, 1, spec.predictor);
+        if (spec.sample_format != 1)
+            add(339, 3, 1, spec.sample_format);
+        if (!spec.color_map.empty())
+            tags.push_back(TagDef{320, 3,
+                static_cast<uint32_t>(spec.color_map.size() / 2), 0,
+                spec.color_map});
+        if (spec.tiled)
+        {
+            add(322, 4, 1, spec.tile_width);
+            add(323, 4, 1, spec.tile_height);
+        }
+        else
+        {
+            add(278, 4, 1, spec.tile_height);
+        }
+
+        std::vector<uint8_t> data;
+        std::vector<uint32_t> offsets;
+        std::vector<uint32_t> counts;
+        for (const auto& block : spec.blocks)
+        {
+            offsets.push_back(static_cast<uint32_t>(8 + data.size()));
+            counts.push_back(static_cast<uint32_t>(block.size()));
+            data.insert(data.end(), block.begin(), block.end());
+        }
+        std::vector<uint8_t> off_bytes;
+        std::vector<uint8_t> count_bytes;
+        for (uint32_t v : offsets)
+            Put32(off_bytes, v);
+        for (uint32_t v : counts)
+            Put32(count_bytes, v);
+        const uint32_t block_count = static_cast<uint32_t>(counts.size());
+        if (spec.tiled)
+        {
+            tags.push_back(TagDef{324, 4, block_count,
+                block_count == 1 ? offsets[0] : 0,
+                block_count == 1 ? std::vector<uint8_t>{} : off_bytes});
+            if (!spec.omit_counts)
+            {
+                tags.push_back(TagDef{325, 4, block_count,
+                    block_count == 1 ? counts[0] : 0,
+                    block_count == 1 ? std::vector<uint8_t>{} : count_bytes});
+            }
+        }
+        else
+        {
+            tags.push_back(TagDef{273, 4, block_count,
+                block_count == 1 ? offsets[0] : 0,
+                block_count == 1 ? std::vector<uint8_t>{} : off_bytes});
+            if (!spec.omit_counts)
+            {
+                tags.push_back(TagDef{279, 4, block_count,
+                    block_count == 1 ? counts[0] : 0,
+                    block_count == 1 ? std::vector<uint8_t>{} : count_bytes});
+            }
+        }
+        std::sort(tags.begin(), tags.end(),
+            [](const TagDef& a, const TagDef& b) { return a.tag < b.tag; });
+
+        const uint32_t ifd_offset = static_cast<uint32_t>(8 + data.size());
+        const uint32_t ifd_size = 2 +
+            static_cast<uint32_t>(tags.size()) * 12u + 4u;
+        uint32_t aux_cursor = ifd_offset + ifd_size;
+        std::vector<uint8_t> aux;
+        for (auto& t : tags)
+        {
+            if (t.ext.empty())
+                continue;
+            t.value = aux_cursor;
+            aux.insert(aux.end(), t.ext.begin(), t.ext.end());
+            aux_cursor += static_cast<uint32_t>(t.ext.size());
+        }
+
+        std::vector<uint8_t> out;
+        out.push_back('I');
+        out.push_back('I');
+        Put16(out, 42);
+        Put32(out, ifd_offset);
+        out.insert(out.end(), data.begin(), data.end());
+        Put16(out, static_cast<uint16_t>(tags.size()));
+        for (const auto& t : tags)
+        {
+            Put16(out, t.tag);
+            Put16(out, t.type);
+            Put32(out, t.count);
+            if (t.type == 3 && t.count == 1)
+                Put16(out, static_cast<uint16_t>(t.value));
+            else
+                Put32(out, t.value);
+            if (t.type == 3 && t.count == 1)
+                Put16(out, 0);
+        }
+        Put32(out, 0);
+        out.insert(out.end(), aux.begin(), aux.end());
+        return out;
+    }
+
+    std::vector<std::array<uint8_t, 3>> TiledPixels()
+    {
+        std::vector<std::array<uint8_t, 3>> pixels;
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 4; ++x)
+                pixels.push_back({static_cast<uint8_t>(10 + x * 20),
+                    static_cast<uint8_t>(20 + y * 20), 30});
+        return pixels;
+    }
+
+    std::vector<std::vector<uint8_t>> RawRgbTiles()
+    {
+        const auto pixels = TiledPixels();
+        std::vector<std::vector<uint8_t>> blocks;
+        for (uint32_t ty = 0; ty < 2; ++ty)
+            for (uint32_t tx = 0; tx < 2; ++tx)
+            {
+                std::vector<uint8_t> raw;
+                for (uint32_t y = 0; y < 2; ++y)
+                    for (uint32_t x = 0; x < 2; ++x)
+                    {
+                        const auto& p = pixels[(ty * 2 + y) * 4 + tx * 2 + x];
+                        raw.insert(raw.end(), p.begin(), p.end());
+                    }
+                blocks.push_back(std::move(raw));
+            }
+        return blocks;
+    }
+
+    std::vector<uint8_t> MakePackBitsPredictorTiff()
+    {
+        TiffSpec spec;
+        spec.compression = 32773;
+        spec.predictor = 2;
+        auto raw_tiles = RawRgbTiles();
+        for (const auto& raw : raw_tiles)
+        {
+            std::vector<uint8_t> encoded(raw.size(), 0);
+            for (size_t i = 0; i < raw.size(); ++i)
+            {
+                const uint8_t left = (i % 6u) >= 3u ? raw[i - 3] : 0;
+                encoded[i] = static_cast<uint8_t>(raw[i] - left);
+            }
+            spec.blocks.push_back(PackBitsEncode(encoded));
+        }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeLzwPredictor16Tiff()
+    {
+        TiffSpec spec;
+        spec.width = 4;
+        spec.height = 4;
+        spec.bits = 16;
+        spec.compression = 5;
+        spec.predictor = 2;
+        const auto pixels = TiledPixels();
+        for (uint32_t ty = 0; ty < 2; ++ty)
+            for (uint32_t tx = 0; tx < 2; ++tx)
+            {
+                std::vector<uint8_t> encoded;
+                for (uint32_t y = 0; y < 2; ++y)
+                {
+                    std::vector<uint16_t> row;
+                    for (uint32_t x = 0; x < 2; ++x)
+                    {
+                        const auto& p = pixels[(ty * 2 + y) * 4 + tx * 2 + x];
+                        row.push_back(static_cast<uint16_t>(p[0] * 257u));
+                        row.push_back(static_cast<uint16_t>(p[1] * 257u));
+                        row.push_back(static_cast<uint16_t>(p[2] * 257u));
+                    }
+                    for (size_t i = 0; i < row.size(); ++i)
+                    {
+                        const uint16_t diff = i >= 3
+                            ? static_cast<uint16_t>(row[i] - row[i - 3])
+                            : row[i];
+                        Put16(encoded, diff);
+                    }
+                }
+                spec.blocks.push_back(LzwLiteralEncode(encoded));
+            }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeLzwTiff()
+    {
+        TiffSpec spec;
+        spec.compression = 5;
+        for (const auto& raw : RawRgbTiles())
+            spec.blocks.push_back(LzwLiteralEncode(raw));
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakePlanarTiff()
+    {
+        TiffSpec spec;
+        spec.planar = 2;
+        const auto pixels = TiledPixels();
+        for (uint32_t plane = 0; plane < 3; ++plane)
+            for (uint32_t ty = 0; ty < 2; ++ty)
+                for (uint32_t tx = 0; tx < 2; ++tx)
+                {
+                    std::vector<uint8_t> raw;
+                    for (uint32_t y = 0; y < 2; ++y)
+                        for (uint32_t x = 0; x < 2; ++x)
+                            raw.push_back(pixels[(ty * 2 + y) * 4 + tx * 2 + x][plane]);
+                    spec.blocks.push_back(std::move(raw));
+                }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeStripTiff()
+    {
+        TiffSpec spec;
+        spec.tiled = false;
+        spec.tile_width = 4;
+        spec.tile_height = 2;
+        const auto pixels = TiledPixels();
+        for (uint32_t strip = 0; strip < 2; ++strip)
+        {
+            std::vector<uint8_t> raw;
+            for (uint32_t y = 0; y < 2; ++y)
+                for (uint32_t x = 0; x < 4; ++x)
+                {
+                    const auto& p = pixels[(strip * 2 + y) * 4 + x];
+                    raw.insert(raw.end(), p.begin(), p.end());
+                }
+            spec.blocks.push_back(std::move(raw));
+        }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakePaletteTiff()
+    {
+        TiffSpec spec;
+        spec.samples = 1;
+        spec.photometric = 3;
+        for (uint32_t i = 0; i < 256; ++i)
+            Put16(spec.color_map, static_cast<uint16_t>(i * 257));
+        for (uint32_t i = 0; i < 256; ++i)
+            Put16(spec.color_map, static_cast<uint16_t>((255 - i) * 257));
+        for (uint32_t i = 0; i < 256; ++i)
+            Put16(spec.color_map, static_cast<uint16_t>((i / 2) * 257));
+        for (uint32_t i = 0; i < 4; ++i)
+        {
+            std::vector<uint8_t> raw(4);
+            for (uint32_t j = 0; j < 4; ++j)
+                raw[j] = static_cast<uint8_t>(i * 4 + j);
+            spec.blocks.push_back(std::move(raw));
+        }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeRgb16Tiff()
+    {
+        TiffSpec spec;
+        spec.bits = 16;
+        const auto pixels = TiledPixels();
+        for (uint32_t ty = 0; ty < 2; ++ty)
+            for (uint32_t tx = 0; tx < 2; ++tx)
+            {
+                std::vector<uint8_t> raw;
+                for (uint32_t y = 0; y < 2; ++y)
+                    for (uint32_t x = 0; x < 2; ++x)
+                    {
+                        const auto& p = pixels[(ty * 2 + y) * 4 + tx * 2 + x];
+                        for (uint8_t v : p)
+                            Put16(raw, static_cast<uint16_t>(v * 257));
+                    }
+                spec.blocks.push_back(std::move(raw));
+            }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeRectTiff()
+    {
+        TiffSpec spec;
+        spec.width = 4;
+        spec.height = 2;
+        for (uint32_t tx = 0; tx < 2; ++tx)
+        {
+            std::vector<uint8_t> raw;
+            for (uint32_t y = 0; y < 2; ++y)
+                for (uint32_t x = 0; x < 2; ++x)
+                {
+                    raw.push_back(static_cast<uint8_t>(10 + (tx * 2 + x) * 20));
+                    raw.push_back(static_cast<uint8_t>(20 + y * 20));
+                    raw.push_back(30);
+                }
+            spec.blocks.push_back(std::move(raw));
+        }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> DecodeBase64(const std::string& text)
+    {
+        std::vector<uint8_t> out;
+        uint32_t accumulator = 0;
+        int bits = 0;
+        for (char ch : text)
+        {
+            int value = -1;
+            if (ch >= 'A' && ch <= 'Z')
+                value = ch - 'A';
+            else if (ch >= 'a' && ch <= 'z')
+                value = ch - 'a' + 26;
+            else if (ch >= '0' && ch <= '9')
+                value = ch - '0' + 52;
+            else if (ch == '+')
+                value = 62;
+            else if (ch == '/')
+                value = 63;
+            else if (ch == '=')
+                break;
+            if (value < 0)
+                continue;
+            accumulator = (accumulator << 6) | static_cast<uint32_t>(value);
+            bits += 6;
+            if (bits >= 8)
+            {
+                bits -= 8;
+                out.push_back(static_cast<uint8_t>(
+                    (accumulator >> bits) & 0xffu));
+            }
+        }
+        return out;
+    }
+
+    std::vector<uint8_t> MakeNoCountsEdgeTiff()
+    {
+        TiffSpec spec;
+        spec.width = 3;
+        spec.height = 3;
+        spec.omit_counts = true;
+        for (uint32_t ty = 0; ty < 2; ++ty)
+            for (uint32_t tx = 0; tx < 2; ++tx)
+            {
+                std::vector<uint8_t> raw(12, 0);
+                raw[0] = static_cast<uint8_t>(10 + tx * 2 * 20);
+                raw[1] = static_cast<uint8_t>(20 + ty * 2 * 20);
+                raw[2] = 30;
+                spec.blocks.push_back(std::move(raw));
+            }
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeRectJpeg()
+    {
+        return DecodeBase64(
+            "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
+            "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIy"
+            "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAQDASIA"
+            "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
+            "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
+            "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
+            "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
+            "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
+            "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
+            "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
+            "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDymBF8"
+            "ofKPyooorJ7ndS+BH//Z");
+    }
+
+    std::vector<uint8_t> MakeJpegTiledTiff()
+    {
+        TiffSpec spec;
+        spec.width = 4;
+        spec.height = 2;
+        spec.compression = 7;
+        spec.photometric = 6;
+        const auto jpeg = MakeRectJpeg();
+        spec.blocks.push_back(jpeg);
+        spec.blocks.push_back(jpeg);
+        return BuildClassicTiff(spec);
+    }
+
+    std::vector<uint8_t> MakeRgbPng()
+    {
+        static const uint8_t bytes[] = {
+            0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,
+            0x49,0x48,0x44,0x52,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,
+            0x08,0x02,0x00,0x00,0x00,0xfc,0x18,0xed,0xa3,0x00,0x00,0x00,
+            0x04,0x67,0x41,0x4d,0x41,0x00,0x01,0x86,0xa0,0x31,0xe8,0x96,
+            0x5f,0x00,0x00,0x00,0x48,0x49,0x44,0x41,0x54,0x78,0x9c,0xed,
+            0xd5,0xc1,0x09,0x00,0x30,0x0c,0x02,0x40,0x85,0xec,0x91,0xfd,
+            0xb7,0x72,0x13,0x3b,0x44,0x2b,0xf4,0xa1,0xf8,0xce,0xe1,0x2b,
+            0xb4,0x0d,0x04,0x3b,0x80,0x0a,0x14,0xf8,0x1c,0xa0,0xed,0xe4,
+            0x7d,0x4c,0x78,0x40,0x81,0x02,0x0f,0x4a,0x87,0x1f,0xc2,0x84,
+            0x07,0x14,0x28,0xf0,0xa0,0x74,0x38,0x23,0xa9,0x40,0x81,0xbb,
+            0x70,0x77,0xa3,0xc0,0x01,0x82,0xb1,0xf9,0x5e,0x0f,0x40,0xcf,
+            0x4b,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,
+            0x82};
+        return std::vector<uint8_t>(std::begin(bytes), std::end(bytes));
+    }
+
+    struct ProbeResult
+    {
+        IvpLoadSourceDesc desc{};
+        std::vector<IvpLoadLevelDesc> levels;
+    };
+
+    bool DoProbe(imageloader::Session& session, const std::string& path,
+        const std::vector<uint8_t>& file, ProbeResult& result)
+    {
+        {
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        IvpBuffer buffers[2] = {};
+        buffers[0].desc.struct_size = sizeof(IvpBufferDesc);
+        buffers[0].desc.role = IVP_ROLE_INPUT;
+        buffers[0].desc.size = path.size();
+        buffers[0].data = const_cast<char*>(path.data());
+        buffers[1].desc.struct_size = sizeof(IvpBufferDesc);
+        buffers[1].desc.role = IVP_ROLE_OUTPUT;
+        buffers[1].desc.size = 1024;
+        std::vector<uint8_t> out(1024);
+        buffers[1].data = out.data();
+        IvpInvokeRequest req{};
+        req.struct_size = sizeof(req);
+        req.opcode = IVP_LOAD_PROBE;
+        req.config.kind = IVP_LOAD_CONFIG_PROBE;
+        req.config.size = 0;
+        req.config.data = nullptr;
+        req.buffer_count = 2;
+        req.buffers = buffers;
+        IvpInvokeResponse resp{};
+        resp.struct_size = sizeof(resp);
+        resp.buffer_count = 2;
+        resp.buffers = buffers;
+        IvpStatus st = session.Dispatch(req, resp);
+        if (st != IVP_STATUS_OK || resp.status != IVP_STATUS_OK)
+        {
+            std::printf("probe failed: %s\n", resp.error_text);
+            return false;
+        }
+        std::memcpy(&result.desc, out.data(), sizeof(result.desc));
+        result.levels.resize(result.desc.level_count);
+        if (!result.levels.empty())
+        {
+            std::memcpy(result.levels.data(),
+                out.data() + sizeof(IvpLoadSourceDesc),
+                result.levels.size() * sizeof(IvpLoadLevelDesc));
+        }
+        return true;
+    }
+
+    IvpStatus Call(imageloader::Session& session, uint32_t opcode,
+        IvpConfigBlob config, IvpBuffer* buffers, uint32_t buffer_count,
+        IvpInvokeResponse& resp)
+    {
+        IvpInvokeRequest req{};
+        req.struct_size = sizeof(req);
+        req.opcode = opcode;
+        req.config = config;
+        req.buffer_count = buffer_count;
+        req.buffers = buffers;
+        resp = IvpInvokeResponse{};
+        resp.struct_size = sizeof(resp);
+        resp.buffer_count = buffer_count;
+        resp.buffers = buffers;
+        return session.Dispatch(req, resp);
+    }
+
+    bool OpenTempFile(imageloader::Session& session, const std::string& path,
+        const std::vector<uint8_t>& file, uint32_t& handle,
+        IvpLoadInstanceDesc& instance)
+    {
+        {
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        std::vector<uint8_t> path_bytes(path.begin(), path.end());
+        IvpBuffer ob[2] = {};
+        ob[0].desc.struct_size = sizeof(IvpBufferDesc);
+        ob[0].desc.role = IVP_ROLE_INPUT;
+        ob[0].desc.size = path_bytes.size();
+        ob[0].data = path_bytes.data();
+        ob[1].desc.struct_size = sizeof(IvpBufferDesc);
+        ob[1].desc.role = IVP_ROLE_OUTPUT;
+        ob[1].desc.size = sizeof(instance);
+        ob[1].data = &instance;
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_OPEN;
+        IvpInvokeResponse r{};
+        if (Call(session, IVP_LOAD_OPEN, cfg, ob, 2, r) != IVP_STATUS_OK)
+        {
+            std::printf("open %s failed: %s\n", path.c_str(), r.error_text);
+            return false;
+        }
+        handle = instance.handle;
+        return handle != 0;
+    }
+
+    IvpStatus ReadTileGeneric(imageloader::Session& session, uint32_t handle,
+        uint32_t level, uint32_t tx, uint32_t ty, uint32_t format,
+        std::vector<uint8_t>& pixels, IvpBufferDesc& desc, std::string& error)
+    {
+        IvpLoadTileRequest tr{};
+        tr.struct_size = sizeof(tr);
+        tr.handle = handle;
+        tr.level = level;
+        tr.tile_x = tx;
+        tr.tile_y = ty;
+        tr.format = format;
+        IvpBuffer b[1] = {};
+        b[0].desc.struct_size = sizeof(IvpBufferDesc);
+        b[0].desc.role = IVP_ROLE_OUTPUT;
+        pixels.assign(4096, 0);
+        b[0].desc.size = pixels.size();
+        b[0].data = pixels.data();
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_READ_TILE;
+        cfg.size = sizeof(tr);
+        cfg.data = &tr;
+        IvpInvokeResponse r{};
+        const IvpStatus st = Call(session, IVP_LOAD_READ_TILE, cfg, b, 1, r);
+        desc = b[0].desc;
+        if (st != IVP_STATUS_OK)
+            error = r.error_text;
+        return st;
+    }
+
+    void CloseHandle(imageloader::Session& session, uint32_t handle)
+    {
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_CLOSE;
+        cfg.size = sizeof(handle);
+        cfg.data = &handle;
+        IvpInvokeResponse r{};
+        Call(session, IVP_LOAD_CLOSE, cfg, nullptr, 0, r);
+    }
+} // namespace
+
+int main()
+{
+    using namespace imageloader;
+    const std::vector<uint8_t> file = MakeTiledTiff();
+    const std::string path = (std::filesystem::temp_directory_path() /
+        "imageloader_decode_test.tif").string();
+
+    Session session;
+    ProbeResult probe;
+    Check(DoProbe(session, path, file, probe), "probe succeeds");
+    Check(probe.desc.contract_version == IVP_LOAD_CONTRACT_VERSION, "probe contract version");
+    Check(probe.desc.container == IVP_LOAD_CONTAINER_TIFF, "probe container is TIFF");
+    Check(probe.desc.width == 4 && probe.desc.height == 4, "probe dimensions");
+    Check(probe.desc.pixel_count == 16, "probe pixel count");
+    Check(probe.desc.level_count == 1, "probe one level");
+    if (!probe.levels.empty())
+    {
+        const auto& lv = probe.levels[0];
+        Check(lv.struct_size == sizeof(IvpLoadLevelDesc), "level struct size");
+        Check(lv.width == 4 && lv.height == 4, "level dimensions");
+        Check(lv.tile_width == 2 && lv.tile_height == 2, "level tile size");
+        Check(lv.tiles_x == 2 && lv.tiles_y == 2, "level tile grid");
+        Check(lv.format == IVP_FORMAT_RGB8, "level native format RGB8");
+        Check(lv.compression == IVP_LOAD_CODEC_TIFF_NONE, "level compression none");
+    }
+
+    std::vector<uint8_t> path_bytes(path.begin(), path.end());
+    IvpBuffer open_buffers[2] = {};
+    open_buffers[0].desc.struct_size = sizeof(IvpBufferDesc);
+    open_buffers[0].desc.role = IVP_ROLE_INPUT;
+    open_buffers[0].desc.size = path_bytes.size();
+    open_buffers[0].data = path_bytes.data();
+    open_buffers[1].desc.struct_size = sizeof(IvpBufferDesc);
+    open_buffers[1].desc.role = IVP_ROLE_OUTPUT;
+    open_buffers[1].desc.size = 256;
+    std::vector<uint8_t> instance_bytes(256);
+    open_buffers[1].data = instance_bytes.data();
+    IvpConfigBlob open_config{};
+    open_config.kind = IVP_LOAD_CONFIG_OPEN;
+    IvpInvokeResponse resp{};
+    Check(Call(session, IVP_LOAD_OPEN, open_config, open_buffers, 2, resp) ==
+            IVP_STATUS_OK, "open succeeds");
+    IvpLoadInstanceDesc instance{};
+    std::memcpy(&instance, instance_bytes.data(), sizeof(instance));
+    Check(instance.handle != 0, "open returns handle");
+    Check(instance.backend_active == IVP_LOAD_BACKEND_CPU, "open backend CPU");
+    Check((instance.capabilities & IVP_LOAD_CAP_VIEW_SAMPLE) != 0, "open view cap");
+    Check(instance.width == 4 && instance.height == 4, "open dimensions");
+    const uint32_t handle = instance.handle;
+
+    auto read_tile = [&](uint32_t tx, uint32_t ty, uint32_t format,
+                          std::vector<uint8_t>& out, IvpBufferDesc& out_desc) -> IvpStatus {
+        IvpLoadTileRequest tile{};
+        tile.struct_size = sizeof(tile);
+        tile.handle = handle;
+        tile.level = 0;
+        tile.tile_x = tx;
+        tile.tile_y = ty;
+        tile.format = format;
+        tile.flags = 0;
+        tile.max_tile_pixels = 0;
+        out.assign(256, 0);
+        IvpBuffer b[1] = {};
+        b[0].desc.struct_size = sizeof(IvpBufferDesc);
+        b[0].desc.role = IVP_ROLE_OUTPUT;
+        b[0].desc.size = out.size();
+        b[0].data = out.data();
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_READ_TILE;
+        cfg.size = sizeof(tile);
+        cfg.data = &tile;
+        IvpInvokeResponse r{};
+        const IvpStatus st = Call(session, IVP_LOAD_READ_TILE, cfg, b, 1, r);
+        out_desc = b[0].desc;
+        if (st != IVP_STATUS_OK)
+            std::printf("read_tile failed: %s\n", r.error_text);
+        return st;
+    };
+
+    std::vector<uint8_t> tile_out;
+    IvpBufferDesc tile_desc{};
+    Check(read_tile(1, 0, IVP_FORMAT_UNKNOWN, tile_out, tile_desc) == IVP_STATUS_OK,
+        "read_tile succeeds");
+    Check(tile_desc.width == 2 && tile_desc.height == 2, "read_tile dims");
+    Check(tile_desc.format == IVP_FORMAT_RGB8, "read_tile native format");
+    Check(tile_desc.stride == 6 && tile_desc.size == 12, "read_tile stride and size");
+    Check(tile_out[0] == 50 && tile_out[1] == 20 && tile_out[2] == 30,
+        "read_tile pixel (2,0)");
+    Check(tile_out[3] == 70 && tile_out[4] == 20 && tile_out[5] == 30,
+        "read_tile pixel (3,0)");
+    Check(tile_out[9] == 70 && tile_out[10] == 40 && tile_out[11] == 30,
+        "read_tile pixel (3,1)");
+
+    {
+        IvpLoadTileRequest tile{};
+        tile.struct_size = sizeof(tile);
+        tile.handle = handle;
+        tile.level = 0;
+        tile.tile_x = 1;
+        tile.tile_y = 0;
+        tile.format = IVP_FORMAT_UNKNOWN;
+        IvpBuffer b[1] = {};
+        b[0].desc.struct_size = sizeof(IvpBufferDesc);
+        b[0].desc.role = IVP_ROLE_OUTPUT;
+        b[0].desc.flags = IVP_BUFFER_FLAG_QUERY_SIZE;
+        b[0].data = nullptr;
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_READ_TILE;
+        cfg.size = sizeof(tile);
+        cfg.data = &tile;
+        IvpInvokeResponse r{};
+        Check(Call(session, IVP_LOAD_READ_TILE, cfg, b, 1, r) == IVP_STATUS_OK,
+            "read_tile query succeeds");
+        Check(b[0].desc.size == 12 && b[0].desc.width == 2 &&
+                b[0].desc.format == IVP_FORMAT_RGB8, "read_tile query descriptor");
+    }
+
+    auto view = [&](IvpLoadViewRequest vr, std::vector<uint8_t>& pixels,
+                     IvpLoadViewInfo& meta, uint32_t* out_width = nullptr,
+                     uint32_t* out_height = nullptr,
+                     uint32_t* out_format = nullptr) -> IvpStatus {
+        const uint32_t bpp = vr.format == IVP_FORMAT_UNKNOWN
+            ? 8u : FormatBytesPerPixel(vr.format);
+        pixels.assign(static_cast<size_t>(vr.dst_width) * vr.dst_height * bpp, 0);
+        meta = IvpLoadViewInfo{};
+        IvpBuffer b[2] = {};
+        b[0].desc.struct_size = sizeof(IvpBufferDesc);
+        b[0].desc.role = IVP_ROLE_OUTPUT;
+        b[0].desc.size = pixels.size();
+        b[0].data = pixels.data();
+        b[1].desc.struct_size = sizeof(IvpBufferDesc);
+        b[1].desc.role = IVP_ROLE_OUTPUT;
+        b[1].desc.size = sizeof(meta);
+        b[1].data = &meta;
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_READ_VIEW;
+        cfg.size = sizeof(vr);
+        cfg.data = &vr;
+        IvpInvokeResponse r{};
+        const IvpStatus st = Call(session, IVP_LOAD_READ_VIEW, cfg, b, 2, r);
+        if (out_width != nullptr)
+            *out_width = b[0].desc.width;
+        if (out_height != nullptr)
+            *out_height = b[0].desc.height;
+        if (out_format != nullptr)
+            *out_format = b[0].desc.format;
+        if (st != IVP_STATUS_OK)
+            std::printf("read_view failed: %s\n", r.error_text);
+        return st;
+    };
+
+    const std::string big_path = (std::filesystem::temp_directory_path() /
+        "imageloader_decode_test_big.tif").string();
+    const std::vector<uint8_t> big_file = MakeBigTiffPyramid();
+    {
+        ProbeResult big_probe;
+        Check(DoProbe(session, big_path, big_file, big_probe),
+            "BigTIFF pyramid probe succeeds");
+        Check(big_probe.desc.container == IVP_LOAD_CONTAINER_BIGTIFF,
+            "BigTIFF container reported");
+        Check((big_probe.desc.flags & IVP_LOAD_SOURCE_NATIVE_PYRAMID) != 0,
+            "BigTIFF reports native pyramid");
+        Check(big_probe.desc.level_count == 2, "BigTIFF SubIFD level count");
+        if (big_probe.levels.size() == 2)
+        {
+            Check(big_probe.levels[1].width == 2 &&
+                    big_probe.levels[1].height == 2,
+                "BigTIFF SubIFD dimensions");
+            Check((big_probe.levels[1].flags & IVP_LOAD_LEVEL_NATIVE_PYRAMID) != 0,
+                "BigTIFF SubIFD pyramid flag");
+        }
+
+        std::vector<uint8_t> big_path_bytes(big_path.begin(), big_path.end());
+        IvpBuffer ob[2] = {};
+        ob[0].desc.struct_size = sizeof(IvpBufferDesc);
+        ob[0].desc.role = IVP_ROLE_INPUT;
+        ob[0].desc.size = big_path_bytes.size();
+        ob[0].data = big_path_bytes.data();
+        ob[1].desc.struct_size = sizeof(IvpBufferDesc);
+        ob[1].desc.role = IVP_ROLE_OUTPUT;
+        ob[1].desc.size = sizeof(IvpLoadInstanceDesc);
+        IvpLoadInstanceDesc big_inst{};
+        ob[1].data = &big_inst;
+        IvpConfigBlob open_cfg{};
+        open_cfg.kind = IVP_LOAD_CONFIG_OPEN;
+        IvpInvokeResponse r{};
+        Check(Call(session, IVP_LOAD_OPEN, open_cfg, ob, 2, r) == IVP_STATUS_OK,
+            "BigTIFF open succeeds");
+        Check((big_inst.capabilities & IVP_LOAD_CAP_NATIVE_PYRAMID) != 0,
+            "BigTIFF instance pyramid capability");
+
+        IvpLoadViewRequest big_vr{};
+        big_vr.struct_size = sizeof(big_vr);
+        big_vr.handle = big_inst.handle;
+        big_vr.src_width = 4.0;
+        big_vr.src_height = 4.0;
+        big_vr.dst_width = 2;
+        big_vr.dst_height = 2;
+        big_vr.format = IVP_FORMAT_RGBA8;
+        big_vr.filter = IVP_LOAD_FILTER_NEAREST;
+        big_vr.quality = IVP_LOAD_QUALITY_NORMAL;
+        big_vr.preferred_backend = IVP_LOAD_BACKEND_AUTO;
+        std::vector<uint8_t> big_pixels;
+        IvpLoadViewInfo big_meta{};
+        Check(view(big_vr, big_pixels, big_meta) == IVP_STATUS_OK,
+            "BigTIFF downscaled view succeeds");
+        Check(big_meta.level == 1, "BigTIFF downscaled view selects pyramid level 1");
+        Check(big_pixels.size() == 16 && big_pixels[0] == 90 &&
+                big_pixels[1] == 100 && big_pixels[2] == 110 &&
+                big_pixels[3] == 255,
+            "BigTIFF pyramid pixel (0,0)");
+        Check(big_pixels[12] == 100 && big_pixels[13] == 110 &&
+                big_pixels[14] == 110,
+            "BigTIFF pyramid pixel (1,1)");
+
+        uint32_t h = big_inst.handle;
+        IvpConfigBlob close_cfg{};
+        close_cfg.kind = IVP_LOAD_CONFIG_CLOSE;
+        close_cfg.size = sizeof(h);
+        close_cfg.data = &h;
+        Call(session, IVP_LOAD_CLOSE, close_cfg, nullptr, 0, r);
+    }
+
+    const std::string png_path = (std::filesystem::temp_directory_path() /
+        "imageloader_decode_test.png").string();
+    {
+        const std::vector<uint8_t> png_file = MakeRgbPng();
+        ProbeResult png_probe;
+        Check(DoProbe(session, png_path, png_file, png_probe),
+            "PNG probe succeeds");
+        Check(png_probe.desc.container == IVP_LOAD_CONTAINER_PNG,
+            "PNG container reported");
+        Check((png_probe.desc.flags & IVP_LOAD_SOURCE_SINGLE_BLOCK) != 0 &&
+                (png_probe.desc.flags & IVP_LOAD_SOURCE_NO_RANDOM_ACCESS) != 0,
+            "PNG single-block flags");
+        Check(png_probe.desc.width == 32 && png_probe.desc.height == 32,
+            "PNG probe dimensions");
+        if (!png_probe.levels.empty())
+        {
+            Check(png_probe.levels[0].tile_width == 0 &&
+                    png_probe.levels[0].format == IVP_FORMAT_RGB8,
+                "PNG level descriptor");
+        }
+
+        std::vector<uint8_t> png_path_bytes(png_path.begin(), png_path.end());
+        IvpBuffer ob[2] = {};
+        ob[0].desc.struct_size = sizeof(IvpBufferDesc);
+        ob[0].desc.role = IVP_ROLE_INPUT;
+        ob[0].desc.size = png_path_bytes.size();
+        ob[0].data = png_path_bytes.data();
+        ob[1].desc.struct_size = sizeof(IvpBufferDesc);
+        ob[1].desc.role = IVP_ROLE_OUTPUT;
+        ob[1].desc.size = sizeof(IvpLoadInstanceDesc);
+        IvpLoadInstanceDesc png_inst{};
+        ob[1].data = &png_inst;
+        IvpConfigBlob open_cfg{};
+        open_cfg.kind = IVP_LOAD_CONFIG_OPEN;
+        IvpInvokeResponse r{};
+        Check(Call(session, IVP_LOAD_OPEN, open_cfg, ob, 2, r) == IVP_STATUS_OK,
+            "PNG open succeeds");
+        Check((png_inst.capabilities & IVP_LOAD_CAP_VIEW_SAMPLE) != 0,
+            "PNG open capabilities");
+
+        IvpLoadTileRequest tr{};
+        tr.struct_size = sizeof(tr);
+        tr.handle = png_inst.handle;
+        tr.format = IVP_FORMAT_UNKNOWN;
+        std::vector<uint8_t> png_pixels(32 * 32 * 3, 0);
+        IvpBuffer tb[1] = {};
+        tb[0].desc.struct_size = sizeof(IvpBufferDesc);
+        tb[0].desc.role = IVP_ROLE_OUTPUT;
+        tb[0].desc.size = png_pixels.size();
+        tb[0].data = png_pixels.data();
+        IvpConfigBlob tile_cfg{};
+        tile_cfg.kind = IVP_LOAD_CONFIG_READ_TILE;
+        tile_cfg.size = sizeof(tr);
+        tile_cfg.data = &tr;
+        Check(Call(session, IVP_LOAD_READ_TILE, tile_cfg, tb, 1, r) ==
+                IVP_STATUS_OK, "PNG read_tile succeeds");
+        Check(tb[0].desc.width == 32 && tb[0].desc.height == 32 &&
+                tb[0].desc.format == IVP_FORMAT_RGB8 &&
+                tb[0].desc.stride == 96 && tb[0].desc.size == 32 * 32 * 3,
+            "PNG read_tile descriptor");
+        tr.tile_x = 1;
+        Check(Call(session, IVP_LOAD_READ_TILE, tile_cfg, tb, 1, r) ==
+                IVP_STATUS_INVALID_ARGUMENT, "PNG rejects tile x=1");
+        uint32_t h = png_inst.handle;
+        IvpConfigBlob close_cfg{};
+        close_cfg.kind = IVP_LOAD_CONFIG_CLOSE;
+        close_cfg.size = sizeof(h);
+        close_cfg.data = &h;
+        Check(Call(session, IVP_LOAD_CLOSE, close_cfg, nullptr, 0, r) ==
+                IVP_STATUS_OK, "PNG close succeeds");
+    }
+
+    auto verify_gradient = [&](const char* name,
+        const std::vector<uint8_t>& data, uint32_t format, bool sixteen) {
+        const std::string variant_path = (std::filesystem::temp_directory_path() /
+            name).string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, variant_path, data, h, inst),
+            "variant open succeeds");
+        std::vector<uint8_t> out;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "variant read_tile (0,0) succeeds");
+        Check(d.width == 2 && d.height == 2 && d.format == format,
+            "variant tile format and dimensions");
+        const uint32_t bpp = FormatBytesPerPixel(format);
+        Check(d.stride == 2 * bpp && d.size == 4 * bpp, "variant tile layout");
+        auto sample = [&](size_t pixel, uint32_t channel) -> uint32_t {
+            const size_t off = pixel * bpp + channel * (sixteen ? 2u : 1u);
+            if (sixteen)
+                return out[off] | (static_cast<uint32_t>(out[off + 1]) << 8);
+            return out[off] * 257u;
+        };
+        Check(sample(0, 0) == 10u * 257u && sample(0, 1) == 20u * 257u &&
+                sample(0, 2) == 30u * 257u, "variant tile (0,0) pixel");
+        Check(sample(2, 0) == 10u * 257u && sample(2, 1) == 40u * 257u &&
+                sample(2, 2) == 30u * 257u, "variant tile (0,0) second row");
+        Check(ReadTileGeneric(session, h, 0, 1, 1, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "variant read_tile (1,1) succeeds");
+        Check(sample(0, 0) == 50u * 257u && sample(0, 1) == 60u * 257u &&
+                sample(0, 2) == 30u * 257u, "variant tile (1,1) pixel");
+        CloseHandle(session, h);
+        std::filesystem::remove(variant_path);
+    };
+    verify_gradient("imageloader_variant_packbits.tif",
+        MakePackBitsPredictorTiff(), IVP_FORMAT_RGB8, false);
+    verify_gradient("imageloader_variant_lzw.tif", MakeLzwTiff(),
+        IVP_FORMAT_RGB8, false);
+    verify_gradient("imageloader_variant_planar.tif", MakePlanarTiff(),
+        IVP_FORMAT_RGB8, false);
+    verify_gradient("imageloader_variant_rgb16.tif", MakeRgb16Tiff(),
+        IVP_FORMAT_RGB16, true);
+    verify_gradient("imageloader_variant_lzw_predictor16.tif",
+        MakeLzwPredictor16Tiff(), IVP_FORMAT_RGB16, true);
+
+    {
+        const std::string strip_path = (std::filesystem::temp_directory_path() /
+            "imageloader_variant_strip.tif").string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, strip_path, MakeStripTiff(), h, inst),
+            "strip open succeeds");
+        Check(inst.width == 4 && inst.height == 4, "strip dimensions");
+        std::vector<uint8_t> out;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 0, 0, 1, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "strip read_tile succeeds");
+        Check(d.width == 4 && d.height == 2 && d.format == IVP_FORMAT_RGB8,
+            "strip tile descriptor");
+        Check(out[0] == 10 && out[1] == 60 && out[2] == 30 &&
+                out[9] == 70 && out[9 + 1] == 60 && out[12] == 10 &&
+                out[12 + 1] == 80,
+            "strip tile pixels");
+        Check(ReadTileGeneric(session, h, 0, 1, 1, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_INVALID_ARGUMENT, "strip rejects tile x=1");
+        CloseHandle(session, h);
+        std::filesystem::remove(strip_path);
+    }
+
+    {
+        const std::string pal_path = (std::filesystem::temp_directory_path() /
+            "imageloader_variant_palette.tif").string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, pal_path, MakePaletteTiff(), h, inst),
+            "palette open succeeds");
+        std::vector<uint8_t> out;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "palette read_tile (0,0) succeeds");
+        Check(d.format == IVP_FORMAT_RGB8 && d.width == 2 && d.height == 2,
+            "palette tile descriptor");
+        Check(out[0] == 0 && out[1] == 255 && out[2] == 0 &&
+                out[3] == 1 && out[4] == 254 && out[5] == 0,
+            "palette tile pixel values");
+        Check(ReadTileGeneric(session, h, 0, 1, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "palette read_tile (1,0) succeeds");
+        Check(out[0] == 4 && out[1] == 251 && out[2] == 2,
+            "palette tile (1,0) pixel value");
+        CloseHandle(session, h);
+        std::filesystem::remove(pal_path);
+    }
+
+    {
+        const std::string rect_path = (std::filesystem::temp_directory_path() /
+            "imageloader_variant_rect.tif").string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, rect_path, MakeRectTiff(), h, inst),
+            "rect open succeeds");
+        Check(inst.width == 4 && inst.height == 2, "rect dimensions");
+
+        IvpLoadViewRequest rv{};
+        rv.struct_size = sizeof(rv);
+        rv.handle = h;
+        rv.src_width = 4.0;
+        rv.src_height = 2.0;
+        rv.dst_width = 2;
+        rv.dst_height = 4;
+        rv.format = IVP_FORMAT_RGBA8;
+        rv.rotation = 90;
+        rv.filter = IVP_LOAD_FILTER_NEAREST;
+        rv.quality = IVP_LOAD_QUALITY_NORMAL;
+        rv.preferred_backend = IVP_LOAD_BACKEND_AUTO;
+        std::vector<uint8_t> pixels;
+        IvpLoadViewInfo meta{};
+        uint32_t out_w = 0;
+        uint32_t out_h = 0;
+        uint32_t out_fmt = 0;
+        Check(view(rv, pixels, meta, &out_w, &out_h, &out_fmt) == IVP_STATUS_OK,
+            "non-square rotate 90 view succeeds");
+        Check(out_w == 2 && out_h == 4 && out_fmt == IVP_FORMAT_RGBA8,
+            "non-square rotate 90 dimensions");
+        Check((meta.flags & IVP_LOAD_INFO_UPSCALED) == 0 &&
+                (meta.flags & IVP_LOAD_INFO_OUT_OF_BOUNDS) == 0,
+            "non-square rotate 90 metadata");
+        Check(pixels[0] == 10 && pixels[1] == 40 && pixels[2] == 30 &&
+                pixels[3] == 255 && pixels[4] == 10 && pixels[5] == 20 &&
+                pixels[(3 * 2) * 4 + 0] == 70 &&
+                pixels[(3 * 2) * 4 + 1] == 40 &&
+                pixels[(3 * 2 + 1) * 4 + 0] == 70 &&
+                pixels[(3 * 2 + 1) * 4 + 1] == 20,
+            "non-square rotate 90 pixels");
+
+        rv.flags = IVP_LOAD_VIEW_NATIVE_CROP;
+        rv.dst_width = 8;
+        rv.dst_height = 8;
+        out_w = out_h = 0;
+        pixels.assign(8 * 8 * 4, 0);
+        Check(view(rv, pixels, meta, &out_w, &out_h) == IVP_STATUS_OK,
+            "native crop rotate 90 view succeeds");
+        Check(out_w == 2 && out_h == 4, "native crop rotate 90 dimensions");
+        Check(pixels[0] == 10 && pixels[1] == 40 && pixels[4] == 10 &&
+                pixels[5] == 20,
+            "native crop rotate 90 pixels");
+
+        rv.flags = IVP_LOAD_VIEW_ALLOW_UPSCALE;
+        rv.dst_width = 4;
+        rv.dst_height = 8;
+        out_w = out_h = 0;
+        pixels.assign(4 * 8 * 4, 0);
+        Check(view(rv, pixels, meta, &out_w, &out_h) == IVP_STATUS_OK,
+            "upscale rotate 90 view succeeds");
+        Check(out_w == 4 && out_h == 8, "upscale rotate 90 dimensions");
+        Check((meta.flags & IVP_LOAD_INFO_UPSCALED) != 0,
+            "upscale rotate 90 metadata");
+        Check(pixels[0] == 10 && pixels[1] == 40 &&
+                pixels[(1 * 4) * 4] == 10 && pixels[(1 * 4) * 4 + 1] == 40,
+            "upscale rotate 90 pixels");
+
+        rv.flags = 0;
+        rv.dst_width = 8;
+        rv.dst_height = 4;
+        Check(view(rv, pixels, meta) == IVP_STATUS_UNSUPPORTED,
+            "upscale without ALLOW_UPSCALE is unsupported");
+
+        rv.rotation = 0;
+        rv.dst_width = 4;
+        rv.dst_height = 2;
+        rv.src_x = -1.0;
+        rv.src_width = 4.0;
+        rv.filter = IVP_LOAD_FILTER_NEAREST;
+        pixels.assign(4 * 2 * 4, 0);
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "out-of-bounds view succeeds");
+        Check((meta.flags & IVP_LOAD_INFO_OUT_OF_BOUNDS) != 0,
+            "out-of-bounds metadata flag");
+        Check(pixels[0] == 0 && pixels[1] == 0 && pixels[2] == 0 &&
+                pixels[3] == 0 && pixels[4] == 10 && pixels[5] == 20 &&
+                pixels[6] == 30 && pixels[7] == 255,
+            "out-of-bounds transparent and source pixels");
+
+        rv.src_x = 0.0;
+        rv.dst_width = 4;
+        rv.dst_height = 2;
+        rv.flags = IVP_LOAD_VIEW_FLIP_X;
+        pixels.assign(4 * 2 * 4, 0);
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "flip x view succeeds");
+        Check(pixels[0] == 70 && pixels[1] == 20 && pixels[2] == 30 &&
+                pixels[(3 * 4)] == 10 && pixels[(3 * 4) + 1] == 20 &&
+                pixels[(4 * 4)] == 70 && pixels[(4 * 4) + 1] == 40,
+            "flip x pixels");
+
+        rv.flags = IVP_LOAD_VIEW_FLIP_Y;
+        pixels.assign(4 * 2 * 4, 0);
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "flip y view succeeds");
+        Check(pixels[0] == 10 && pixels[1] == 40 &&
+                pixels[(4 * 4)] == 10 && pixels[(4 * 4) + 1] == 20,
+            "flip y pixels");
+
+        rv.flags = 0;
+        rv.dst_width = 2;
+        rv.dst_height = 4;
+        rv.rotation = 270;
+        pixels.assign(2 * 4 * 4, 0);
+        Check(view(rv, pixels, meta, &out_w, &out_h) == IVP_STATUS_OK,
+            "rotate 270 view succeeds");
+        Check(out_w == 2 && out_h == 4 && pixels[0] == 70 &&
+                pixels[1] == 20 && pixels[2] == 30 &&
+                pixels[(4)] == 70 && pixels[(4) + 1] == 40 &&
+                pixels[(3 * 2 * 4)] == 10 && pixels[(3 * 2 * 4) + 1] == 20 &&
+                pixels[((3 * 2 + 1) * 4)] == 10 &&
+                pixels[((3 * 2 + 1) * 4) + 1] == 40,
+            "rotate 270 pixels");
+
+        rv.rotation = 0;
+        rv.dst_width = 4;
+        rv.dst_height = 2;
+        rv.format = IVP_FORMAT_UNKNOWN;
+        pixels.assign(4 * 2 * 4, 0);
+        Check(view(rv, pixels, meta, &out_w, &out_h, &out_fmt) ==
+                IVP_STATUS_OK, "default-format view succeeds");
+        Check(out_w == 4 && out_h == 2 && out_fmt == IVP_FORMAT_RGBA8 &&
+                pixels[0] == 10 && pixels[1] == 20 && pixels[2] == 30 &&
+                pixels[3] == 255,
+            "default-format view pixels");
+
+        rv.format = IVP_FORMAT_RGBA8;
+        rv.rotation = 45;
+        Check(view(rv, pixels, meta) == IVP_STATUS_INVALID_ARGUMENT,
+            "invalid rotation rejected");
+        rv.rotation = 0;
+        rv.filter = 99;
+        Check(view(rv, pixels, meta) == IVP_STATUS_INVALID_ARGUMENT,
+            "invalid filter rejected");
+        rv.filter = IVP_LOAD_FILTER_NEAREST;
+        rv.flags = 0x100;
+        Check(view(rv, pixels, meta) == IVP_STATUS_INVALID_ARGUMENT,
+            "unknown view flags rejected");
+        rv.flags = 0;
+        rv.dst_width = 0;
+        Check(view(rv, pixels, meta) == IVP_STATUS_INVALID_ARGUMENT,
+            "zero dst width rejected");
+        rv.dst_width = 4;
+        rv.src_width = 0.0;
+        Check(view(rv, pixels, meta) == IVP_STATUS_INVALID_ARGUMENT,
+            "zero source width rejected");
+        rv.src_width = 4.0;
+        rv.preferred_backend = 99;
+        Check(view(rv, pixels, meta) == IVP_STATUS_INVALID_ARGUMENT,
+            "invalid backend rejected");
+        rv.preferred_backend = IVP_LOAD_BACKEND_AUTO;
+
+        CloseHandle(session, h);
+        Check(OpenTempFile(session, rect_path, MakeRectTiff(), h, inst),
+            "rect cache reopen succeeds");
+        rv.handle = h;
+        rv.src_x = 0.0;
+        rv.src_width = 4.0;
+        rv.src_height = 2.0;
+        rv.dst_width = 4;
+        rv.dst_height = 2;
+        rv.rotation = 0;
+        rv.filter = IVP_LOAD_FILTER_NEAREST;
+        rv.flags = 0;
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "rect first cached view succeeds");
+        Check(meta.tiles_hit == 0 && meta.tiles_decoded == 2 &&
+                meta.tiles_missing == 0 && meta.source_bytes > 0,
+            "rect first cached view stats");
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "rect second cached view succeeds");
+        Check(meta.tiles_hit == 2 && meta.tiles_decoded == 0 &&
+                meta.source_bytes == 0,
+            "rect second cached view stats");
+        rv.flags = IVP_LOAD_VIEW_NO_CACHE;
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "rect no-cache view succeeds");
+        Check(meta.tiles_hit == 0 && meta.tiles_decoded == 2,
+            "rect no-cache view stats");
+
+        CloseHandle(session, h);
+        std::filesystem::remove(rect_path);
+    }
+
+    {
+        const std::string jpeg_path = (std::filesystem::temp_directory_path() /
+            "imageloader_variant_rect.jpg").string();
+        const std::vector<uint8_t> jpeg_file = MakeRectJpeg();
+        ProbeResult jpeg_probe;
+        Check(DoProbe(session, jpeg_path, jpeg_file, jpeg_probe),
+            "JPEG probe succeeds");
+        Check(jpeg_probe.desc.container == IVP_LOAD_CONTAINER_JPEG,
+            "JPEG container reported");
+        Check((jpeg_probe.desc.flags & IVP_LOAD_SOURCE_SINGLE_BLOCK) != 0 &&
+                (jpeg_probe.desc.flags & IVP_LOAD_SOURCE_NO_RANDOM_ACCESS) != 0,
+            "JPEG single-block flags");
+        Check(jpeg_probe.desc.width == 4 && jpeg_probe.desc.height == 2,
+            "JPEG probe dimensions");
+        if (!jpeg_probe.levels.empty())
+        {
+            Check(jpeg_probe.levels[0].tile_width == 0 &&
+                    jpeg_probe.levels[0].tile_height == 0 &&
+                    jpeg_probe.levels[0].format == IVP_FORMAT_RGB8 &&
+                    jpeg_probe.levels[0].compression == IVP_LOAD_CODEC_JPEG,
+                "JPEG level descriptor");
+        }
+
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, jpeg_path, jpeg_file, h, inst),
+            "JPEG open succeeds");
+        Check(inst.width == 4 && inst.height == 2, "JPEG instance dimensions");
+        std::vector<uint8_t> out;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "JPEG read_tile succeeds");
+        Check(d.width == 4 && d.height == 2 && d.format == IVP_FORMAT_RGB8 &&
+                d.stride == 12 && d.size == 24, "JPEG tile descriptor");
+        Check(std::abs(static_cast<int>(out[0]) - 10) <= 30 &&
+                std::abs(static_cast<int>(out[1]) - 20) <= 30 &&
+                std::abs(static_cast<int>(out[2]) - 30) <= 30 &&
+                std::abs(static_cast<int>(out[21]) - 70) <= 30 &&
+                std::abs(static_cast<int>(out[22]) - 40) <= 30,
+            "JPEG decoded pixels");
+        Check(ReadTileGeneric(session, h, 0, 1, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_INVALID_ARGUMENT,
+            "JPEG rejects tile x=1");
+        CloseHandle(session, h);
+        std::filesystem::remove(jpeg_path);
+    }
+
+    {
+        const std::string jpeg_tiff_path =
+            (std::filesystem::temp_directory_path() /
+                "imageloader_variant_jpeg_tiff.tif").string();
+        const std::vector<uint8_t> jpeg_tiff = MakeJpegTiledTiff();
+        ProbeResult jpeg_probe;
+        Check(DoProbe(session, jpeg_tiff_path, jpeg_tiff, jpeg_probe),
+            "JPEG TIFF probe succeeds");
+        Check(jpeg_probe.desc.container == IVP_LOAD_CONTAINER_TIFF,
+            "JPEG TIFF container reported");
+        if (!jpeg_probe.levels.empty())
+        {
+            Check(jpeg_probe.levels[0].format == IVP_FORMAT_RGB8 &&
+                    jpeg_probe.levels[0].compression == IVP_LOAD_CODEC_JPEG,
+                "JPEG TIFF level descriptor");
+        }
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, jpeg_tiff_path, jpeg_tiff, h, inst),
+            "JPEG TIFF open succeeds");
+        std::vector<uint8_t> out;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "JPEG TIFF read_tile (0,0) succeeds");
+        Check(d.width == 2 && d.height == 2 && d.format == IVP_FORMAT_RGB8 &&
+                d.stride == 6 && d.size == 12, "JPEG TIFF tile descriptor");
+        Check(std::abs(static_cast<int>(out[0]) - 10) <= 30 &&
+                std::abs(static_cast<int>(out[1]) - 20) <= 30 &&
+                std::abs(static_cast<int>(out[2]) - 30) <= 30,
+            "JPEG TIFF decoded pixels");
+        Check(ReadTileGeneric(session, h, 0, 1, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "JPEG TIFF read_tile (1,0) succeeds");
+        Check(d.width == 2 && d.height == 2, "JPEG TIFF edge tile");
+        CloseHandle(session, h);
+        std::filesystem::remove(jpeg_tiff_path);
+    }
+
+    {
+        const std::string edge_path = (std::filesystem::temp_directory_path() /
+            "imageloader_variant_edge.tif").string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, edge_path, MakeNoCountsEdgeTiff(), h, inst),
+            "edge tiff open succeeds");
+        Check(inst.width == 3 && inst.height == 3, "edge tiff dimensions");
+        std::vector<uint8_t> out;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 0, 1, 1, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "edge tiff tile (1,1) succeeds");
+        Check(d.width == 1 && d.height == 1 && d.format == IVP_FORMAT_RGB8 &&
+                d.stride == 3 && d.size == 3 &&
+                out[0] == 50 && out[1] == 60 && out[2] == 30,
+            "edge tiff bottom-right tile");
+        Check(ReadTileGeneric(session, h, 0, 0, 1, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "edge tiff tile (0,1) succeeds");
+        Check(d.width == 2 && d.height == 1 && d.stride == 6 &&
+                d.size == 6 && out[0] == 10 && out[1] == 60 && out[2] == 30,
+            "edge tiff bottom-left tile");
+        Check(ReadTileGeneric(session, h, 0, 1, 0, IVP_FORMAT_UNKNOWN, out, d,
+                err) == IVP_STATUS_OK, "edge tiff tile (1,0) succeeds");
+        Check(d.width == 1 && d.height == 2 && d.stride == 3 &&
+                d.size == 6 && out[0] == 50 && out[1] == 20 && out[2] == 30 &&
+                out[3] == 0,
+            "edge tiff top-right tile");
+        CloseHandle(session, h);
+        std::filesystem::remove(edge_path);
+    }
+
+    IvpLoadViewRequest vr{};
+    vr.struct_size = sizeof(vr);
+    vr.handle = handle;
+    vr.src_width = 4.0;
+    vr.src_height = 4.0;
+    vr.dst_width = 4;
+    vr.dst_height = 4;
+    vr.format = IVP_FORMAT_RGBA8;
+    vr.rotation = 0;
+    vr.filter = IVP_LOAD_FILTER_NEAREST;
+    vr.quality = IVP_LOAD_QUALITY_NORMAL;
+    vr.preferred_backend = IVP_LOAD_BACKEND_AUTO;
+    std::vector<uint8_t> pixels;
+    IvpLoadViewInfo meta{};
+    Check(view(vr, pixels, meta) == IVP_STATUS_OK, "read_view 1:1 succeeds");
+    Check(meta.struct_size == sizeof(meta) && meta.level == 0, "read_view meta");
+    Check(pixels[0] == 10 && pixels[1] == 20 && pixels[2] == 30 && pixels[3] == 255,
+        "read_view pixel (0,0)");
+    Check(pixels[(3 * 4 + 3) * 4 + 0] == 70 &&
+            pixels[(3 * 4 + 3) * 4 + 1] == 80 &&
+            pixels[(3 * 4 + 3) * 4 + 2] == 30,
+        "read_view pixel (3,3)");
+
+    vr.rotation = 90;
+    Check(view(vr, pixels, meta) == IVP_STATUS_OK, "read_view rotate 90 succeeds");
+    for (uint32_t dy = 0; dy < 4; ++dy)
+    {
+        for (uint32_t dx = 0; dx < 4; ++dx)
+        {
+            const uint32_t sx = dy;
+            const uint32_t sy = 3 - dx;
+            const uint8_t r = static_cast<uint8_t>(10 + sx * 20);
+            const uint8_t g = static_cast<uint8_t>(20 + sy * 20);
+            const size_t p = (dy * 4 + dx) * 4;
+            Check(pixels[p] == r && pixels[p + 1] == g && pixels[p + 2] == 30,
+                "read_view rotate 90 pixel");
+        }
+    }
+
+    vr.rotation = 0;
+    vr.src_x = 2.0;
+    vr.src_y = 2.0;
+    vr.src_width = 2.0;
+    vr.src_height = 2.0;
+    vr.dst_width = 2;
+    vr.dst_height = 2;
+    pixels.assign(2 * 2 * 4, 0);
+    IvpBuffer b[2] = {};
+    b[0].desc.struct_size = sizeof(IvpBufferDesc);
+    b[0].desc.role = IVP_ROLE_OUTPUT;
+    b[0].desc.size = pixels.size();
+    b[0].data = pixels.data();
+    b[1].desc.struct_size = sizeof(IvpBufferDesc);
+    b[1].desc.role = IVP_ROLE_OUTPUT;
+    b[1].desc.size = sizeof(meta);
+    b[1].data = &meta;
+    IvpConfigBlob cfg{};
+    cfg.kind = IVP_LOAD_CONFIG_READ_VIEW;
+    cfg.size = sizeof(vr);
+    cfg.data = &vr;
+    IvpInvokeResponse r{};
+    Check(Call(session, IVP_LOAD_READ_VIEW, cfg, b, 2, r) == IVP_STATUS_OK,
+        "read_view sub-rect succeeds");
+    Check(pixels[0] == 50 && pixels[1] == 60, "read_view sub-rect origin");
+
+    {
+        uint32_t h = handle;
+        IvpConfigBlob close_cfg{};
+        close_cfg.kind = IVP_LOAD_CONFIG_CLOSE;
+        close_cfg.size = sizeof(h);
+        close_cfg.data = &h;
+        IvpInvokeResponse close_resp{};
+        Check(Call(session, IVP_LOAD_CLOSE, close_cfg, nullptr, 0, close_resp) ==
+                IVP_STATUS_OK, "close succeeds");
+        IvpConfigBlob info_cfg{};
+        info_cfg.kind = IVP_LOAD_CONFIG_INFO;
+        info_cfg.size = sizeof(h);
+        info_cfg.data = &h;
+        IvpBuffer out[1] = {};
+        out[0].desc.struct_size = sizeof(IvpBufferDesc);
+        out[0].desc.role = IVP_ROLE_OUTPUT;
+        out[0].desc.size = 256;
+        std::vector<uint8_t> buf(256);
+        out[0].data = buf.data();
+        Check(Call(session, IVP_LOAD_INFO, info_cfg, out, 1, close_resp) ==
+                IVP_STATUS_NO_INSTANCE, "info on closed handle returns NO_INSTANCE");
+        Check(Call(session, IVP_LOAD_CLOSE, close_cfg, nullptr, 0, close_resp) ==
+                IVP_STATUS_NO_INSTANCE, "second close returns NO_INSTANCE");
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(big_path);
+    std::filesystem::remove(png_path);
+    if (g_failures == 0)
+        std::printf("imageloader decode test: OK\n");
+    else
+        std::printf("imageloader decode test: %d failure(s)\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

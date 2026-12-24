@@ -62,28 +62,53 @@ imageloader_require_submodule(image-plugin-sdk include/imageloader/loader_contra
 add_subdirectory(${IMAGELOADER_THIRD_PARTY}/image-plugin-sdk
     ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk EXCLUDE_FROM_ALL)
 
-# --- Plugin shared library ---
-# GLOB is intentional here: the skeleton grows one source per decoder/format
-# stage (see docs/design.md section 17) and CONFIGURE_DEPENDS keeps the build
-# graph honest without editing this file for every new .cpp.
+# --- Core decoding library ------------------------------------------------
+# Kept separate from the shared-library entry point so the same implementation
+# can be driven by headless tests without loading the plugin through a host.
 file(GLOB IMAGELOADER_SRC CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c
 )
+list(REMOVE_ITEM IMAGELOADER_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/loader_plugin_entry.cpp)
 
-add_library(imageloader_plugin SHARED ${IMAGELOADER_SRC})
+add_library(imageloader_core STATIC ${IMAGELOADER_SRC})
+target_include_directories(imageloader_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_include_directories(imageloader_core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+)
+target_link_libraries(imageloader_core PUBLIC ImagePluginSdk)
+
+if(EXISTS "${IMAGELOADER_THIRD_PARTY}/stb/stb_image.h")
+    target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_STB=1)
+else()
+    message(WARNING "third_party/stb/stb_image.h is missing: JPEG/PNG standalone support will be disabled")
+endif()
+
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_ZLIB=1)
+    target_link_libraries(imageloader_core PRIVATE ZLIB::ZLIB)
+    message(STATUS "imageloader: zlib found, TIFF Deflate enabled")
+else()
+    message(STATUS "imageloader: zlib not found, TIFF Deflate disabled")
+endif()
+
+# --- Plugin shared library ---
+add_library(imageloader_plugin SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/loader_plugin_entry.cpp)
 target_compile_definitions(imageloader_plugin PRIVATE IVP_PLUGIN_BUILD)
 target_include_directories(imageloader_plugin PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(imageloader_plugin PRIVATE ImagePluginSdk)
+target_link_libraries(imageloader_plugin PRIVATE imageloader_core ImagePluginSdk)
 
 set_target_properties(imageloader_plugin PROPERTIES OUTPUT_NAME "imageloader_plugin")
 
 # --- Headless unit tests ----------------------------------------------------
-# Off by default, like imagegl-plugin: CI builds the plugin binary only. The
-# contract test needs neither a GPU nor a source file, which is the point of
-# keeping it separate - it pins the opcode numbering the host will call.
+# Off by default, like imagegl-plugin: CI builds the plugin binary only.
 option(IMAGELOADER_BUILD_TESTS "Build headless unit tests" OFF)
 if(IMAGELOADER_BUILD_TESTS)
     enable_testing()
@@ -95,4 +120,11 @@ if(IMAGELOADER_BUILD_TESTS)
     )
     target_link_libraries(imageloader_contract_test PRIVATE ImagePluginSdk)
     add_test(NAME imageloader_contract_test COMMAND imageloader_contract_test)
+
+    add_executable(imageloader_decode_test tests/decode_test.cpp)
+    target_include_directories(imageloader_decode_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_decode_test PRIVATE imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_decode_test COMMAND imageloader_decode_test)
 endif()
