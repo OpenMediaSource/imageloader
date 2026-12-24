@@ -2,6 +2,7 @@
 
 #include <climits>
 #include <cstring>
+#include <mutex>
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -29,6 +30,19 @@
 
 namespace imageloader
 {
+    namespace
+    {
+        // stb_image keeps the last failure reason in a process-wide buffer, so
+        // concurrent decodes would race on it and on the shared error text.
+        // Serialising the entry points costs nothing next to a tile decode and
+        // keeps the reported reason truthful under the worker pool.
+        std::mutex& StbMutex()
+        {
+            static std::mutex mutex;
+            return mutex;
+        }
+    } // namespace
+
     bool StbAvailable()
     {
         return true;
@@ -37,6 +51,7 @@ namespace imageloader
     bool StbInfo(const uint8_t* data, size_t size, uint32_t& width,
         uint32_t& height, uint32_t& components, std::string& error)
     {
+        std::lock_guard<std::mutex> lock(StbMutex());
         if (data == nullptr || size == 0 || size > static_cast<size_t>(INT_MAX))
         {
             error = "invalid encoded image buffer";
@@ -65,6 +80,7 @@ namespace imageloader
     bool StbDecodeJpegRgba16(const uint8_t* data, size_t size, uint32_t& width,
         uint32_t& height, std::vector<uint16_t>& rgba, std::string& error)
     {
+        std::lock_guard<std::mutex> lock(StbMutex());
         if (data == nullptr || size == 0 || size > static_cast<size_t>(INT_MAX))
         {
             error = "invalid JPEG buffer";
@@ -101,6 +117,7 @@ namespace imageloader
         uint32_t& width, uint32_t& height, std::vector<uint16_t>& rgba,
         std::string& error)
     {
+        std::lock_guard<std::mutex> lock(StbMutex());
         if (data == nullptr || size == 0 || size > static_cast<size_t>(INT_MAX))
         {
             error = "invalid encoded image buffer";

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 
 #include "decoder_backend.h"
@@ -175,6 +176,10 @@ namespace imageloader
             uint64_t FileSize() const override { return file_->Size(); }
 
         private:
+            // Callers hold index_mutex_; decoding itself stays outside the lock
+            // so tiles can be decoded on several pool workers at once.
+            bool EnsureTileIndexLocked(uint32_t level, std::string& error);
+
             bool ParseIfd(uint64_t offset, int depth, std::set<uint64_t>& visited,
                 std::string& error);
             bool BuildLevel(const std::map<uint16_t, TiffEntry>& entries,
@@ -200,6 +205,7 @@ namespace imageloader
             uint32_t source_flags_ = 0;
             std::vector<TiffLevel> levels_;
             uint32_t ifd_count_ = 0;
+            mutable std::mutex index_mutex_;
         };
 
         bool TiffAdapter::ReadBytes(const TiffEntry& entry,
@@ -684,6 +690,13 @@ namespace imageloader
 
         bool TiffAdapter::EnsureTileIndex(uint32_t level_index, std::string& error)
         {
+            std::lock_guard<std::mutex> lock(index_mutex_);
+            return EnsureTileIndexLocked(level_index, error);
+        }
+
+        bool TiffAdapter::EnsureTileIndexLocked(uint32_t level_index,
+            std::string& error)
+        {
             if (level_index >= levels_.size())
             {
                 error = "level index out of range";
@@ -744,7 +757,8 @@ namespace imageloader
         bool TiffAdapter::GetTileLocation(uint32_t level_index, uint32_t plane,
             uint32_t tx, uint32_t ty, TileLocation& out, std::string& error)
         {
-            if (!EnsureTileIndex(level_index, error))
+            std::lock_guard<std::mutex> lock(index_mutex_);
+            if (!EnsureTileIndexLocked(level_index, error))
                 return false;
             const TiffLevel& level = levels_[level_index];
             if (tx >= level.info.tiles_x || ty >= level.info.tiles_y)

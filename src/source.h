@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 
 #include "image_types.h"
@@ -29,7 +28,6 @@ namespace imageloader
     public:
         static IvpStatus Open(const std::string& utf8_path,
             std::shared_ptr<Source>& out, std::string& error);
-
         Source(std::unique_ptr<FormatAdapter> adapter, uint32_t container,
             uint32_t source_flags);
         ~Source() = default;
@@ -56,6 +54,9 @@ namespace imageloader
             return adapter_->LevelCount() > 1;
         }
 
+        // Thread-safe: the tile cache, the file reader and each format adapter
+        // guard their own mutable state, so several pool workers may decode
+        // different tiles of the same source concurrently.
         IvpStatus GetTile(uint32_t level, uint32_t tx, uint32_t ty,
             uint32_t format, uint64_t max_pixels, bool no_cache,
             std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
@@ -66,7 +67,6 @@ namespace imageloader
         void SetLastViewUs(uint64_t us);
 
     private:
-        mutable std::mutex mutex_;
         std::unique_ptr<FormatAdapter> adapter_;
         uint32_t container_ = 0;
         uint32_t source_flags_ = 0;

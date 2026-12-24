@@ -1,6 +1,8 @@
 #ifndef IMAGELOADER_LOADER_SESSION_H
 #define IMAGELOADER_LOADER_SESSION_H
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -10,13 +12,44 @@
 
 #include "imageplugin/plugin.h"
 #include "source.h"
+#include "thread_pool.h"
 
 namespace imageloader
 {
+    // Cancellation set shared with background prefetch jobs. A queued job keeps
+    // its request id alive until it finishes, so a Cancel() that lands after the
+    // sandbox call returned still stops the work instead of being erased by the
+    // dispatcher.
+    struct CancelState
+    {
+        void Cancel(uint32_t requestId);
+        void Finish(uint32_t requestId);
+        bool IsCancelled(uint32_t requestId) const;
+
+    private:
+        mutable std::mutex mutex_;
+        std::unordered_set<uint32_t> ids_;
+    };
+
+    // Tracks in-flight background jobs per handle. A queued prefetch owns the
+    // Source (and therefore the open file), so CLOSE waits for it: the host may
+    // delete or rename the file as soon as CLOSE reports success.
+    struct JobTracker
+    {
+        void Begin(uint32_t handle);
+        void End(uint32_t handle);
+        void WaitIdle(uint32_t handle);
+
+    private:
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::unordered_map<uint32_t, uint32_t> pending_;
+    };
+
     class Session
     {
     public:
-        Session() = default;
+        Session();
         ~Session() = default;
 
         Session(const Session&) = delete;
@@ -39,7 +72,10 @@ namespace imageloader
         IvpStatus Open(const IvpInvokeRequest& request, IvpInvokeResponse& response);
         IvpStatus Info(const IvpInvokeRequest& request, IvpInvokeResponse& response);
         IvpStatus ReadTile(const IvpInvokeRequest& request, IvpInvokeResponse& response);
-        IvpStatus Prefetch(const IvpInvokeRequest& request, IvpInvokeResponse& response);
+        // `deferred` is set when the work was queued: the job then owns the
+        // request id and clears it when it finishes.
+        IvpStatus Prefetch(const IvpInvokeRequest& request,
+            IvpInvokeResponse& response, bool& deferred);
         IvpStatus Close(const IvpInvokeRequest& request, IvpInvokeResponse& response);
         IvpStatus ReadView(const IvpInvokeRequest& request, IvpInvokeResponse& response);
 
@@ -51,7 +87,13 @@ namespace imageloader
 
         mutable std::mutex mutex_;
         std::unordered_map<uint32_t, SourceSlot> sources_;
-        std::unordered_set<uint32_t> cancelled_;
+        std::shared_ptr<CancelState> cancel_state_ = std::make_shared<CancelState>();
+        std::shared_ptr<std::atomic<uint64_t>> prefetch_pending_bytes_ =
+            std::make_shared<std::atomic<uint64_t>>(0);
+        std::shared_ptr<JobTracker> jobs_ = std::make_shared<JobTracker>();
+        // Declared last so it is destroyed first and joins the workers before
+        // the rest of the session state goes away.
+        std::shared_ptr<ThreadPool> pool_;
         uint32_t next_handle_ = 1;
         std::string last_error_;
     };

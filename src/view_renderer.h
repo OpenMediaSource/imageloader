@@ -12,6 +12,8 @@
 
 namespace imageloader
 {
+    class ThreadPool;
+
     struct ViewPlan
     {
         uint32_t level = 0;
@@ -41,7 +43,10 @@ namespace imageloader
     IvpStatus PlanView(const Source& source, const IvpLoadViewRequest& request,
         ViewPlan& plan, std::string& error);
 
-    IvpStatus RenderView(Source& source, const ViewPlan& plan,
+    // `pool` may be null (tests, no-GPU builds): tile misses are then decoded
+    // inline. With a pool the misses fan out and the sampling pass stays on the
+    // calling thread, so the returned pixels are independent of the worker count.
+    IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
         std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
         const std::function<bool()>& cancelled, std::string& error);
 } // namespace imageloader

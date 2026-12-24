@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 
 #include "pixel_format.h"
+#include "thread_pool.h"
 
 namespace imageloader
 {
@@ -289,7 +291,7 @@ namespace imageloader
         return IVP_STATUS_OK;
     }
 
-    IvpStatus RenderView(Source& source, const ViewPlan& plan,
+    IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
         std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
         const std::function<bool()>& cancelled, std::string& error)
     {
@@ -330,38 +332,78 @@ namespace imageloader
 
         if (has_tiles)
         {
-            for (uint32_t ty = ty0; ty <= ty1; ++ty)
+            struct TileSlot
             {
-                for (uint32_t tx = tx0; tx <= tx1; ++tx)
+                uint32_t tx = 0;
+                uint32_t ty = 0;
+                bool hit = false;
+                uint64_t bytes = 0;
+                IvpStatus status = IVP_STATUS_OK;
+                std::shared_ptr<const DecodedTile> tile;
+                std::string error;
+            };
+
+            const uint32_t columns = tx1 - tx0 + 1;
+            const uint32_t rows = ty1 - ty0 + 1;
+            std::vector<TileSlot> slots(static_cast<size_t>(columns) * rows);
+            for (uint32_t row = 0; row < rows; ++row)
+            {
+                for (uint32_t col = 0; col < columns; ++col)
                 {
-                    if (cancelled && cancelled())
-                    {
-                        error = "request cancelled";
-                        return IVP_STATUS_CANCELLED;
-                    }
-                    std::shared_ptr<const DecodedTile> tile;
-                    bool hit = false;
-                    uint64_t bytes = 0;
-                    const IvpStatus st = source.GetTile(plan.level, tx, ty,
-                        plan.internal_format, kDefaultMaxTilePixels,
-                        plan.no_cache, tile, hit, bytes, error, cancelled);
-                    if (st == IVP_STATUS_CANCELLED)
-                        return st;
-                    if (st != IVP_STATUS_OK)
-                    {
-                        if (!plan.partial_allowed)
-                            return st;
-                        ++missing;
-                        partial = true;
-                        continue;
-                    }
-                    source_bytes += bytes;
-                    if (hit)
-                        ++hits;
-                    else
-                        ++decoded;
-                    tiles.emplace(AlignTileKey(tx, ty), std::move(tile));
+                    TileSlot& slot = slots[static_cast<size_t>(row) * columns + col];
+                    slot.tx = tx0 + col;
+                    slot.ty = ty0 + row;
                 }
+            }
+
+            // Every worker owns exactly one slot, so decoding needs no lock; the
+            // aggregation below runs back on the calling thread and keeps the
+            // result independent of the worker count and finish order.
+            auto decode_one = [&slots, &source, &plan, &cancelled](uint32_t index) {
+                TileSlot& slot = slots[index];
+                if (cancelled && cancelled())
+                {
+                    slot.status = IVP_STATUS_CANCELLED;
+                    slot.error = "request cancelled";
+                    return;
+                }
+                slot.status = source.GetTile(plan.level, slot.tx, slot.ty,
+                    plan.internal_format, kDefaultMaxTilePixels, plan.no_cache,
+                    slot.tile, slot.hit, slot.bytes, slot.error, cancelled);
+            };
+            const uint32_t slot_count = static_cast<uint32_t>(slots.size());
+            if (pool != nullptr)
+                pool->RunParallel(slot_count, decode_one);
+            else
+            {
+                for (uint32_t i = 0; i < slot_count; ++i)
+                    decode_one(i);
+            }
+
+            for (TileSlot& slot : slots)
+            {
+                if (slot.status == IVP_STATUS_CANCELLED)
+                {
+                    error = slot.error;
+                    return IVP_STATUS_CANCELLED;
+                }
+                if (slot.status != IVP_STATUS_OK)
+                {
+                    if (!plan.partial_allowed)
+                    {
+                        error = slot.error;
+                        return slot.status;
+                    }
+                    ++missing;
+                    partial = true;
+                    continue;
+                }
+                source_bytes += slot.bytes;
+                if (slot.hit)
+                    ++hits;
+                else
+                    ++decoded;
+                tiles.emplace(AlignTileKey(slot.tx, slot.ty), std::move(slot.tile));
             }
         }
 

@@ -144,7 +144,10 @@ namespace imageloader
             error = "request cancelled";
             return IVP_STATUS_CANCELLED;
         }
-        std::lock_guard<std::mutex> lock(mutex_);
+        // No lock here: GetTile is called from pool workers, and every mutable
+        // part (cache, file reader, per-format index) locks itself. Two workers
+        // racing on the same tile may decode it twice; the cache keeps the last
+        // one and both callers receive identical pixels.
         if (level >= adapter_->LevelCount())
         {
             error = "level index out of range";

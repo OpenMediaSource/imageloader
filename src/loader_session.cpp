@@ -1,6 +1,7 @@
 #include "loader_session.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <exception>
@@ -19,6 +20,10 @@ namespace imageloader
     {
         constexpr uint64_t kMaxTilePayloadBytes = 256ull * 1024ull * 1024ull;
         constexpr uint32_t kMaxPrefetchItems = 4096;
+        // PREFETCH is a hint, so its queue is capped well below the tile cache
+        // (a quarter of kDefaultCacheBytes): decoded bytes land in the cache and
+        // the pending estimate only bounds work that is still in flight.
+        constexpr uint64_t kPrefetchBudgetBytes = 128ull * 1024ull * 1024ull;
 
         void CopyError(IvpInvokeResponse& response, const std::string& text)
         {
@@ -229,6 +234,63 @@ namespace imageloader
         }
     } // namespace
 
+    void CancelState::Cancel(uint32_t requestId)
+    {
+        if (requestId == 0)
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ids_.size() >= 1024)
+            ids_.clear();
+        ids_.insert(requestId);
+    }
+
+    void CancelState::Finish(uint32_t requestId)
+    {
+        if (requestId == 0)
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ids_.erase(requestId);
+    }
+
+    bool CancelState::IsCancelled(uint32_t requestId) const
+    {
+        if (requestId == 0)
+            return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ids_.find(requestId) != ids_.end();
+    }
+
+    Session::Session() : pool_(std::make_shared<ThreadPool>()) {}
+
+    void JobTracker::Begin(uint32_t handle)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++pending_[handle];
+    }
+
+    void JobTracker::End(uint32_t handle)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = pending_.find(handle);
+            if (it == pending_.end())
+                return;
+            if (--it->second == 0)
+                pending_.erase(it);
+        }
+        cv_.notify_all();
+    }
+
+    void JobTracker::WaitIdle(uint32_t handle)
+    {
+        // Bounded: a stalled read must not hang CLOSE forever, and the host only
+        // needs the common case (a job finishing in microseconds) to be ordered.
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait_for(lock, std::chrono::seconds(2), [this, handle]() {
+            return pending_.find(handle) == pending_.end();
+        });
+    }
+
     IvpStatus Session::Fail(IvpInvokeResponse& response, IvpStatus status,
         std::string message)
     {
@@ -262,10 +324,7 @@ namespace imageloader
 
     bool Session::IsCancelled(uint32_t requestId) const
     {
-        if (requestId == 0)
-            return false;
-        std::lock_guard<std::mutex> lock(mutex_);
-        return cancelled_.find(requestId) != cancelled_.end();
+        return cancel_state_->IsCancelled(requestId);
     }
 
     IvpStatus Session::Dispatch(const IvpInvokeRequest& request,
@@ -274,6 +333,7 @@ namespace imageloader
         response.status = static_cast<uint32_t>(IVP_STATUS_OK);
         response.error_text[0] = '\0';
         IvpStatus status = IVP_STATUS_UNSUPPORTED;
+        bool deferred = false;
         try
         {
             switch (request.opcode)
@@ -282,7 +342,9 @@ namespace imageloader
             case IVP_LOAD_OPEN: status = Open(request, response); break;
             case IVP_LOAD_INFO: status = Info(request, response); break;
             case IVP_LOAD_READ_TILE: status = ReadTile(request, response); break;
-            case IVP_LOAD_PREFETCH: status = Prefetch(request, response); break;
+            case IVP_LOAD_PREFETCH:
+                status = Prefetch(request, response, deferred);
+                break;
             case IVP_LOAD_CLOSE: status = Close(request, response); break;
             case IVP_LOAD_READ_VIEW: status = ReadView(request, response); break;
             default:
@@ -302,11 +364,10 @@ namespace imageloader
         {
             status = Fail(response, IVP_STATUS_PLUGIN_ERROR, "internal error");
         }
-        if (request.request_id != 0)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            cancelled_.erase(request.request_id);
-        }
+        // Queued prefetch keeps the id until its job finishes; every synchronous
+        // operation is done with it here.
+        if (!deferred && request.request_id != 0)
+            cancel_state_->Finish(request.request_id);
         return status;
     }
 
@@ -584,7 +645,7 @@ namespace imageloader
     }
 
     IvpStatus Session::Prefetch(const IvpInvokeRequest& request,
-        IvpInvokeResponse& response)
+        IvpInvokeResponse& response, bool& deferred)
     {
         IvpLoadPrefetchRequest header{};
         std::string error;
@@ -635,27 +696,84 @@ namespace imageloader
             items.push_back(item);
         }
 
-        const auto cancelled = [this, &request]() {
-            return IsCancelled(request.request_id);
-        };
+        const std::shared_ptr<CancelState> cancel_state = cancel_state_;
+        if (cancel_state->IsCancelled(request.request_id))
+            return Fail(response, IVP_STATUS_CANCELLED, "request cancelled");
+
+        // Queue only the prefix that still fits the in-flight budget; the rest is
+        // dropped because PREFETCH is a hint and must not fail a viewer.
+        const std::shared_ptr<std::atomic<uint64_t>> pending = prefetch_pending_bytes_;
+        const uint64_t already = pending->load();
+        std::vector<IvpLoadPrefetchItem> queued;
+        queued.reserve(items.size());
+        uint64_t queued_bytes = 0;
         for (const IvpLoadPrefetchItem& item : items)
         {
-            if (cancelled())
-                return Fail(response, IVP_STATUS_CANCELLED,
-                    "request cancelled");
             const LevelInfo& level = source->Level(item.level);
             const uint32_t format = IsSixteenBitFormat(level.format)
                 ? IVP_FORMAT_RGBA16
                 : IVP_FORMAT_RGBA8;
-            std::shared_ptr<const DecodedTile> tile;
-            bool cache_hit = false;
-            uint64_t bytes_read = 0;
-            const IvpStatus st = source->GetTile(item.level, item.tile_x,
-                item.tile_y, format, kDefaultMaxTilePixels, false, tile,
-                cache_hit, bytes_read, error, cancelled);
-            if (st != IVP_STATUS_OK)
-                return Fail(response, st, error);
+            const uint32_t tile_w = level.tile_width == 0 ? level.width
+                                                          : level.tile_width;
+            const uint32_t tile_h = level.tile_height == 0 ? level.height
+                                                           : level.tile_height;
+            const uint64_t estimate = static_cast<uint64_t>(tile_w) * tile_h *
+                FormatBytesPerPixel(format);
+            if (already + queued_bytes + estimate > kPrefetchBudgetBytes)
+                continue;
+            queued.push_back(item);
+            queued_bytes += estimate;
         }
+        if (queued.empty())
+        {
+            SetOk(response);
+            return IVP_STATUS_OK;
+        }
+
+        const uint32_t request_id = request.request_id;
+        const uint32_t handle = header.handle;
+        const std::shared_ptr<JobTracker> jobs = jobs_;
+        jobs->Begin(handle);
+        pending->fetch_add(queued_bytes);
+        const bool posted = pool_->Post(
+            [source, items = std::move(queued), request_id, handle, cancel_state,
+                pending, jobs, queued_bytes]() mutable {
+                const auto is_cancelled = [&cancel_state, request_id]() {
+                    return cancel_state->IsCancelled(request_id);
+                };
+                std::string job_error;
+                for (const IvpLoadPrefetchItem& item : items)
+                {
+                    if (is_cancelled())
+                        break;
+                    const LevelInfo& level = source->Level(item.level);
+                    const uint32_t format = IsSixteenBitFormat(level.format)
+                        ? IVP_FORMAT_RGBA16
+                        : IVP_FORMAT_RGBA8;
+                    std::shared_ptr<const DecodedTile> tile;
+                    bool cache_hit = false;
+                    uint64_t bytes_read = 0;
+                    // Best effort: a tile that fails to decode is skipped; the
+                    // host will see the miss if it ever asks for it.
+                    (void)source->GetTile(item.level, item.tile_x, item.tile_y,
+                        format, kDefaultMaxTilePixels, false, tile, cache_hit,
+                        bytes_read, job_error, is_cancelled);
+                }
+                pending->fetch_sub(queued_bytes);
+                cancel_state->Finish(request_id);
+                // Release the Source before reporting idle so CLOSE can rely on
+                // the file handle being closed once WaitIdle returns.
+                source.reset();
+                jobs->End(handle);
+            });
+        if (!posted)
+        {
+            pending->fetch_sub(queued_bytes);
+            jobs->End(handle);
+            return Fail(response, IVP_STATUS_PLUGIN_ERROR,
+                "prefetch queue is closed");
+        }
+        deferred = true;
         SetOk(response);
         return IVP_STATUS_OK;
     }
@@ -668,6 +786,8 @@ namespace imageloader
         if (!ExtractHandle(request.config, IVP_LOAD_CONFIG_CLOSE, handle, error))
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
         bool erased = false;
+        if (jobs_)
+            jobs_->WaitIdle(handle);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             erased = sources_.erase(handle) != 0;
@@ -761,7 +881,7 @@ namespace imageloader
         const auto cancelled = [this, &request]() {
             return IsCancelled(request.request_id);
         };
-        st = RenderView(*source, plan, pixels, meta, cancelled, error);
+        st = RenderView(*source, plan, pool_.get(), pixels, meta, cancelled, error);
         if (st != IVP_STATUS_OK)
         {
             if (meta.struct_size == 0)
@@ -796,12 +916,7 @@ namespace imageloader
 
     void Session::Cancel(uint32_t requestId)
     {
-        if (requestId == 0)
-            return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (cancelled_.size() >= 1024)
-            cancelled_.clear();
-        cancelled_.insert(requestId);
+        cancel_state_->Cancel(requestId);
     }
 
     const char* Session::LastError() const

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -8,11 +9,13 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "imageloader/loader_contract.h"
 #include "loader_session.h"
 #include "pixel_format.h"
+#include "view_renderer.h"
 
 namespace
 {
@@ -23,6 +26,7 @@ namespace
         if (condition)
             return;
         std::printf("FAIL %s\n", what);
+        std::fflush(stdout);
         ++g_failures;
     }
 
@@ -1026,8 +1030,7 @@ namespace
     bool OpenTempFile(imageloader::Session& session, const std::string& path,
         const std::vector<uint8_t>& file, uint32_t& handle,
         IvpLoadInstanceDesc& instance)
-    {
-        {
+    {        {
             std::ofstream f(path, std::ios::binary);
             f.write(reinterpret_cast<const char*>(file.data()),
                 static_cast<std::streamsize>(file.size()));
@@ -1083,6 +1086,22 @@ namespace
         return st;
     }
 
+    bool ReadInstanceInfo(imageloader::Session& session, uint32_t handle,
+        IvpLoadInstanceDesc& info)
+    {
+        IvpConfigBlob cfg{};
+        cfg.kind = IVP_LOAD_CONFIG_INFO;
+        cfg.size = sizeof(handle);
+        cfg.data = &handle;
+        IvpBuffer out[1] = {};
+        out[0].desc.struct_size = sizeof(IvpBufferDesc);
+        out[0].desc.role = IVP_ROLE_OUTPUT;
+        out[0].desc.size = sizeof(info);
+        out[0].data = &info;
+        IvpInvokeResponse resp{};
+        return Call(session, IVP_LOAD_INFO, cfg, out, 1, resp) == IVP_STATUS_OK;
+    }
+
     void CloseHandle(imageloader::Session& session, uint32_t handle)
     {
         IvpConfigBlob cfg{};
@@ -1096,6 +1115,7 @@ namespace
 
 int main()
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     using namespace imageloader;
     const std::vector<uint8_t> file = MakeTiledTiff();
     const std::string path = (std::filesystem::temp_directory_path() /
@@ -1791,7 +1811,7 @@ int main()
             }
             IvpConfigBlob cfg{};
             cfg.kind = IVP_LOAD_CONFIG_PREFETCH;
-            cfg.size = bytes.size();
+            cfg.size = static_cast<uint32_t>(bytes.size());
             cfg.data = bytes.data();
             IvpInvokeRequest req{};
             req.struct_size = sizeof(req);
@@ -1810,7 +1830,21 @@ int main()
         items[0] = {0, 0, 0, 0};
         items[1] = {0, 1, 0, 0};
         Check(prefetch(1111, items) == IVP_STATUS_OK,
-            "PREFETCH decodes tiles into cache");
+            "PREFETCH queues tiles");
+        // PREFETCH only enqueues: the worker lands the tiles afterwards, so poll
+        // the INFO counters instead of assuming synchronous completion.
+        bool prefetched = false;
+        for (int attempt = 0; attempt < 300 && !prefetched; ++attempt)
+        {
+            IvpLoadInstanceDesc info{};
+            prefetched = ReadInstanceInfo(session, h, info) &&
+                info.cpu_cache_bytes > 0 && info.cache_misses >= 2;
+            if (!prefetched)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        Check(prefetched, "PREFETCH populates CPU cache asynchronously");
         {
             uint32_t queried_handle = h;
             IvpConfigBlob cfg{};
@@ -1902,6 +1936,64 @@ int main()
         }
         CloseHandle(session, h);
         std::filesystem::remove(path);
+    }
+
+    {
+        // The worker count must not change the viewport: the same plan rendered
+        // with one worker and with a pool has to be byte-identical.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_threaded_view.tif").string();
+        {
+            const std::vector<uint8_t> file = MakeRectTiff();
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        std::shared_ptr<imageloader::Source> source;
+        std::string error;
+        Check(imageloader::Source::Open(path, source, error) == IVP_STATUS_OK,
+            "threaded view source opens");
+        IvpLoadViewRequest rv{};
+        rv.struct_size = sizeof(rv);
+        rv.src_width = 4.0;
+        rv.src_height = 2.0;
+        rv.dst_width = 8;
+        rv.dst_height = 4;
+        rv.format = IVP_FORMAT_RGBA8;
+        rv.filter = IVP_LOAD_FILTER_BILINEAR;
+        rv.quality = IVP_LOAD_QUALITY_NORMAL;
+        rv.flags = IVP_LOAD_VIEW_NO_CACHE | IVP_LOAD_VIEW_ALLOW_UPSCALE;
+        imageloader::ViewPlan plan;
+        Check(imageloader::PlanView(*source, rv, plan, error) == IVP_STATUS_OK,
+            "threaded view plan succeeds");
+
+        std::vector<uint8_t> single_pixels;
+        std::vector<uint8_t> pooled_pixels;
+        IvpLoadViewInfo single_meta{};
+        IvpLoadViewInfo pooled_meta{};
+        const std::function<bool()> no_cancel;
+        {
+            imageloader::ThreadPool single_pool(1);
+            Check(imageloader::RenderView(*source, plan, &single_pool,
+                    single_pixels, single_meta, no_cancel, error) ==
+                    IVP_STATUS_OK,
+                "single-worker view renders");
+        }
+        {
+            imageloader::ThreadPool worker_pool(4);
+            Check(imageloader::RenderView(*source, plan, &worker_pool,
+                    pooled_pixels, pooled_meta, no_cancel, error) ==
+                    IVP_STATUS_OK,
+                "pooled view renders");
+        }
+        Check(single_pixels == pooled_pixels,
+            "pooled viewport matches single-worker output");
+        Check(single_meta.tiles_decoded == pooled_meta.tiles_decoded,
+            "pooled viewport decodes the same tiles");
+        // The file cannot be removed while Source still holds the handle.
+        source.reset();
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
     }
 
     {

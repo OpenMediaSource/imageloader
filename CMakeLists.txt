@@ -79,7 +79,8 @@ target_include_directories(imageloader_core PUBLIC
 target_include_directories(imageloader_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
 )
-target_link_libraries(imageloader_core PUBLIC ImagePluginSdk)
+find_package(Threads REQUIRED)
+target_link_libraries(imageloader_core PUBLIC ImagePluginSdk Threads::Threads)
 
 if(EXISTS "${IMAGELOADER_THIRD_PARTY}/stb/stb_image.h")
     target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_STB=1)

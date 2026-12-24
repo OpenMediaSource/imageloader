@@ -25,10 +25,12 @@ ImageViewer 宿主
 
 **v0.1 CPU 加载与视口路径已实现，硬件后端与高级格式待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test` 与 `imageloader_decode_test`。
 
-- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录与内存瓦片缓存到 `Session`；不要把 opcode 分支加回入口文件。`PREFETCH` 会同步解码并填充有预算的 CPU 瓦片缓存，仍受 item 数上限与取消约束。
+- `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录与内存瓦片缓存到 `Session`；不要把 opcode 分支加回入口文件。
+- 每个 `Session` 持一个工作池（`src/thread_pool.*`，线程数 `clamp(hw-1,1,8)`）：`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，像素与线程数无关；`PREFETCH` 只排队不阻塞 `invoke`（128 MiB 估算截断、超出预算的前缀静默丢弃），其后端 job 由 `JobTracker` 跟踪，`CLOSE` 会等该句柄的在途 job 释放文件后才删句柄。
+- 池内线程再调用池时退化为内联循环（`thread_local` 标记），避免自死锁；解码路径不得重新引入包住整块解码的全局锁——只锁索引表、缓存与 stb 全局失败原因这类真正共享的状态。
 - TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、Predictor、Planar、调色板、JPEG tile/JPEGTables）与单块 JPEG/PNG 解码。单块 `PROBE`/`OPEN` 只解析 JPEG SOF / PNG IHDR+tRNS，不整文件解码；PNG `tRNS` 会报告 alpha 格式。
 - `READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现；AREA 对越界采样按透明黑计权，AREA 与双线性混合使用预乘 alpha，无 alpha 输出合成到黑底，`DRAFT` 报告 `APPROXIMATE`。`READ_TILE`/`READ_VIEW` 输出各有默认 256 MiB 预算。
-- GPU/D3D11/D3D12、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、后台异步预取、持久化预瓦片、多线程调度与真实 GPU 缓存尚未实现，对应格式应明确返回不支持。
+- GPU/D3D11/D3D12、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、持久化预瓦片、`view_id` 代次丢弃、LOD 混合与真实 GPU 缓存尚未实现，对应格式应明确返回不支持。
 - 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.3.0、契约版本 2）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
 - 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）；`third_party/stb` 随附 stb 许可证。
 

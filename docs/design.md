@@ -714,3 +714,58 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 ```
 
 构建约束（与 `imagegl-plugin` 保持一致）：C++17、CMake ≥ 3.16、MSVC 使用静态 CRT `/MT`、`/utf-8 /W3`；子模块未检出时在 configure 阶段用 `FATAL_ERROR` 明确提示 `git submodule update --init --recursive`，不要留到链接期报缺符号。Windows 首版构建可选启用 D3D11/D3D12 后端；未启用或非 Windows 平台编译 CPU 路径与空后端桩，保证同一套契约可构建。第三方格式/解码库按阶段用 CMake 选项启用（JPEG/Deflate → J2K/HTJ2K → JXL/AVIF/HEIF），未启用时 `PROBE`/`OPEN` 明确回报不支持，不留半链接状态；发布包附带对应 LICENSE 与专利说明。
+
+## 18. 实现现状与后续修改计划
+
+> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）已在工作区落地，尚未提交。
+
+### 18.1 已落地（对照第 17 节）
+
+| 设计位置 | 实际文件 | 说明 |
+| --- | --- | --- |
+| 入口与分发 | `src/loader_plugin_entry.cpp`、`src/loader_session.h/.cpp`、`src/loader_contract_names.h/.cpp` | 唯一导出符号、`IVP_CAP_VENDOR` 握手、七个 vendor op、句柄表、`cancel` 记录、error_text |
+| 数据源 | `src/file_reader.*`、`src/source.*` | 有界 `ReadAt`、容器识别、按句柄共享 `Source`、CPU 瓦片缓存与统计 |
+| TIFF | `src/format_tiff.*`、`src/decoder_tiff_codecs.cpp` | classic/BigTIFF、IFD/SubIFD、tiled/stripped、none/PackBits/LZW/Deflate（zlib 可选）、Predictor 2、Planar 1/2、调色板、8/16 位、JPEG tile + `JPEGTables` |
+| 单块格式 | `src/format_single.cpp`、`src/decoder_stb.cpp` | JPEG/PNG 头解析（PNG `tRNS` 报 alpha），像素解码延迟到 `READ_TILE`/`READ_VIEW` |
+| 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据 |
+| 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
+| 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码 |
+| 测试与流水线 | `tests/contract_test.cpp`、`tests/decode_test.cpp`、`scripts/build_windows.cmd`、`.github/workflows/ci.yml` | 契约一致性与 TIFF/PNG/JPEG/视口 fixture；三平台编译 + 原生平台跑测试 |
+
+### 18.2 差距与优先级
+
+**P0（v0.1 收尾与正确性，先做）**
+
+| 编号 | 差距 | 依据 | 落点 |
+| --- | --- | --- | --- |
+| P0-1 ✅ | `PREFETCH` 在 `invoke` 线程同步解码；`Source::GetTile` 持锁解码，瓦片不可并行 | §8.5、§10 | 已完成：`src/thread_pool.*`（`Post`/`RunParallel`，worker 内调用退化为内联，避免自死锁）；`source.*` 去掉粗粒度锁，`format_tiff` 只锁索引、`decoder_stb` 只锁 stb 全局失败原因；`Prefetch` 投递队列并返回 `deferred`，`JobTracker` 让 `CLOSE` 等预取 job 释放文件后再返回 |
+| P0-2 | `view_id` 未参与调度：无代次比较、无过期工作丢弃与请求合并 | §5、§8.5 | `loader_session.*` 记当前代次；`view_renderer` 只处理最新代次 |
+| P0-3 | 相邻层混合（`IVP_LOAD_INFO_LOD_BLEND`）与渐进细化未实现 | §8.2、§8.5 | `view_renderer.*` 双层采样 + 滞回选层 |
+| P0-4 | 缺大图验收与基准：无 32K×32K 生成器、无首屏/命中帧/传输量度量 | §14、§16 | 新增 `tests/bench_view.cpp` + `imageloader_bench` target（合成 tiled BigTIFF，不落盘或写临时文件） |
+| P0-5 | 畸形输入覆盖不足：SubIFD 环、`tiles_x*tiles_y` 上限、64 位偏移溢出、声明尺寸不一致 | §12 | `tests/decode_test.cpp` 增补用例；`format_tiff.cpp` 校验收紧 |
+| P0-6 | CPU 缓存预算写死 512 MiB、GPU 预算恒 0，宿主无法下发 | §9、§15.4 | 先做运行期上限保护；预算字段需在 SDK 契约追加后接入（不要在本仓库自造） |
+
+**P1（v0.2 硬件与并行）**
+
+| 编号 | 差距 | 落点 |
+| --- | --- | --- |
+| P1-1 | 无解码后端抽象：解码固定在 `FormatAdapter::DecodeTile` 内，§7.1 的选择/回退矩阵无处安放 | 新增 `src/decoder_backend.h` 后端接口 + `decoder_cpu.*`，`format_tiff` 只负责定位压缩块 |
+| P1-2 | 无 GPU 上下文与 D3D11/D3D12/NV 后端 | `src/gpu_context.*`、`src/decoder_d3d11.cpp`、`decoder_d3d12.cpp`、`decoder_nv.cpp`；CMake 选项默认关 |
+| P1-3 | 共享内存输出缺位：`IVP_LOAD_CAP_SHARED_OUTPUT` 不置位，输出只走普通缓冲 | `loader_session.cpp` 识别 shared arena / shared 输出描述符 |
+| P1-4 | 无 GPU 纹理 LRU、无当前视口 pin、无 staging 池 | `tile_cache.*` 拆 CPU/GPU 双预算；`gpu_context` 管理回读池 |
+| P1-5 | `hardware_fallbacks` 恒 0、INFO 无后端列表 | `source.*`/`loader_session.cpp` 统计补齐 |
+
+**P2（v0.3–v0.4 格式）**
+
+| 编号 | 差距 | 落点 |
+| --- | --- | --- |
+| P2-1 | JPEG 2000/HTJ2K 缺位（当前 `source.cpp` 直接返回不支持） | `format_jpeg2000.*` + `decoder_openjpeg.*`/`decoder_openjph.*`，按 decode area + resolution factor |
+| P2-2 | SVS/OME-TIFF/DICOM WSI 的层语义与内嵌 J2K | `format_tiff.cpp` 层排序、SVS 标签；`format_dicom.*` |
+| P2-3 | stripped TIFF 无自建内存金字塔 | `format_tiff.cpp` 行带解码 + 降采样层 |
+| P2-4 | JPEG XL/AVIF/HEIF/WebP 与 `NEEDS_PRETILE` 路径 | `format_jpegxl.*`、`format_isobmff.*`、`decoder_libjxl.cpp`、`decoder_dav1d.cpp` |
+
+**P3（发布与文档）**：`package_imageloader_plugin` 打包目标与 LICENSE 汇总；`shaders/` 随 P1-2 落地；许可门禁策略未定，先不照抄 imagegl-plugin 的 licchk 流程。
+
+### 18.3 建议的提交切分
+
+按「一次提交一件事」拆：`feat(threads): add decode worker pool and async prefetch queue` → `feat(view): drop stale view generations` → `feat(render): blend adjacent levels while zooming` → `perf(bench): add the 32K tiled BigTIFF viewport benchmark` → `test(tiff): cover index limits and sub-IFD cycles` → `refactor(decode): introduce the decode backend interface` → `feat(d3d11): add the baseline hardware JPEG backend`。每步单独验证 `ctest` 通过并同步本节状态。
