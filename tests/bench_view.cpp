@@ -1,0 +1,686 @@
+// Viewport benchmark for the loading plugin: writes a synthetic tiled BigTIFF
+// (32K x 32K by default), then measures first-frame latency, steady-state
+// viewport cost, tile hit ratio and bytes pulled from the file.
+//
+// This is deliberately not a unit test: it writes a multi-gigabyte temp file and
+// takes seconds, so it is only built with -DIMAGELOADER_BUILD_BENCH=ON and is
+// never registered with CTest.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "imageloader/loader_contract.h"
+#include "loader_session.h"
+
+namespace
+{
+    using Clock = std::chrono::steady_clock;
+
+    struct Options
+    {
+        uint32_t width = 32768;
+        uint32_t height = 32768;
+        uint32_t tile = 256;
+        uint32_t views = 24;
+        uint32_t dst_width = 1920;
+        uint32_t dst_height = 1080;
+        uint64_t seed = 1;
+        bool keep = false;
+        bool reuse = false;
+        bool no_cache = false;
+        std::string file;
+    };
+
+    void Put16(std::vector<uint8_t>& out, uint16_t value)
+    {
+        out.push_back(static_cast<uint8_t>(value));
+        out.push_back(static_cast<uint8_t>(value >> 8));
+    }
+
+    void Put32(std::vector<uint8_t>& out, uint32_t value)
+    {
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<uint8_t>(value >> (i * 8)));
+    }
+
+    void Put64(std::vector<uint8_t>& out, uint64_t value)
+    {
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<uint8_t>(value >> (i * 8)));
+    }
+
+    // Deterministic content so a rendered pixel can be checked against the
+    // generator without keeping the image in memory.
+    uint8_t PixelValue(uint32_t x, uint32_t y, uint32_t channel)
+    {
+        switch (channel)
+        {
+        case 0: return static_cast<uint8_t>((x * 7u + y * 3u) & 0xFFu);
+        case 1: return static_cast<uint8_t>((x * 5u + y * 11u + 64u) & 0xFFu);
+        default: return static_cast<uint8_t>((x * 13u + y * 2u + 128u) & 0xFFu);
+        }
+    }
+
+    uint64_t TilePayloadBytes(const Options& opts)
+    {
+        return static_cast<uint64_t>(opts.tile) * opts.tile * 3;
+    }
+
+    bool Generate(const Options& opts, const std::string& path, std::string& error)
+    {
+        const uint64_t tile = opts.tile;
+        const uint64_t tiles_x = (static_cast<uint64_t>(opts.width) + tile - 1) / tile;
+        const uint64_t tiles_y = (static_cast<uint64_t>(opts.height) + tile - 1) / tile;
+        const uint64_t tiles = tiles_x * tiles_y;
+        const uint64_t payload = TilePayloadBytes(opts);
+        const uint64_t needed = 16 + tiles * payload + tiles * 16 + 8192;
+
+        std::error_code ec;
+        const auto space = std::filesystem::space(
+            std::filesystem::path(path).parent_path(), ec);
+        if (!ec && space.available < needed)
+        {
+            char message[256] = {};
+            std::snprintf(message, sizeof(message),
+                "not enough free space for %.1f MiB (available %.1f MiB); "
+                "pass --size to shrink the image",
+                static_cast<double>(needed) / (1024.0 * 1024.0),
+                static_cast<double>(space.available) / (1024.0 * 1024.0));
+            error = message;
+            return false;
+        }
+
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out)
+        {
+            error = "cannot open " + path + " for writing";
+            return false;
+        }
+
+        std::vector<uint8_t> header;
+        header.push_back('I');
+        header.push_back('I');
+        Put16(header, 43);
+        Put16(header, 8);
+        Put16(header, 0);
+        Put64(header, 0); // first directory offset, patched at the end
+        out.write(reinterpret_cast<const char*>(header.data()),
+            static_cast<std::streamsize>(header.size()));
+
+        std::vector<uint8_t> tile_bytes(static_cast<size_t>(payload));
+        std::vector<uint64_t> offsets(static_cast<size_t>(tiles));
+        for (uint64_t ty = 0; ty < tiles_y; ++ty)
+        {
+            for (uint64_t tx = 0; tx < tiles_x; ++tx)
+            {
+                const uint64_t index = ty * tiles_x + tx;
+                offsets[static_cast<size_t>(index)] =
+                    static_cast<uint64_t>(out.tellp());
+                size_t cursor = 0;
+                const uint64_t x0 = tx * tile;
+                const uint64_t y0 = ty * tile;
+                for (uint64_t y = 0; y < tile; ++y)
+                {
+                    for (uint64_t x = 0; x < tile; ++x)
+                    {
+                        // Edge tiles are padded to the full tile size, which is
+                        // what an uncompressed tiled TIFF requires.
+                        const uint64_t gx = std::min<uint64_t>(
+                            x0 + x, static_cast<uint64_t>(opts.width) - 1);
+                        const uint64_t gy = std::min<uint64_t>(
+                            y0 + y, static_cast<uint64_t>(opts.height) - 1);
+                        for (uint32_t c = 0; c < 3; ++c)
+                        {
+                            tile_bytes[cursor++] = PixelValue(
+                                static_cast<uint32_t>(gx),
+                                static_cast<uint32_t>(gy), c);
+                        }
+                    }
+                }
+                out.write(reinterpret_cast<const char*>(tile_bytes.data()),
+                    static_cast<std::streamsize>(tile_bytes.size()));
+            }
+        }
+        if (!out)
+        {
+            error = "write failed while emitting tile payloads";
+            return false;
+        }
+
+        const uint64_t offsets_at = static_cast<uint64_t>(out.tellp());
+        std::vector<uint8_t> array;
+        array.reserve(static_cast<size_t>(tiles * 16));
+        for (uint64_t offset : offsets)
+            Put64(array, offset);
+        out.write(reinterpret_cast<const char*>(array.data()),
+            static_cast<std::streamsize>(array.size()));
+
+        const uint64_t counts_at = static_cast<uint64_t>(out.tellp());
+        array.clear();
+        for (uint64_t i = 0; i < tiles; ++i)
+            Put64(array, payload);
+        out.write(reinterpret_cast<const char*>(array.data()),
+            static_cast<std::streamsize>(array.size()));
+
+        const uint64_t ifd_at = static_cast<uint64_t>(out.tellp());
+        struct Entry
+        {
+            uint16_t tag;
+            uint16_t type;
+            uint64_t count;
+            uint64_t value;
+        };
+        const std::vector<Entry> entries = {
+            {256, 4, 1, opts.width},
+            {257, 4, 1, opts.height},
+            {258, 3, 3, 0x0000000800080008ull}, // three shorts, 8 bits each
+            {259, 3, 1, 1},   // none
+            {262, 3, 1, 2},   // RGB
+            {277, 3, 1, 3},
+            {284, 3, 1, 1},   // chunky
+            {322, 4, 1, tile},
+            {323, 4, 1, tile},
+            {324, 16, tiles, offsets_at},
+            {325, 16, tiles, counts_at},
+        };
+        std::vector<uint8_t> ifd;
+        Put64(ifd, entries.size());
+        for (const Entry& entry : entries)
+        {
+            Put16(ifd, entry.tag);
+            Put16(ifd, entry.type);
+            Put64(ifd, entry.count);
+            Put64(ifd, entry.value);
+        }
+        Put64(ifd, 0); // no next directory
+        out.write(reinterpret_cast<const char*>(ifd.data()),
+            static_cast<std::streamsize>(ifd.size()));
+        out.seekp(8, std::ios::beg);
+        std::vector<uint8_t> patch;
+        Put64(patch, ifd_at);
+        out.write(reinterpret_cast<const char*>(patch.data()),
+            static_cast<std::streamsize>(patch.size()));
+        out.close();
+        if (!out)
+        {
+            error = "write failed while emitting the directory";
+            return false;
+        }
+        return true;
+    }
+
+    IvpStatus Call(imageloader::Session& session, uint32_t opcode,
+        const IvpConfigBlob& config, IvpBuffer* buffers, uint32_t buffer_count,
+        IvpInvokeResponse& response, uint32_t request_id)
+    {
+        IvpInvokeRequest request{};
+        request.struct_size = sizeof(request);
+        request.request_id = request_id;
+        request.opcode = opcode;
+        request.config = config;
+        request.buffer_count = buffer_count;
+        request.buffers = buffers;
+        response = IvpInvokeResponse{};
+        response.struct_size = sizeof(response);
+        response.buffer_count = buffer_count;
+        response.buffers = buffers;
+        return session.Dispatch(request, response);
+    }
+
+    bool Open(imageloader::Session& session, const std::string& path,
+        uint32_t& handle, IvpLoadInstanceDesc& instance, std::string& error)
+    {
+        std::vector<uint8_t> path_bytes(path.begin(), path.end());
+        IvpBuffer buffers[2] = {};
+        buffers[0].desc.struct_size = sizeof(IvpBufferDesc);
+        buffers[0].desc.role = IVP_ROLE_INPUT;
+        buffers[0].desc.size = path_bytes.size();
+        buffers[0].data = path_bytes.data();
+        buffers[1].desc.struct_size = sizeof(IvpBufferDesc);
+        buffers[1].desc.role = IVP_ROLE_OUTPUT;
+        buffers[1].desc.size = sizeof(instance);
+        buffers[1].data = &instance;
+        IvpConfigBlob config{};
+        config.kind = IVP_LOAD_CONFIG_OPEN;
+        IvpInvokeResponse response{};
+        const IvpStatus status = Call(session, IVP_LOAD_OPEN, config, buffers, 2,
+            response, 1);
+        if (status != IVP_STATUS_OK)
+        {
+            error = response.error_text;
+            return false;
+        }
+        handle = instance.handle;
+        return handle != 0;
+    }
+
+    struct ViewResult
+    {
+        uint64_t micros = 0;
+        IvpLoadViewInfo info{};
+        IvpStatus status = IVP_STATUS_OK;
+        std::string error;
+    };
+
+    ViewResult RenderView(imageloader::Session& session, uint32_t handle,
+        const Options& opts, uint32_t request_id, double src_x, double src_y,
+        double src_width, double src_height, std::vector<uint8_t>& pixels)
+    {
+        IvpLoadViewRequest request{};
+        request.struct_size = sizeof(request);
+        request.handle = handle;
+        request.src_x = src_x;
+        request.src_y = src_y;
+        request.src_width = src_width;
+        request.src_height = src_height;
+        request.dst_width = opts.dst_width;
+        request.dst_height = opts.dst_height;
+        request.format = IVP_FORMAT_RGBA8;
+        request.filter = IVP_LOAD_FILTER_AUTO;
+        request.quality = IVP_LOAD_QUALITY_NORMAL;
+        request.flags = opts.no_cache ? IVP_LOAD_VIEW_NO_CACHE : 0u;
+        pixels.assign(static_cast<size_t>(request.dst_width) *
+                request.dst_height * 4,
+            0);
+        IvpLoadViewInfo info{};
+        IvpBuffer buffers[2] = {};
+        buffers[0].desc.struct_size = sizeof(IvpBufferDesc);
+        buffers[0].desc.role = IVP_ROLE_OUTPUT;
+        buffers[0].desc.size = pixels.size();
+        buffers[0].data = pixels.data();
+        buffers[1].desc.struct_size = sizeof(IvpBufferDesc);
+        buffers[1].desc.role = IVP_ROLE_OUTPUT;
+        buffers[1].desc.size = sizeof(info);
+        buffers[1].data = &info;
+        IvpConfigBlob config{};
+        config.kind = IVP_LOAD_CONFIG_READ_VIEW;
+        config.size = sizeof(request);
+        config.data = &request;
+        const Clock::time_point start = Clock::now();
+        IvpInvokeResponse response{};
+        ViewResult result;
+        result.status = Call(session, IVP_LOAD_READ_VIEW, config, buffers, 2,
+            response, request_id);
+        result.micros = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - start).count());
+        result.info = info;
+        if (result.status != IVP_STATUS_OK)
+            result.error = response.error_text;
+        return result;
+    }
+
+    void Usage()
+    {
+        std::printf(
+            "usage: imageloader_bench [options]\n"
+            "  --size N        square image edge (default 32768)\n"
+            "  --width N       explicit width, overrides --size\n"
+            "  --height N      explicit height, overrides --size\n"
+            "  --tile N        tile edge (default 256)\n"
+            "  --views N       viewport count (default 24)\n"
+            "  --dst WxH       on-screen viewport (default 1920x1080)\n"
+            "  --seed N        viewport placement seed (default 1)\n"
+            "  --file PATH     image path (default: temp)\n"
+            "  --reuse         keep an existing image at --file\n"
+            "  --keep          keep the generated image\n"
+            "  --no-cache      pass IVP_LOAD_VIEW_NO_CACHE\n");
+    }
+
+    bool ParseArgs(int argc, char** argv, Options& opts)
+    {
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string arg = argv[i];
+            auto next = [&](const char* name) -> const char* {
+                if (i + 1 >= argc)
+                {
+                    std::printf("%s needs a value\n", name);
+                    return nullptr;
+                }
+                return argv[++i];
+            };
+            if (arg == "--help" || arg == "-h")
+            {
+                Usage();
+                return false;
+            }
+            if (arg == "--size")
+            {
+                const char* value = next("--size");
+                if (value == nullptr)
+                    return false;
+                opts.width = opts.height = static_cast<uint32_t>(std::atoi(value));
+            }
+            else if (arg == "--width")
+            {
+                const char* value = next("--width");
+                if (value == nullptr)
+                    return false;
+                opts.width = static_cast<uint32_t>(std::atoi(value));
+            }
+            else if (arg == "--height")
+            {
+                const char* value = next("--height");
+                if (value == nullptr)
+                    return false;
+                opts.height = static_cast<uint32_t>(std::atoi(value));
+            }
+            else if (arg == "--tile")
+            {
+                const char* value = next("--tile");
+                if (value == nullptr)
+                    return false;
+                opts.tile = static_cast<uint32_t>(std::atoi(value));
+            }
+            else if (arg == "--views")
+            {
+                const char* value = next("--views");
+                if (value == nullptr)
+                    return false;
+                opts.views = static_cast<uint32_t>(std::atoi(value));
+            }
+            else if (arg == "--dst")
+            {
+                const char* value = next("--dst");
+                if (value == nullptr)
+                    return false;
+                if (std::sscanf(value, "%ux%u", &opts.dst_width,
+                        &opts.dst_height) != 2)
+                {
+                    std::printf("--dst expects WxH\n");
+                    return false;
+                }
+            }
+            else if (arg == "--seed")
+            {
+                const char* value = next("--seed");
+                if (value == nullptr)
+                    return false;
+                opts.seed = std::strtoull(value, nullptr, 10);
+            }
+            else if (arg == "--file")
+            {
+                const char* value = next("--file");
+                if (value == nullptr)
+                    return false;
+                opts.file = value;
+            }
+            else if (arg == "--reuse")
+                opts.reuse = true;
+            else if (arg == "--keep")
+                opts.keep = true;
+            else if (arg == "--no-cache")
+                opts.no_cache = true;
+            else
+            {
+                std::printf("unknown argument %s\n", arg.c_str());
+                Usage();
+                return false;
+            }
+        }
+        if (opts.width == 0 || opts.height == 0 || opts.tile < 16 ||
+            opts.dst_width == 0 || opts.dst_height == 0)
+        {
+            std::printf("image, tile and viewport sizes must be positive\n");
+            return false;
+        }
+        return true;
+    }
+} // namespace
+
+int main(int argc, char** argv)
+{
+    Options opts;
+    if (!ParseArgs(argc, argv, opts))
+        return 2;
+
+    std::string path = opts.file;
+    if (path.empty())
+    {
+        path = (std::filesystem::temp_directory_path() /
+            ("imageloader_bench_" + std::to_string(opts.width) + "x" +
+                std::to_string(opts.height) + "_t" + std::to_string(opts.tile) +
+                ".tif"))
+                   .string();
+    }
+
+    std::string error;
+    const bool exists = std::filesystem::exists(path);
+    if (!(opts.reuse && exists))
+    {
+        std::printf("generating %s (%ux%u, tile %u) ...\n", path.c_str(),
+            opts.width, opts.height, opts.tile);
+        const Clock::time_point start = Clock::now();
+        if (!Generate(opts, path, error))
+        {
+            std::printf("generation failed: %s\n", error.c_str());
+            return 1;
+        }
+        const double seconds = std::chrono::duration<double>(
+            Clock::now() - start).count();
+        const auto size = std::filesystem::file_size(path);
+        std::printf("generated %.1f MiB in %.2f s (%.0f MiB/s)\n",
+            static_cast<double>(size) / (1024.0 * 1024.0), seconds,
+            static_cast<double>(size) / (1024.0 * 1024.0) /
+                std::max(1e-6, seconds));
+    }
+
+    imageloader::Session session;
+    uint32_t handle = 0;
+    IvpLoadInstanceDesc instance{};
+    const Clock::time_point open_start = Clock::now();
+    if (!Open(session, path, handle, instance, error))
+    {
+        std::printf("open failed: %s\n", error.c_str());
+        return 1;
+    }
+    const double open_ms = std::chrono::duration<double, std::milli>(
+        Clock::now() - open_start).count();
+    std::printf("open: %.2f ms, %llu x %llu, %.1f MiB source\n", open_ms,
+        static_cast<unsigned long long>(instance.width),
+        static_cast<unsigned long long>(instance.height),
+        static_cast<double>(instance.pixel_count) * 3.0 / (1024.0 * 1024.0));
+
+    std::vector<uint8_t> pixels;
+    std::vector<double> latencies_ms;
+    latencies_ms.reserve(opts.views);
+    uint64_t total_read_bytes = 0;
+    uint64_t total_hit = 0;
+    uint64_t total_decoded = 0;
+    uint64_t total_missing = 0;
+    uint32_t failures = 0;
+
+    std::printf("\n%-4s %-6s %-24s %8s %6s %7s %8s %9s\n", "#", "zoom",
+        "source rect", "ms", "hit", "decode", "miss", "read MiB");
+    for (uint32_t i = 0; i < opts.views; ++i)
+    {
+        // The first few views stay at 1:1 (the worst case: a full-resolution
+        // window), then step through coarser zooms so both paths are measured.
+        const uint32_t zoom = (i < 4) ? 1u : (1u << ((i / 3) % 6));
+        const double src_w = std::min<double>(
+            static_cast<double>(opts.dst_width) * zoom, opts.width);
+        const double src_h = std::min<double>(
+            static_cast<double>(opts.dst_height) * zoom, opts.height);
+        uint64_t h = opts.seed * 0x9E3779B97F4A7C15ull +
+            static_cast<uint64_t>(i) * 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+        const double fx = static_cast<double>(h & 0xFFFFFFull) / 16777216.0;
+        const double fy = static_cast<double>((h >> 24) & 0xFFFFFFull) / 16777216.0;
+        const double src_x = fx * (opts.width - src_w);
+        const double src_y = fy * (opts.height - src_h);
+
+        const ViewResult result = RenderView(session, handle, opts, 100 + i,
+            src_x, src_y, src_w, src_h, pixels);
+        if (result.status != IVP_STATUS_OK)
+        {
+            ++failures;
+            std::printf("%-4u view failed: %s\n", i, result.error.c_str());
+            continue;
+        }
+        latencies_ms.push_back(static_cast<double>(result.micros) / 1000.0);
+        total_read_bytes += result.info.source_bytes;
+        total_hit += result.info.tiles_hit;
+        total_decoded += result.info.tiles_decoded;
+        total_missing += result.info.tiles_missing;
+        char rect[64] = {};
+        std::snprintf(rect, sizeof(rect), "%.0f,%.0f %.0fx%.0f", src_x, src_y,
+            src_w, src_h);
+        std::printf("%-4u %-6u %-24s %8.2f %6llu %7llu %8llu %9.2f\n", i, zoom,
+            rect, static_cast<double>(result.micros) / 1000.0,
+            static_cast<unsigned long long>(result.info.tiles_hit),
+            static_cast<unsigned long long>(result.info.tiles_decoded),
+            static_cast<unsigned long long>(result.info.tiles_missing),
+            static_cast<double>(result.info.source_bytes) / (1024.0 * 1024.0));
+    }
+
+    if (!latencies_ms.empty())
+    {
+        std::vector<double> sorted = latencies_ms;
+        std::sort(sorted.begin(), sorted.end());
+        const auto pick = [&sorted](double q) {
+            const size_t index = static_cast<size_t>(
+                std::min<double>(1.0, std::max(0.0, q)) * (sorted.size() - 1));
+            return sorted[index];
+        };
+        double sum = 0.0;
+        for (double value : latencies_ms)
+            sum += value;
+        const uint64_t tiles = total_hit + total_decoded;
+        std::printf("\nviewport summary (%zu views, %ux%u output)\n",
+            latencies_ms.size(), opts.dst_width, opts.dst_height);
+        std::printf("  first frame      %8.2f ms\n", latencies_ms.front());
+        std::printf("  mean             %8.2f ms\n", sum / latencies_ms.size());
+        std::printf("  p50 / p95 / max  %8.2f / %.2f / %.2f ms\n", pick(0.5),
+            pick(0.95), pick(1.0));
+        std::printf("  tiles            %8llu hit, %llu decoded, %llu missing\n",
+            static_cast<unsigned long long>(total_hit),
+            static_cast<unsigned long long>(total_decoded),
+            static_cast<unsigned long long>(total_missing));
+        std::printf("  hit ratio        %8.1f %%\n",
+            tiles == 0 ? 0.0 : 100.0 * static_cast<double>(total_hit) /
+                    static_cast<double>(tiles));
+        std::printf("  read from file   %8.2f MiB\n",
+            static_cast<double>(total_read_bytes) / (1024.0 * 1024.0));
+        const double total_ms = sum;
+        std::printf("  read throughput  %8.1f MiB/s\n",
+            total_ms <= 0.0 ? 0.0
+                            : static_cast<double>(total_read_bytes) /
+                    (1024.0 * 1024.0) / (total_ms / 1000.0));
+    }
+
+    // Spot check: a 1:1 NEAREST window must reproduce the generator's pixels, so
+    // a fast-but-wrong tile mapping cannot hide behind the timings.
+    {
+        Options check = opts;
+        check.dst_width = 128;
+        check.dst_height = 128;
+        check.no_cache = true;
+        std::vector<uint8_t> probe;
+        const ViewResult result = RenderView(session, handle, check, 9000,
+            512.0, 768.0, 128.0, 128.0, probe);
+        bool ok = result.status == IVP_STATUS_OK && probe.size() == 128u * 128u * 4u;
+        if (ok)
+        {
+            for (uint32_t y = 0; y < 8 && ok; ++y)
+            {
+                for (uint32_t x = 0; x < 8 && ok; ++x)
+                {
+                    const size_t at = (static_cast<size_t>(y) * 128 + x) * 4;
+                    for (uint32_t c = 0; c < 3; ++c)
+                    {
+                        const uint8_t want = PixelValue(512 + x, 768 + y, c);
+                        if (probe[at + c] != want)
+                            ok = false;
+                    }
+                }
+            }
+        }
+        std::printf("\ncorrectness spot check: %s\n", ok ? "ok" : "MISMATCH");
+        if (!ok && !result.error.empty())
+            std::printf("  view error: %s\n", result.error.c_str());
+        if (!ok)
+            ++failures;
+    }
+
+    {
+        uint32_t queried = handle;
+        IvpConfigBlob config{};
+        config.kind = IVP_LOAD_CONFIG_INFO;
+        config.size = sizeof(queried);
+        config.data = &queried;
+        IvpLoadInstanceDesc info{};
+        IvpBuffer buffer[1] = {};
+        buffer[0].desc.struct_size = sizeof(IvpBufferDesc);
+        buffer[0].desc.role = IVP_ROLE_OUTPUT;
+        buffer[0].desc.size = sizeof(info);
+        buffer[0].data = &info;
+        IvpInvokeResponse response{};
+        if (Call(session, IVP_LOAD_INFO, config, buffer, 1, response, 9100) ==
+            IVP_STATUS_OK)
+        {
+            std::printf(
+                "instance: cache %.1f MiB / budget %.1f MiB, %llu hits, "
+                "%llu misses, last view %u us\n",
+                static_cast<double>(info.cpu_cache_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(info.cpu_budget_bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(info.cache_hits),
+                static_cast<unsigned long long>(info.cache_misses),
+                info.last_view_us);
+        }
+    }
+
+    {
+        IvpConfigBlob config{};
+        config.kind = IVP_LOAD_CONFIG_CLOSE;
+        config.size = sizeof(handle);
+        config.data = &handle;
+        IvpInvokeResponse response{};
+        Call(session, IVP_LOAD_CLOSE, config, nullptr, 0, response, 9200);
+    }
+
+    // A second OPEN on the same file separates cold page-in from the plugin's own
+    // index build; only the latter belongs to the loading path.
+    {
+        IvpLoadInstanceDesc again{};
+        uint32_t again_handle = 0;
+        const Clock::time_point start = Clock::now();
+        if (Open(session, path, again_handle, again, error))
+        {
+            const double warm_ms = std::chrono::duration<double, std::milli>(
+                Clock::now() - start).count();
+            std::printf("reopen (warm pages): %.2f ms\n", warm_ms);
+            IvpConfigBlob config{};
+            config.kind = IVP_LOAD_CONFIG_CLOSE;
+            config.size = sizeof(again_handle);
+            config.data = &again_handle;
+            IvpInvokeResponse response{};
+            Call(session, IVP_LOAD_CLOSE, config, nullptr, 0, response, 9300);
+        }
+    }
+
+    if (!opts.keep && opts.file.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    if (failures != 0)
+    {
+        std::printf("\n%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("\nbench: OK\n");
+    return 0;
+}

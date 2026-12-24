@@ -175,6 +175,7 @@ git -C imageloader diff --stat
 - SDK 子模块未检出时在 configure 阶段 `FATAL_ERROR` 提示 `git submodule update --init --recursive`，不要留到链接期（已实现）。
 - Windows 首版可选启用 D3D11/D3D12 后端；未启用或非 Windows 平台可编译 CPU 路径与空后端桩。
 - 新增/修改解码与视口逻辑要有对应测试或基准：32K×32K 随机视口与 `READ_TILE` 对齐参考解码；4K 视口仅含目标尺寸像素；边缘/越界/旋转正确；硬件/CPU 容差一致；强制硬件失败可回退；内存/显存不超预算。
+- 视口性能用 `-DIMAGELOADER_BUILD_BENCH=ON` 产出的 `imageloader_bench` 量（`--size` 可缩小，默认 32K 会写约 3.2 GiB 临时文件）：它流式生成合成 tiled BigTIFF，报首屏/p50/p95、命中率、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。它不是 CTest 用例，变更采样热路径时应先跑基准再提交数据。
 - 第三方库启用后补齐 LICENSE/专利说明；HEVC 依赖在 v0.4 前完成许可确认。
 - 许可门禁策略尚未拍板；落地前不要照抄 imagegl-plugin 的 licchk 流程。
 

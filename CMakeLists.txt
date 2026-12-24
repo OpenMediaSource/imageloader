@@ -132,3 +132,18 @@ if(IMAGELOADER_BUILD_TESTS)
     endif()
     add_test(NAME imageloader_decode_test COMMAND imageloader_decode_test)
 endif()
+
+# --- Viewport benchmark -----------------------------------------------------
+# Writes a multi-gigabyte synthetic BigTIFF and measures first-frame latency,
+# hit ratio and bytes read, so it is opt-in and deliberately not a CTest entry.
+option(IMAGELOADER_BUILD_BENCH "Build the viewport benchmark" OFF)
+if(IMAGELOADER_BUILD_BENCH)
+    add_executable(imageloader_bench tests/bench_view.cpp)
+    target_include_directories(imageloader_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_bench PRIVATE imageloader_core ImagePluginSdk)
+    if(ZLIB_FOUND)
+        target_compile_definitions(imageloader_bench PRIVATE IMAGELOADER_HAVE_ZLIB=1)
+    endif()
+endif()

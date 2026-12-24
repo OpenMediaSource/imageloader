@@ -106,7 +106,9 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `READ_VIEW` 的 `view_id` 按宿主手势代次比较（单调，0 视为未指定）：新代次一到，旧请求丢块并带 `PARTIAL` 返回，排队中的 `PREFETCH` 也随之提前结束。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 
-尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存、共享内存输出与 32K×32K 基准；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存、共享内存输出；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+
+大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
 ## 路线图
 
@@ -144,6 +146,7 @@ cmake --build build-win-x64 --config Release --target imageloader_plugin
 构建开关：
 
 - `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test` 与 `imageloader_decode_test`。前者不需要 GPU、源文件或沙箱进程，校验 opcode 编号、config kind 与契约版本一致性；后者使用临时文件覆盖 TIFF/BigTIFF/PNG/JPEG 解码、瓦片访问与 `READ_VIEW`。
+- `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
 - 源码用 `src/*.cpp` 的 `CONFIGURE_DEPENDS` glob 收集，新增解码/格式/视口阶段的文件不需要改 `CMakeLists.txt`。
 
 `.github/workflows/ci.yml` 在 push/PR 上编译 Windows x64/ARM64、Linux x64/arm64、macOS arm64/x86_64，并在能本地执行的目标上跑契约测试；流水线只做编译，不加载插件、不解码真实图像。
@@ -171,6 +174,7 @@ src/                          插件入口、容器探测、解码与视口管�
   view_renderer.h/.cpp        选层、采样、旋转/翻转与视口输出
 tests/contract_test.cpp       契约编号与版本一致性校验（headless）
 tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG 与 READ_VIEW 测试
+tests/bench_view.cpp          合成大图生成 + 首屏/命中/传输量基准（可选）
 cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
 scripts/build_windows.cmd     Visual Studio 2022 本地构建
 .github/workflows/ci.yml      三平台编译门禁 + 契约测试

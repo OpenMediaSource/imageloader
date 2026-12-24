@@ -717,7 +717,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 
 ## 18. 实现现状与后续修改计划
 
-> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）、P0-2（`view_id` 代次丢弃）、P0-3（相邻层混合）与 P0-5（畸形输入收紧）已落地；P0-1/P0-2/P0-5 已提交，P0-3 在工作区。
+> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）、P0-2（`view_id` 代次丢弃）、P0-3（相邻层混合）、P0-4（`imageloader_bench` 大图基准）与 P0-5（畸形输入收紧）已落地并提交。
 
 ### 18.1 已落地（对照第 17 节）
 
@@ -730,7 +730,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据；相邻层混合（`LOD_BLEND`，按 `log2(footprint)` 加权、预乘 alpha 混合） |
 | 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
 | 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码；`view_id` 代次（单调递增）落地：过期视口丢块并报 `PARTIAL`，排队中的预取随新代次提前结束 |
-| 测试与流水线 | `tests/contract_test.cpp`、`tests/decode_test.cpp`、`scripts/build_windows.cmd`、`.github/workflows/ci.yml` | 契约一致性与 TIFF/PNG/JPEG/视口 fixture；三平台编译 + 原生平台跑测试 |
+| 测试与流水线 | `tests/contract_test.cpp`、`tests/decode_test.cpp`、`tests/bench_view.cpp`、`scripts/build_windows.cmd`、`.github/workflows/ci.yml` | 契约一致性与 TIFF/PNG/JPEG/视口 fixture；三平台编译 + 原生平台跑测试；`imageloader_bench`（`IMAGELOADER_BUILD_BENCH=ON`）生成合成大图并量首屏/命中/传输量，不进 CTest |
 
 ### 18.2 差距与优先级
 
@@ -741,7 +741,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | P0-1 ✅ | `PREFETCH` 在 `invoke` 线程同步解码；`Source::GetTile` 持锁解码，瓦片不可并行 | §8.5、§10 | 已完成：`src/thread_pool.*`（`Post`/`RunParallel`，worker 内调用退化为内联，避免自死锁）；`source.*` 去掉粗粒度锁，`format_tiff` 只锁索引、`decoder_stb` 只锁 stb 全局失败原因；`Prefetch` 投递队列并返回 `deferred`，`JobTracker` 让 `CLOSE` 等预取 job 释放文件后再返回 |
 | P0-2 ✅ | `view_id` 未参与调度：无代次比较、无过期工作丢弃与请求合并 | §5、§8.5 | 已完成：`loader_session.*` 的 `ViewGeneration`（`Begin` 单调、`IsCurrent(0)` 恒真）记录宿主手势；`view_renderer` 在 `decode_one` 与采样循环里检查 `superseded`，丢掉的瓦片计入 `tiles_missing` 并置 `IVP_LOAD_INFO_PARTIAL`；`PREFETCH` job 带排队时的代次，新代次到来即提前结束 |
 | P0-3 ✅ | 相邻层混合（`IVP_LOAD_INFO_LOD_BLEND`）与渐进细化未实现 | §8.2、§8.5 | 相邻层混合已完成：`PlanView` 在 `footprint > 1` 且存在更细层时给出 `blend_level` 与 `log2(footprint)` 权重；`RenderView` 双层取块（槽位带层号）、按层采样后在预乘空间混合，INFO 只按实际执行结果置 `LOD_BLEND`。渐进细化（先出 DRAFT 再补细节）仍未做 |
-| P0-4 | 缺大图验收与基准：无 32K×32K 生成器、无首屏/命中帧/传输量度量 | §14、§16 | 新增 `tests/bench_view.cpp` + `imageloader_bench` target（合成 tiled BigTIFF，不落盘或写临时文件） |
+| P0-4 ✅ | 缺大图验收与基准：无 32K×32K 生成器、无首屏/命中帧/传输量度量 | §14、§16 | 已完成：`tests/bench_view.cpp` + `imageloader_bench`（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）。流式生成合成 tiled BigTIFF（`--size/--width/--height/--tile`，默认 32768×32768 / 256，约 3.2 GiB），先查可用空间并在不足时明确拒绝；随后量 `OPEN`（含同文件二次 `OPEN` 以区分冷页读入与索引构建）、逐视口 `READ_VIEW` 的 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与吞吐，最后用 1:1 `NEAREST` 小窗对照生成公式抽查像素。实测（32768²、16384 块、3.0 GiB 源、1920×1080 输出、8 个视口）：`OPEN` 冷 215 ms / 暖 0.20 ms（冷值来自刚写完文件的回读，索引构建本身可忽略）；1:1 首屏 260 ms，4× 缩小时 1.67 s；总读盘 287 MiB、命中率 0.9%。耗时几乎全部在逐像素采样（≈125 ns/px，与目标像素数成正比，瓦片解码只占小头；`last_view_us` 3.1 ms 只是缓存命中帧本身）→ 采样热路径（每抽头一次 `unordered_map` 查表 + 每通道解码 + 预乘）是下一个优化目标 |
 | P0-5 ✅ | 畸形输入覆盖不足：SubIFD 环、`tiles_x*tiles_y` 上限、64 位偏移溢出、声明尺寸不一致 | §12 | 已完成：`file_reader` 的 `ReadVector` 先校验区间再 `resize`（谎报字节数不再先分配再失败）；`format_tiff` 对 `tiles_x*tiles_y*planes` 施加 `kMaxIndexEntries` 上限；测试新增 IFD 环、SubIFD 环 / 越界、4G×4G 声明尺寸、越界瓦片偏移、谎报瓦片字节数五类 fixture |
 | P0-6 | CPU 缓存预算写死 512 MiB、GPU 预算恒 0，宿主无法下发 | §9、§15.4 | 先做运行期上限保护；预算字段需在 SDK 契约追加后接入（不要在本仓库自造） |
 
@@ -754,6 +754,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | P1-3 | 共享内存输出缺位：`IVP_LOAD_CAP_SHARED_OUTPUT` 不置位，输出只走普通缓冲 | `loader_session.cpp` 识别 shared arena / shared 输出描述符 |
 | P1-4 | 无 GPU 纹理 LRU、无当前视口 pin、无 staging 池 | `tile_cache.*` 拆 CPU/GPU 双预算；`gpu_context` 管理回读池 |
 | P1-5 | `hardware_fallbacks` 恒 0、INFO 无后端列表 | `source.*`/`loader_session.cpp` 统计补齐 |
+| P1-6 | 视口采样是纯标量逐像素路径：每个抽头一次 `unordered_map` 查瓦片、每通道一次格式解码、双线性 4 抽头且相邻像素重复查同一块，`imageloader_bench` 实测 ≈125 ns/px（1920×1080 一帧 250 ms，4× 缩小 1.67 s），与瓦片解码无关 | `view_renderer.cpp`：按目标行把当前瓦片指针缓存成行游标（块内不再查表）、把 `ReadRgba16` 的格式分支提到循环外、面积/双线性用整型定点与行内累加；先跑 `imageloader_bench` 留基线再改，改完对比 p50 与 `tiles_decoded` 不变 |
 
 **P2（v0.3–v0.4 格式）**
 
