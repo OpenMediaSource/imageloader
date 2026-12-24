@@ -1,6 +1,6 @@
 # ImageLoader 插件设计
 
-> 状态：草案 v0.3（契约已上收到 SDK 1.3.0，硬件解码、视口渲染与格式解码方案不变）。本文描述契约、数据模型与实现分期；4.2–4.3 的 opcode、config kind、结构体与枚举已发布为 SDK 的 `include/imageloader/loader_contract.h`（`IVP_LOAD_CONTRACT_VERSION 2`），本文与 SDK 头不一致时以 SDK 为准，本文只保留设计意图与实现分期。
+> 状态：草案 v0.3（契约已上收到 SDK 1.4.0，硬件解码、视口渲染与格式解码方案不变）。本文描述契约、数据模型与实现分期；4.2–4.3 的 opcode、config kind、结构体与枚举已发布为 SDK 的 `include/imageloader/loader_contract.h`（`IVP_LOAD_CONTRACT_VERSION 3`），本文与 SDK 头不一致时以 SDK 为准，本文只保留设计意图与实现分期。
 
 ## 1. 目标与非目标
 
@@ -329,6 +329,7 @@ tile codec/profile/位深/色度/尺寸
 - 硬件路径只负责熵解码/反变换/反量化，输出通常是 GPU surface（NV12/P010/YUV420 等）。色彩转换、通道序、格式转换、ICC/传递函数处理在 GPU shader 阶段完成，避免逐瓦片 GPU→CPU→GPU 往返。
 - 硬件解码器的 surface pool 必须有界；单块超过驱动最大 surface 尺寸、profile 不支持或显存预算不足时直接走 CPU，不做无上限重试。
 - 回退粒度是瓦片；一次硬件失败不升级为整个视口失败，但连续失败达到阈值后本句柄对应 codec 禁用硬件路径并记录诊断。
+- 实现（P1-1 已落地）：接缝在 `src/decoder_backend.h` 的 `IDecodeBackend`，分两条能力轴——`SupportsBytes/DecodeBytes` 处理压缩字节流（none/PackBits/LZW/Deflate，predictor 与 planar 交错仍留在适配器），`SupportsPixels/DecodePixels` 处理直接产出像素的 codec（当前只有 JPEG + JPEGTables）。`src/backend_select.*` 的 `BackendSet` 按注册序持有后端（CPU 先注册，故恒为最后兜底），`Ordered()` 把请求首选后端提前，逐候选尝试，非 CPU 后端“声称支持却失败”才计回退；`src/decoder_cpu.*` 是既有 CPU 解码的包装。`format_tiff` 只负责定位压缩块，不再直接调解码器。
 
 ### 7.2 Windows 硬件解码范围（首版）
 
@@ -665,7 +666,7 @@ enum
 ## 15. 与宿主侧的待定项
 
 1. **发现机制**：宿主怎么知道某文件应该走 loader 插件？倾向于「`PROBE` 成功即可用」，但需要 `ImageViewLib` 提供不解码像素的能力查询，或宿主按扩展名 + magic 试探后调 `PROBE`。
-2. **契约归属**：已定——loader 语义留在 vendor 空间，但契约本身已上收到 SDK 1.3.0 的 `include/imageloader/loader_contract.h`，宿主与插件编译同一份声明。后续字段/枚举追加走 SDK 侧提交并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只升 pin，不再自带契约头。
+2. **契约归属**：已定——loader 语义留在 vendor 空间，但契约本身已上收到 SDK 1.4.0 的 `include/imageloader/loader_contract.h`，宿主与插件编译同一份声明。后续字段/枚举追加走 SDK 侧提交并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只升 pin，不再自带契约头。
 3. **金字塔持久化**：是否允许插件写 `.ivptile` 旁路缓存（会改变「插件不写盘」约束），需要宿主侧的缓存目录约定。
 4. **内存/显存预算来源**：已落地——契约 v3 由宿主经 `OPEN`/`SET_BUDGET` 下发，插件只做下限保护并在 `INFO` 回真实值与峰值；剩下未定的是显存探测与多进程共享预算（由宿主统一编排）。
 5. **色彩管理**：ICC、传递函数、线性/非线性空间中的滤波精度放在 loader 还是 `imagegl-plugin`，需要和宿主显示路径一起定；当前请求只保留 `color_space` 字段。
@@ -697,7 +698,8 @@ src/format_jpeg2000.cpp/.h      JP2/J2K/JPH box 与 codestream/tile-part 索引
 src/format_jpegxl.cpp/.h        JXL 容器/码流索引、预览与渐进策略
 src/format_isobmff.cpp/.h       AVIF/HEIF ISOBMFF、grid 与 alpha item 解析
 src/decoder_backend.h           解码后端接口、能力探测与选择
-src/decoder_cpu.cpp/.h          CPU 公共像素规整、未压缩/Deflate/LZW
+src/backend_select.cpp/.h       后端注册、首选排序、逐候选尝试与回退计数
+src/decoder_cpu.cpp/.h          CPU 公共像素规整、未压缩/Deflate/LZW/JPEG
 src/decoder_openjpeg.cpp/.h     JPEG 2000 CPU 后端
 src/decoder_openjph.cpp/.h      HTJ2K CPU 后端
 src/decoder_libjxl.cpp/.h       JPEG XL CPU 后端
@@ -711,14 +713,14 @@ src/viewport_renderer.cpp/.h    选层、覆盖计算、GPU 采样/缩放/色彩
 src/tile_cache.cpp/.h           GPU 纹理 LRU + CPU 瓦片/回读缓存与统计
 src/thread_pool.cpp/.h          解码、预取与拷贝调度
 shaders/                        视口采样、缩放、YUV→RGB、格式转换着色器
-third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头在此）
+third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头在此）
 ```
 
 构建约束（与 `imagegl-plugin` 保持一致）：C++17、CMake ≥ 3.16、MSVC 使用静态 CRT `/MT`、`/utf-8 /W3`；子模块未检出时在 configure 阶段用 `FATAL_ERROR` 明确提示 `git submodule update --init --recursive`，不要留到链接期报缺符号。Windows 首版构建可选启用 D3D11/D3D12 后端；未启用或非 Windows 平台编译 CPU 路径与空后端桩，保证同一套契约可构建。第三方格式/解码库按阶段用 CMake 选项启用（JPEG/Deflate → J2K/HTJ2K → JXL/AVIF/HEIF），未启用时 `PROBE`/`OPEN` 明确回报不支持，不留半链接状态；发布包附带对应 LICENSE 与专利说明。
 
 ## 18. 实现现状与后续修改计划
 
-> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）、P0-2（`view_id` 代次丢弃）、P0-3（相邻层混合）、P0-4（`imageloader_bench` 大图基准）与 P0-5（畸形输入收紧）已落地并提交。
+> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）、P0-2（`view_id` 代次丢弃）、P0-3（相邻层混合）、P0-4（`imageloader_bench` 大图基准）、P0-5（畸形输入收紧）、P0-6（宿主下发内存预算）、P1-6（采样网格化）与 P1-1（解码后端接缝）已落地并提交。
 
 ### 18.1 已落地（对照第 17 节）
 
@@ -726,7 +728,8 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | --- | --- | --- |
 | 入口与分发 | `src/loader_plugin_entry.cpp`、`src/loader_session.h/.cpp`、`src/loader_contract_names.h/.cpp` | 唯一导出符号、`IVP_CAP_VENDOR` 握手、七个 vendor op、句柄表、`cancel` 记录、error_text |
 | 数据源 | `src/file_reader.*`、`src/source.*` | 有界 `ReadAt`、容器识别、按句柄共享 `Source`、CPU 瓦片缓存与统计 |
-| TIFF | `src/format_tiff.*`、`src/decoder_tiff_codecs.cpp` | classic/BigTIFF、IFD/SubIFD、tiled/stripped、none/PackBits/LZW/Deflate（zlib 可选）、Predictor 2、Planar 1/2、调色板、8/16 位、JPEG tile + `JPEGTables` |
+| TIFF | `src/format_tiff.*`、`src/decoder_tiff_codecs.cpp` | classic/BigTIFF、IFD/SubIFD、tiled/stripped、none/PackBits/LZW/Deflate（zlib 可选）、Predictor 2、Planar 1/2、调色板、8/16 位、JPEG tile + `JPEGTables`；只做块定位与 predictor/planar 交织，熵解码走后端接缝 |
+| 解码后端 | `src/decoder_backend.h`、`src/backend_select.*`、`src/decoder_cpu.*` | `IDecodeBackend`（`DecodeBytes` / `DecodePixels` 两条能力轴）、`BackendSet` 注册与首选排序、逐候选尝试与回退计数；当前只有 `CpuBackend` |
 | 单块格式 | `src/format_single.cpp`、`src/decoder_stb.cpp` | JPEG/PNG 头解析（PNG `tRNS` 报 alpha），像素解码延迟到 `READ_TILE`/`READ_VIEW` |
 | 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据；相邻层混合（`LOD_BLEND`，按 `log2(footprint)` 加权、预乘 alpha 混合） |
 | 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
@@ -750,7 +753,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 
 | 编号 | 差距 | 落点 |
 | --- | --- | --- |
-| P1-1 | 无解码后端抽象：解码固定在 `FormatAdapter::DecodeTile` 内，§7.1 的选择/回退矩阵无处安放 | 新增 `src/decoder_backend.h` 后端接口 + `decoder_cpu.*`，`format_tiff` 只负责定位压缩块 |
+| P1-1 ✅ | 无解码后端抽象：解码固定在 `FormatAdapter::DecodeTile` 内，§7.1 的选择/回退矩阵无处安放 | 已完成（纯重构，像素算术零改动）：`decoder_backend.h` 新增 `DecodeBlockRequest`（codec/压缩数据/JPEGTables/几何/目标格式/像素上限）与 `IDecodeBackend`，两条能力轴 `SupportsBytes`+`DecodeBytes`、`SupportsPixels`+`DecodePixels`；`decoder_cpu.*` 把原 `DecodeTiffBlock`（codec→TIFF 压缩码：PackBits 32773 / LZW 5 / Deflate 8 / none 1）与 `format_tiff` 里的 stb JPEG 解码（JPEGTables 合并失败后重试裸块、解码尺寸与声明不符即报错、`WriteRgba16` 逐像素转换）整体搬入；`backend_select.*` 的 `BackendSet` 注册 CPU、`Ordered()` 按首选后端排序（CPU 恒为末位）、`DecodeBytes`/`DecodePixels` 逐候选尝试并只在“非 CPU 声称支持后失败”时计 `Fallbacks()`。`format_tiff` 只做压缩块定位与 predictor/planar 交织，两处接点改走 `BackendSet`，且 `TiffAdapter` 非拥有式借用 `BackendSet*`；`Source` 持 `shared_ptr<BackendSet>`（生命周期长于 adapter），`Source::SetPreferredBackend`/`LastBackend` 暴露会话级首选，`Stats().hardware_fallbacks` 改从 `BackendSet::Fallbacks()` 取。单块 JPEG/PNG 仍直调 stb（整幅解码，不属瓦片块语义）。验证：`/WX` 编译零告警、`ctest` 2/2、`imageloader_bench --size 4096 --views 6` p50 151.2 ms / 均值 217.5 ms / `tiles_decoded` 226 / 读盘 42.38 MiB，与重构前一致（证明只是搬家）。当前限制：`preferred_backend` 是会话级提示（last-writer-wins），`HARDWARE`/`GPU_COMPUTE` 尚无实现，会落到 CPU 并计回退 |
 | P1-2 | 无 GPU 上下文与 D3D11/D3D12/NV 后端 | `src/gpu_context.*`、`src/decoder_d3d11.cpp`、`decoder_d3d12.cpp`、`decoder_nv.cpp`；CMake 选项默认关 |
 | P1-3 | 共享内存输出缺位：`IVP_LOAD_CAP_SHARED_OUTPUT` 不置位，输出只走普通缓冲 | `loader_session.cpp` 识别 shared arena / shared 输出描述符 |
 | P1-4 | 无 GPU 纹理 LRU、无当前视口 pin、无 staging 池 | `tile_cache.*` 拆 CPU/GPU 双预算；`gpu_context` 管理回读池 |
