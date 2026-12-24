@@ -1376,6 +1376,42 @@ int main()
         return st;
     };
 
+    // INFO must describe the backends this build really has. A CPU-only build
+    // therefore reports CPU as the serving backend, leaves the hardware bit clear,
+    // and does not invent fallbacks when the host asks for hardware anyway.
+    {
+        IvpLoadInstanceDesc info{};
+        Check(ReadInstanceInfo(session, handle, info), "backend INFO succeeds");
+        Check((info.capabilities & IVP_LOAD_CAP_SHARED_OUTPUT) != 0,
+            "INFO advertises shared output");
+        Check((info.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
+            "CPU-only build does not claim hardware decode");
+        Check(info.backend_active == IVP_LOAD_BACKEND_CPU,
+            "INFO reports the CPU backend before any decode");
+        Check(info.hardware_fallbacks == 0, "INFO starts with no fallbacks");
+
+        IvpLoadViewRequest vr{};
+        vr.struct_size = sizeof(vr);
+        vr.handle = handle;
+        vr.src_width = 4.0;
+        vr.src_height = 4.0;
+        vr.dst_width = 4;
+        vr.dst_height = 4;
+        vr.format = IVP_FORMAT_RGBA8;
+        vr.filter = IVP_LOAD_FILTER_NEAREST;
+        vr.quality = IVP_LOAD_QUALITY_NORMAL;
+        vr.preferred_backend = IVP_LOAD_BACKEND_HARDWARE;
+        std::vector<uint8_t> pixels;
+        IvpLoadViewInfo meta{};
+        Check(view(vr, pixels, meta) == IVP_STATUS_OK,
+            "hardware preference still renders on CPU");
+        Check(ReadInstanceInfo(session, handle, info), "backend INFO after view");
+        Check(info.backend_active == IVP_LOAD_BACKEND_CPU,
+            "backend_active follows the backend that actually served");
+        Check(info.hardware_fallbacks == 0,
+            "an unservable preference is not counted as a hardware failure");
+    }
+
     const std::string big_path = (std::filesystem::temp_directory_path() /
         "imageloader_decode_test_big.tif").string();
     const std::vector<uint8_t> big_file = MakeBigTiffPyramid();

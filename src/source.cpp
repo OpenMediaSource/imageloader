@@ -216,6 +216,7 @@ namespace imageloader
         s.cache_hits = cache_hits_.load();
         s.cache_misses = cache_misses_.load();
         s.hardware_fallbacks = backends_->Fallbacks();
+        s.last_backend = backends_->LastBackend();
         s.last_decode_us = last_decode_us_.load();
         s.last_view_us = last_view_us_.load();
         s.cache_bytes = cache_.UsedBytes();

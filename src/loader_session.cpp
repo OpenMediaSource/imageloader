@@ -207,9 +207,13 @@ namespace imageloader
             desc.handle = handle;
             desc.capabilities = IVP_LOAD_CAP_VIEW_SAMPLE |
                 IVP_LOAD_CAP_SHARED_OUTPUT | IVP_LOAD_CAP_HOST_BUDGET;
+            // Derived from what is actually registered, so a CPU-only build never
+            // claims hardware the host would then wait for.
+            if (source.HasHardwareBackend())
+                desc.capabilities |= IVP_LOAD_CAP_HARDWARE_DECODE;
             if (source.HasNativePyramid())
                 desc.capabilities |= IVP_LOAD_CAP_NATIVE_PYRAMID;
-            desc.backend_active = IVP_LOAD_BACKEND_CPU;
+            desc.backend_active = stats.last_backend;
             desc.flags = 0;
             desc.reserved = 0;
             desc.width = source.Width();

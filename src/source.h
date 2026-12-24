@@ -18,6 +18,9 @@ namespace imageloader
         uint64_t cache_hits = 0;
         uint64_t cache_misses = 0;
         uint64_t hardware_fallbacks = 0;
+        // IVP_LOAD_BACKEND_* that served the last successful block decode; CPU on
+        // a fresh source, because the reference path always exists.
+        uint32_t last_backend = IVP_LOAD_BACKEND_CPU;
         uint32_t last_decode_us = 0;
         uint32_t last_view_us = 0;
         uint64_t cache_bytes = 0;
@@ -85,6 +88,13 @@ namespace imageloader
         // The set keeps CPU as the last resort, so AUTO is always decodable.
         void SetPreferredBackend(uint32_t backend) { backends_->SetPreferred(backend); }
         uint32_t LastBackend() const { return backends_->LastBackend(); }
+        // True when a backend that runs on the GPU is registered; INFO turns this
+        // into IVP_LOAD_CAP_HARDWARE_DECODE instead of assuming a build has one.
+        bool HasHardwareBackend() const
+        {
+            return backends_->HasKind(IVP_LOAD_BACKEND_HARDWARE) ||
+                backends_->HasKind(IVP_LOAD_BACKEND_GPU_COMPUTE);
+        }
 
     private:
         std::unique_ptr<FormatAdapter> adapter_;

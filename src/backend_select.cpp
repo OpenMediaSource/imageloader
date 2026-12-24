@@ -46,6 +46,16 @@ namespace imageloader
         return fallbacks_.load();
     }
 
+    bool BackendSet::HasKind(uint32_t kind) const
+    {
+        for (const auto& backend : backends_)
+        {
+            if (backend->Kind() == kind)
+                return true;
+        }
+        return false;
+    }
+
     std::vector<std::shared_ptr<IDecodeBackend>> BackendSet::Ordered() const
     {
         // Backends that match the session's preferred hint go first, everything
