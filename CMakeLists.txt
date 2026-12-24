@@ -87,7 +87,10 @@ list(REMOVE_ITEM IMAGELOADER_SRC
 if(NOT IMAGELOADER_WITH_D3D11)
     list(REMOVE_ITEM IMAGELOADER_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_context.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/decoder_d3d11.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decoder_d3d11.cpp
+        # The HEVC bitstream parser names DXVA structures from dxva.h, so it is
+        # part of the hardware backend rather than of the always-built core.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/hevc_parser.cpp)
 endif()
 
 add_library(imageloader_core STATIC ${IMAGELOADER_SRC})
@@ -107,6 +110,22 @@ if(IMAGELOADER_WITH_D3D11)
     # dxguid carries the D3D11 decoder profile GUIDs, which d3d11.h only declares.
     target_link_libraries(imageloader_core PUBLIC d3d11 dxgi dxguid)
     message(STATUS "imageloader: D3D11 hardware decode backend enabled")
+endif()
+
+# The HEVC decode path is complete but not verified end to end: on the machine it
+# was developed on the driver accepts every submission with S_OK and writes a
+# blank surface, so advertising it would replace "CPU did it" with "hardware
+# silently returned black". Claims therefore stay off until a machine decodes
+# (design §7.2.2). Turn this on only to finish that verification on real hardware.
+option(IMAGELOADER_D3D11_EXPERIMENTAL_DECODE
+    "Let the D3D11 backend claim HEVC (only for verifying on hardware that decodes)" OFF)
+if(IMAGELOADER_D3D11_EXPERIMENTAL_DECODE AND NOT IMAGELOADER_WITH_D3D11)
+    message(FATAL_ERROR
+        "IMAGELOADER_D3D11_EXPERIMENTAL_DECODE needs IMAGELOADER_WITH_D3D11=ON")
+endif()
+if(IMAGELOADER_D3D11_EXPERIMENTAL_DECODE)
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D11_EXPERIMENTAL_DECODE=1)
+    message(STATUS "imageloader: D3D11 backend will claim HEVC (experimental)")
 endif()
 
 if(EXISTS "${IMAGELOADER_THIRD_PARTY}/stb/stb_image.h")

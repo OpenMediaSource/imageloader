@@ -14,6 +14,18 @@
 #include <cstdint>
 #include <string>
 
+#include <guiddef.h>
+
+// d3d11.h is deliberately not included here: it drags in rpcndr.h, whose
+// `small` macro turns any local named `small` into `char` (the decode tests use
+// one). The two types this header names are forward-declared instead, and only
+// gpu_context.cpp and the D3D11 backend see the real declarations.
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11VideoDevice;
+struct ID3D11VideoContext;
+struct D3D11_VIDEO_DECODER_CONFIG;
+
 namespace imageloader
 {
     struct GpuAdapterInfo
@@ -23,6 +35,17 @@ namespace imageloader
         uint32_t device_id = 0;
         uint64_t dedicated_bytes = 0;
         uint32_t feature_level = 0;
+    };
+
+    // Borrowed interfaces for a decode. Valid only while the context is
+    // available: a device-lost event releases them, so a backend re-binds for
+    // every decode instead of caching them.
+    struct GpuDeviceHandles
+    {
+        ID3D11Device* device = nullptr;
+        ID3D11DeviceContext* context = nullptr;
+        ID3D11VideoDevice* video = nullptr;
+        ID3D11VideoContext* video_context = nullptr;
     };
 
     class GpuContext
@@ -53,6 +76,20 @@ namespace imageloader
         // geometry. This is the per-block decision §7.1 requires: a profile can
         // exist while a tile is too large for the driver's surfaces.
         bool AcceptsBlock(uint32_t codec, uint32_t width, uint32_t height);
+
+        // The interfaces a decode needs. False when the context is unavailable or
+        // lost, in which case the backend must stay on the CPU path.
+        bool BindDevices(GpuDeviceHandles& out);
+
+        // The decoder configuration the driver itself recommends for this
+        // profile and geometry. Asking the driver instead of writing a constant
+        // keeps ConfigBitstreamRaw and friends correct per codec and per vendor.
+        bool DriverConfig(uint32_t codec, uint32_t width, uint32_t height,
+            struct D3D11_VIDEO_DECODER_CONFIG& config);
+
+        // The profile GUID the driver exposes for this codec, which the decoder
+        // descriptor and the output views must carry.
+        bool DecoderProfile(uint32_t codec, GUID& profile);
 
         // Byte accounting for the GPU half of INFO.gpu_peak_bytes and, later, the
         // GPU texture budget (P1-4b). Surfaces, staging copies and decoder scratch

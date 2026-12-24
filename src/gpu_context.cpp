@@ -46,6 +46,7 @@ namespace imageloader
         ID3D11Device* device = nullptr;
         ID3D11DeviceContext* context = nullptr;
         ID3D11VideoDevice* video = nullptr;
+        ID3D11VideoContext* video_context = nullptr;
         uint64_t bytes = 0;
         uint64_t peak = 0;
     };
@@ -54,6 +55,8 @@ namespace imageloader
     {
         void ReleaseState(GpuContext::State* state)
         {
+            if (state->video_context != nullptr)
+                state->video_context->Release();
             if (state->video != nullptr)
                 state->video->Release();
             if (state->context != nullptr)
@@ -124,6 +127,22 @@ namespace imageloader
                     (unsigned long)hr);
                 state->error = buffer;
                 ReleaseState(state);
+                state->video = nullptr;
+                state->context = nullptr;
+                state->device = nullptr;
+                return false;
+            }
+            hr = state->context->QueryInterface(__uuidof(ID3D11VideoContext),
+                reinterpret_cast<void**>(&state->video_context));
+            if (FAILED(hr))
+            {
+                char buffer[160] = {};
+                std::snprintf(buffer, sizeof(buffer),
+                    "ID3D11VideoContext unavailable (0x%08lx)",
+                    (unsigned long)hr);
+                state->error = buffer;
+                ReleaseState(state);
+                state->video_context = nullptr;
                 state->video = nullptr;
                 state->context = nullptr;
                 state->device = nullptr;
@@ -225,6 +244,57 @@ namespace imageloader
         if (FAILED(state_->video->GetVideoDecoderConfigCount(&desc, &configs)))
             return false;
         return configs > 0;
+    }
+
+    bool GpuContext::BindDevices(GpuDeviceHandles& out)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+            return false;
+        out.device = state_->device;
+        out.context = state_->context;
+        out.video = state_->video;
+        out.video_context = state_->video_context;
+        return out.device != nullptr && out.video != nullptr &&
+            out.video_context != nullptr;
+    }
+
+    bool GpuContext::DriverConfig(uint32_t codec, uint32_t width,
+        uint32_t height, D3D11_VIDEO_DECODER_CONFIG& config)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+            return false;
+        const GUID* profile = nullptr;
+        if (!FindProfile(state_, codec, &profile))
+            return false;
+
+        D3D11_VIDEO_DECODER_DESC desc{};
+        desc.Guid = *profile;
+        desc.SampleWidth = width;
+        desc.SampleHeight = height;
+        desc.OutputFormat = DXGI_FORMAT_NV12;
+        UINT configs = 0;
+        if (FAILED(state_->video->GetVideoDecoderConfigCount(&desc, &configs)) ||
+            configs == 0)
+        {
+            return false;
+        }
+        // Index 0 is the driver's own recommendation (profile/bit depth/entry
+        // count already chosen); taking it avoids guessing ConfigBitstreamRaw.
+        return SUCCEEDED(state_->video->GetVideoDecoderConfig(&desc, 0, &config));
+    }
+
+    bool GpuContext::DecoderProfile(uint32_t codec, GUID& profile)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+            return false;
+        const GUID* found = nullptr;
+        if (!FindProfile(state_, codec, &found))
+            return false;
+        profile = *found;
+        return true;
     }
 
     void GpuContext::AddBytes(uint64_t bytes)
