@@ -32,9 +32,13 @@ namespace imageloader
         // IVP_LOAD_BACKEND_* of the backend that served the last successful call.
         uint32_t LastBackend() const;
         uint64_t Fallbacks() const;
-        // Whether a backend of this kind is registered at all, which is what
-        // IVP_LOAD_CAP_HARDWARE_DECODE must be derived from.
+        // Whether a backend of this kind is registered at all. Availability is
+        // deliberately not consulted: this answers "was one compiled and added".
         bool HasKind(uint32_t kind) const;
+        // Whether an available, non-CPU backend claims `codec`. This is what INFO
+        // derives IVP_LOAD_CAP_HARDWARE_DECODE from, per source, so a machine
+        // without a decoder profile never advertises hardware decode.
+        bool HasAcceleratedCodec(uint32_t codec) const;
 
     private:
         std::vector<std::shared_ptr<IDecodeBackend>> Ordered() const;

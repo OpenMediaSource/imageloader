@@ -57,6 +57,21 @@ namespace imageloader
         // report when this backend serves a call.
         virtual uint32_t Kind() const = 0;
 
+        // False when this backend cannot serve anything on this machine: no GPU,
+        // a driver without the needed decoder profile, or a device that was lost
+        // and has not been rebuilt. The set skips an unavailable backend
+        // everywhere, so it neither serves a block nor counts as a fallback and
+        // INFO must not advertise its capability (§7.1: missing ≠ failed).
+        virtual bool Available() const { return true; }
+
+        // True when the backend would attempt this codec at all. Kept so callers
+        // can ask "does anyone other than the CPU claim this codec" without
+        // duplicating the byte/pixel split.
+        bool Claims(uint32_t codec) const
+        {
+            return SupportsBytes(codec) || SupportsPixels(codec);
+        }
+
         // Byte-stream codecs (none/PackBits/LZW/Deflate): decompress the block and
         // leave predictors and plane interleaving to the adapter.
         virtual bool SupportsBytes(uint32_t codec) const

@@ -17,6 +17,9 @@
 #include "pixel_format.h"
 #include "tile_cache.h"
 #include "view_renderer.h"
+#ifdef IMAGELOADER_HAS_D3D11
+#include "gpu_context.h"
+#endif
 
 namespace
 {
@@ -1385,7 +1388,7 @@ int main()
         Check((info.capabilities & IVP_LOAD_CAP_SHARED_OUTPUT) != 0,
             "INFO advertises shared output");
         Check((info.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
-            "CPU-only build does not claim hardware decode");
+            "no level of this source is accelerated, so INFO claims no hardware");
         Check(info.backend_active == IVP_LOAD_BACKEND_CPU,
             "INFO reports the CPU backend before any decode");
         Check(info.hardware_fallbacks == 0, "INFO starts with no fallbacks");
@@ -1411,6 +1414,36 @@ int main()
         Check(info.hardware_fallbacks == 0,
             "an unservable preference is not counted as a hardware failure");
     }
+
+#ifdef IMAGELOADER_HAS_D3D11
+    // The D3D11 backend exists in this build. Two facts must hold whatever the
+    // machine is: JPEG has no D3D11 decoder profile at all, and a source nobody
+    // accelerates keeps INFO on CPU without inventing a fallback. Whether the
+    // adapter is present is a property of the machine, so it is reported rather
+    // than asserted, and the rest of the block only runs when it is.
+    {
+        imageloader::GpuContext& gpu = imageloader::GpuContext::Instance();
+        const bool available = gpu.Available();
+        std::printf("d3d11 backend: %s (%s)\n",
+            available ? "available" : "unavailable",
+            available ? gpu.Adapter().name.c_str() : gpu.LastError().c_str());
+        Check(!gpu.HasProfile(IVP_LOAD_CODEC_JPEG),
+            "D3D11 exposes no JPEG decoder profile");
+        Check(!gpu.AcceptsBlock(IVP_LOAD_CODEC_JPEG, 256, 256),
+            "D3D11 refuses a JPEG block, so JPEG stays on the CPU path");
+
+        IvpLoadInstanceDesc info{};
+        Check(ReadInstanceInfo(session, handle, info), "D3D11 INFO succeeds");
+        Check((info.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
+            "a JPEG source claims no hardware decode even with D3D11 built in");
+        Check(info.backend_active == IVP_LOAD_BACKEND_CPU,
+            "the D3D11 build still serves JPEG blocks on the CPU");
+        Check(info.hardware_fallbacks == 0,
+            "the D3D11 backend claims no codec, so nothing is counted as a fallback");
+        Check(info.gpu_peak_bytes == 0,
+            "no GPU bytes are accounted while the backend serves nothing");
+    }
+#endif
 
     const std::string big_path = (std::filesystem::temp_directory_path() /
         "imageloader_decode_test_big.tif").string();
@@ -3085,6 +3118,49 @@ int main()
         Check(cache.Get({0, 3, 0, IVP_FORMAT_RGBA8}, hit),
             "shrinking keeps the newest tile");
         Check(cache.PeakBytes() == 4u * 128u * 128u * 4u, "peak survives eviction");
+    }
+
+    // Pinned tiles survive traffic-driven eviction; the host budget still wins
+    // over a pin, because the contract promises cpu_cache_bytes <= budget.
+    {
+        const size_t tile_bytes = 128u * 128u * 4u;
+        imageloader::TileCache cache(tile_bytes * 8u);
+        auto make_tile = [tile_bytes](uint32_t ty) {
+            auto tile = std::make_shared<imageloader::DecodedTile>();
+            tile->width = 128;
+            tile->height = 128;
+            tile->format = IVP_FORMAT_RGBA8;
+            tile->stride = 128 * 4;
+            tile->pixels.assign(tile_bytes, static_cast<uint8_t>(ty));
+            return tile;
+        };
+        for (uint32_t ty = 0; ty < 8; ++ty)
+            cache.Put({0, 0, ty, IVP_FORMAT_RGBA8}, make_tile(ty), true);
+        Check(cache.UsedBytes() == 8u * tile_bytes, "pin cache fills eight tiles");
+
+        cache.Pin({0, 0, 0, IVP_FORMAT_RGBA8});
+        Check(cache.PinnedBytes() == tile_bytes, "pin accounts the protected tile");
+
+        // The ninth tile has to evict something; the pinned (and oldest) one stays.
+        cache.Put({0, 0, 8, IVP_FORMAT_RGBA8}, make_tile(8), true);
+        std::shared_ptr<const imageloader::DecodedTile> hit;
+        Check(cache.Get({0, 0, 0, IVP_FORMAT_RGBA8}, hit),
+            "pinned tile survives an eviction sweep");
+        Check(!cache.Get({0, 0, 1, IVP_FORMAT_RGBA8}, hit),
+            "the oldest unpinned tile is the victim instead");
+        Check(cache.UsedBytes() == 8u * tile_bytes, "eviction keeps the cache at budget");
+
+        cache.Unpin({0, 0, 0, IVP_FORMAT_RGBA8});
+        Check(cache.PinnedBytes() == 0, "unpin releases the accounting");
+        Check(cache.UsedBytes() == 8u * tile_bytes, "unpin does not drop the tile itself");
+
+        // A host shrink outranks any remaining pin.
+        cache.Pin({0, 0, 8, IVP_FORMAT_RGBA8});
+        cache.SetBudget(tile_bytes * 2u);
+        Check(cache.UsedBytes() <= tile_bytes * 2u,
+            "SetBudget still reaches the requested size with pinned entries");
+        Check(cache.PinnedBytes() <= cache.UsedBytes(),
+            "pinned accounting follows the evicted entries");
     }
 
     {

@@ -65,12 +65,30 @@ add_subdirectory(${IMAGELOADER_THIRD_PARTY}/image-plugin-sdk
 # --- Core decoding library ------------------------------------------------
 # Kept separate from the shared-library entry point so the same implementation
 # can be driven by headless tests without loading the plugin through a host.
+
+# The D3D11 hardware decode backend is Windows-only and off by default, like
+# imagegl-plugin: it pulls in d3d11/dxgi and creates a device at first use, which
+# a CPU-only or non-Windows build must not pay for. Configure with
+# -DIMAGELOADER_WITH_D3D11=ON to build it. Without it every block takes the CPU
+# path and INFO reports no hardware capability, which is the same behaviour a
+# machine without a decoder profile gets.
+option(IMAGELOADER_WITH_D3D11 "Build the Windows D3D11 hardware decode backend" OFF)
+if(IMAGELOADER_WITH_D3D11 AND NOT WIN32)
+    message(FATAL_ERROR
+        "IMAGELOADER_WITH_D3D11 is a Windows D3D11 backend; configure it OFF on this platform")
+endif()
+
 file(GLOB IMAGELOADER_SRC CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c
 )
 list(REMOVE_ITEM IMAGELOADER_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/loader_plugin_entry.cpp)
+if(NOT IMAGELOADER_WITH_D3D11)
+    list(REMOVE_ITEM IMAGELOADER_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_context.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decoder_d3d11.cpp)
+endif()
 
 add_library(imageloader_core STATIC ${IMAGELOADER_SRC})
 target_include_directories(imageloader_core PUBLIC
@@ -81,6 +99,15 @@ target_include_directories(imageloader_core PRIVATE
 )
 find_package(Threads REQUIRED)
 target_link_libraries(imageloader_core PUBLIC ImagePluginSdk Threads::Threads)
+
+if(IMAGELOADER_WITH_D3D11)
+    # PUBLIC because the definition decides which registration code compiles,
+    # and the tests need it to know whether to assert on hardware behaviour.
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_HAS_D3D11=1)
+    # dxguid carries the D3D11 decoder profile GUIDs, which d3d11.h only declares.
+    target_link_libraries(imageloader_core PUBLIC d3d11 dxgi dxguid)
+    message(STATUS "imageloader: D3D11 hardware decode backend enabled")
+endif()
 
 if(EXISTS "${IMAGELOADER_THIRD_PARTY}/stb/stb_image.h")
     target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_STB=1)

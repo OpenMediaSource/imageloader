@@ -1,0 +1,78 @@
+#ifndef IMAGELOADER_GPU_CONTEXT_H
+#define IMAGELOADER_GPU_CONTEXT_H
+
+// Headless D3D11 device owned by the plugin process (§3.4: the plugin never
+// borrows the host's graphics context). Everything the hardware decode backend
+// needs to decide "can this machine decode this block" lives here, so a test can
+// ask the question without creating a decoder, and INFO can report honest
+// capability bits.
+//
+// JPEG is deliberately absent from the profile table: D3D11 Video has no JPEG
+// decoder profile at all (the SDK header carries none and drivers do not invent
+// them), so JPEG never leaves the CPU path.
+
+#include <cstdint>
+#include <string>
+
+namespace imageloader
+{
+    struct GpuAdapterInfo
+    {
+        std::string name;
+        uint32_t vendor_id = 0;
+        uint32_t device_id = 0;
+        uint64_t dedicated_bytes = 0;
+        uint32_t feature_level = 0;
+    };
+
+    class GpuContext
+    {
+    public:
+        // Opaque device state. Declared public only so the helpers in
+        // gpu_context.cpp can name the type; no other file should touch it.
+        struct State;
+
+        // Process-wide: one device serves every source, because a D3D11 device is
+        // expensive to create and each source would otherwise pay for its own.
+        static GpuContext& Instance();
+
+        GpuContext(const GpuContext&) = delete;
+        GpuContext& operator=(const GpuContext&) = delete;
+
+        // True once a hardware D3D11 device and its video interface exist. A
+        // machine without a usable adapter (RDP session, no GPU, driver removed)
+        // answers false and every caller must stay on the CPU path.
+        bool Available();
+        const GpuAdapterInfo& Adapter();
+        std::string LastError();
+
+        // IVP_LOAD_CODEC_* the driver exposes a decoder profile for. JPEG answers
+        // false by construction; see the note at the top of this file.
+        bool HasProfile(uint32_t codec);
+        // Whether the driver accepts a decoder configuration for a block of this
+        // geometry. This is the per-block decision §7.1 requires: a profile can
+        // exist while a tile is too large for the driver's surfaces.
+        bool AcceptsBlock(uint32_t codec, uint32_t width, uint32_t height);
+
+        // Byte accounting for the GPU half of INFO.gpu_peak_bytes and, later, the
+        // GPU texture budget (P1-4b). Surfaces, staging copies and decoder scratch
+        // all go through here.
+        void AddBytes(uint64_t bytes);
+        void ReleaseBytes(uint64_t bytes);
+        uint64_t Bytes();
+        uint64_t PeakBytes();
+
+        // DXGI_ERROR_DEVICE_REMOVED / driver upgrade: the backend must stop
+        // claiming work, fall back to the CPU, and rebuild on first use.
+        bool Lost();
+        void MarkLost();
+
+    private:
+        GpuContext();
+        ~GpuContext();
+        State* state_;
+    };
+
+} // namespace imageloader
+
+#endif // IMAGELOADER_GPU_CONTEXT_H

@@ -229,8 +229,9 @@ namespace imageloader
             desc.last_decode_us = stats.last_decode_us;
             desc.last_view_us = stats.last_view_us;
             desc.cpu_peak_bytes = stats.cpu_peak_bytes;
-            // No GPU backend exists yet, so nothing has been allocated there.
-            desc.gpu_peak_bytes = 0;
+            // Filled by the hardware backend's accounting; zero in a CPU-only
+            // build and on a machine whose backend never became available.
+            desc.gpu_peak_bytes = stats.gpu_peak_bytes;
         }
 
         // OPEN may carry an IvpLoadOpenRequest; an empty config keeps the

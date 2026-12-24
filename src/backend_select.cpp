@@ -3,6 +3,9 @@
 #include <string>
 
 #include "decoder_cpu.h"
+#ifdef IMAGELOADER_HAS_D3D11
+#include "decoder_d3d11.h"
+#endif
 
 namespace imageloader
 {
@@ -18,6 +21,12 @@ namespace imageloader
     {
         // Registered first so it is also the last resort in the retry order.
         Add(CreateCpuBackend());
+#ifdef IMAGELOADER_HAS_D3D11
+        // Added after the CPU backend, so it is tried before CPU whenever the
+        // driver exposes a usable profile; on a machine without one it reports
+        // itself unavailable and the set behaves as if it were not there.
+        Add(CreateD3d11Backend());
+#endif
     }
 
     void BackendSet::Add(std::shared_ptr<IDecodeBackend> backend)
@@ -56,23 +65,40 @@ namespace imageloader
         return false;
     }
 
+    bool BackendSet::HasAcceleratedCodec(uint32_t codec) const
+    {
+        for (const auto& backend : backends_)
+        {
+            if (backend->Kind() == IVP_LOAD_BACKEND_CPU)
+                continue;
+            if (backend->Available() && backend->Claims(codec))
+                return true;
+        }
+        return false;
+    }
+
     std::vector<std::shared_ptr<IDecodeBackend>> BackendSet::Ordered() const
     {
         // Backends that match the session's preferred hint go first, everything
         // else follows in registration order, and the CPU backend is registered
-        // first so it stays last among the non-preferred ones.
+        // first so it stays last among the non-preferred ones. Unavailable
+        // backends are dropped before ordering: they must not be asked, and the
+        // CPU path decides alone.
         const uint32_t preferred = preferred_.load();
         std::vector<std::shared_ptr<IDecodeBackend>> ordered;
         ordered.reserve(backends_.size());
         for (const auto& backend : backends_)
         {
-            if (WantsBackend(preferred, backend->Kind()))
+            if (WantsBackend(preferred, backend->Kind()) && backend->Available())
                 ordered.push_back(backend);
         }
         for (const auto& backend : backends_)
         {
-            if (!WantsBackend(preferred, backend->Kind()))
+            if (!WantsBackend(preferred, backend->Kind()) &&
+                backend->Available())
+            {
                 ordered.push_back(backend);
+            }
         }
         return ordered;
     }
