@@ -832,6 +832,24 @@ namespace imageloader
                 true);
         }
 
+        // Pins are taken by GetTile(pin = true) as each tile arrives, so a decode
+        // that lands early is already protected while its siblings are still being
+        // worked on. The key list therefore covers every slot up front, and the
+        // guard releases exactly those pins on every return path.
+        std::vector<TileKey> pinned;
+        pinned.reserve(slots.size());
+        for (const TileSlot& slot : slots)
+        {
+            pinned.push_back(TileKey{slot.blend ? plan.blend_level : plan.level,
+                slot.tx, slot.ty, plan.internal_format});
+        }
+        struct PinGuard
+        {
+            Source& source;
+            const std::vector<TileKey>& keys;
+            ~PinGuard() { source.UnpinTiles(keys); }
+        } pin_guard{source, pinned};
+
         if (!slots.empty())
         {
             // Every worker owns exactly one slot, so decoding needs no lock; the
@@ -854,7 +872,8 @@ namespace imageloader
                 const uint32_t layer = slot.blend ? plan.blend_level : plan.level;
                 slot.status = source.GetTile(layer, slot.tx, slot.ty,
                     plan.internal_format, kDefaultMaxTilePixels, plan.no_cache,
-                    slot.tile, slot.hit, slot.bytes, slot.error, cancelled);
+                    slot.tile, slot.hit, slot.bytes, slot.error, cancelled,
+                    true);
             };
             const uint32_t slot_count = static_cast<uint32_t>(slots.size());
             if (pool != nullptr)

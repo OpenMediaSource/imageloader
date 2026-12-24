@@ -55,8 +55,19 @@ namespace imageloader
             bool allow_cache);
         void Clear();
 
+        // Pin marks the tiles a viewport is about to sample, so background work
+        // (prefetch, a following view) cannot evict them before the next gesture
+        // reuses them. A pin is a hint, not ownership: RenderView already holds
+        // its own references, so even a dropped entry stays valid for that frame.
+        // Missing keys are ignored and pins never make Put or SetBudget fail.
+        void Pin(const TileKey& key);
+        void Unpin(const TileKey& key);
+        // Total bytes currently protected from traffic-driven eviction.
+        size_t PinnedBytes() const;
+
         // Applies a host budget. Shrinking evicts immediately, in LRU order, so
-        // UsedBytes() never exceeds the new budget once this returns.
+        // UsedBytes() never exceeds the new budget once this returns. An explicit
+        // host statement outranks pins: pinned entries are evicted too.
         void SetBudget(size_t bytes);
 
         size_t BudgetBytes() const;
@@ -70,12 +81,18 @@ namespace imageloader
             TileKey key;
             std::shared_ptr<const DecodedTile> tile;
             size_t bytes = 0;
+            uint32_t pins = 0;
         };
 
         void Erase(std::list<Entry>::iterator it);
+        // Evicts unpinned entries from the LRU tail until the cache can take
+        // `bytes` more. Returns false when every remaining entry is pinned, which
+        // lets Put overflow the budget by at most the pinned working set.
+        bool MakeRoom(size_t bytes);
 
         size_t budget_ = 0;
         size_t used_ = 0;
+        size_t pinned_ = 0;
         size_t peak_ = 0;
         mutable std::mutex mutex_;
         std::list<Entry> lru_;

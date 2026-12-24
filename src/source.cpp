@@ -8,6 +8,9 @@
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
+#ifdef IMAGELOADER_HAS_D3D11
+#include "gpu_context.h"
+#endif
 
 namespace imageloader
 {
@@ -143,7 +146,7 @@ namespace imageloader
         uint32_t format, uint64_t max_pixels, bool no_cache,
         std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
         uint64_t& bytes_read, std::string& error,
-        const std::function<bool()>& cancelled)
+        const std::function<bool()>& cancelled, bool pin)
     {
         bytes_read = 0;
         cache_hit = false;
@@ -172,6 +175,8 @@ namespace imageloader
             {
                 cache_hit = true;
                 ++cache_hits_;
+                if (pin)
+                    cache_.Pin(key);
                 out = std::move(cached);
                 return IVP_STATUS_OK;
             }
@@ -206,6 +211,8 @@ namespace imageloader
             }
         }
         cache_.Put(key, tile, !no_cache);
+        if (pin)
+            cache_.Pin(key);
         out = std::move(tile);
         return IVP_STATUS_OK;
     }
@@ -223,7 +230,16 @@ namespace imageloader
         s.cache_budget_bytes = cache_.BudgetBytes();
         s.cpu_peak_bytes = static_cast<uint64_t>(cache_.PeakBytes()) +
             peak_decode_bytes_.load(std::memory_order_relaxed);
+#ifdef IMAGELOADER_HAS_D3D11
+        s.gpu_peak_bytes = GpuContext::Instance().PeakBytes();
+#endif
         return s;
+    }
+
+    void Source::UnpinTiles(const std::vector<TileKey>& keys)
+    {
+        for (const TileKey& key : keys)
+            cache_.Unpin(key);
     }
 
     void Source::SetCpuBudget(uint64_t bytes)

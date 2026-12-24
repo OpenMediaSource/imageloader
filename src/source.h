@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "image_types.h"
 #include "backend_select.h"
@@ -29,6 +30,9 @@ namespace imageloader
         // closest the plugin can report to a real CPU peak without instrumenting
         // every decoder allocation.
         uint64_t cpu_peak_bytes = 0;
+        // Peak GPU bytes (surfaces, staging, decoder scratch) as accounted by the
+        // hardware backend; always 0 in a build without one.
+        uint64_t gpu_peak_bytes = 0;
     };
 
     class Source
@@ -70,14 +74,23 @@ namespace imageloader
         // Thread-safe: the tile cache, the file reader and each format adapter
         // guard their own mutable state, so several pool workers may decode
         // different tiles of the same source concurrently.
+        //
+        // `pin` protects the returned tile from traffic-driven eviction until the
+        // caller calls UnpinTiles. A viewport sets it so the tiles it is fanning
+        // out survive both the decode phase and the sampling pass; prefetch
+        // leaves it clear, because nobody would ever unpin those.
         IvpStatus GetTile(uint32_t level, uint32_t tx, uint32_t ty,
             uint32_t format, uint64_t max_pixels, bool no_cache,
             std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
             uint64_t& bytes_read, std::string& error,
-            const std::function<bool()>& cancelled);
+            const std::function<bool()>& cancelled, bool pin = false);
 
         SourceStats Stats() const;
         void SetLastViewUs(uint64_t us);
+
+        // Releases the pins taken through GetTile(pin = true); one call per
+        // working set. Keys that were evicted or never admitted are ignored.
+        void UnpinTiles(const std::vector<TileKey>& keys);
 
         // IVP_LOAD_SET_BUDGET / OPEN. Clamped to kMinCacheBytes; shrinking evicts
         // before returning, so Stats().cache_bytes respects the new budget.
@@ -88,12 +101,22 @@ namespace imageloader
         // The set keeps CPU as the last resort, so AUTO is always decodable.
         void SetPreferredBackend(uint32_t backend) { backends_->SetPreferred(backend); }
         uint32_t LastBackend() const { return backends_->LastBackend(); }
-        // True when a backend that runs on the GPU is registered; INFO turns this
-        // into IVP_LOAD_CAP_HARDWARE_DECODE instead of assuming a build has one.
+        // True when an available GPU backend claims a codec some level of this
+        // source actually uses. INFO turns this into
+        // IVP_LOAD_CAP_HARDWARE_DECODE, so a build with a hardware backend but no
+        // driver profile (or a source whose codec nobody accelerates) reports CPU
+        // instead of promising something the decode path would have to retract.
         bool HasHardwareBackend() const
         {
-            return backends_->HasKind(IVP_LOAD_BACKEND_HARDWARE) ||
-                backends_->HasKind(IVP_LOAD_BACKEND_GPU_COMPUTE);
+            for (uint32_t level = 0; level < adapter_->LevelCount(); ++level)
+            {
+                if (backends_->HasAcceleratedCodec(
+                        adapter_->Level(level).compression))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
     private:
