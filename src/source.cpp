@@ -21,9 +21,10 @@ namespace imageloader
     } // namespace
 
     Source::Source(std::unique_ptr<FormatAdapter> adapter, uint32_t container,
-        uint32_t source_flags, uint64_t cpu_budget_bytes)
+        uint32_t source_flags, uint64_t cpu_budget_bytes,
+        std::shared_ptr<BackendSet> backends)
         : adapter_(std::move(adapter)), container_(container),
-          source_flags_(source_flags),
+          source_flags_(source_flags), backends_(std::move(backends)),
           cache_(static_cast<size_t>(std::max<uint64_t>(
               kMinCacheBytes, cpu_budget_bytes)))
     {
@@ -52,6 +53,9 @@ namespace imageloader
         std::unique_ptr<FormatAdapter> adapter;
         uint32_t container = IVP_LOAD_CONTAINER_UNKNOWN;
         IvpStatus status = IVP_STATUS_OK;
+        // Created before the adapter because tiled formats decode through it and
+        // only borrow the pointer; the Source keeps it alive afterwards.
+        std::shared_ptr<BackendSet> backends = std::make_shared<BackendSet>();
 
         const bool tiff_le = StartsWith(head, head_size,
             reinterpret_cast<const uint8_t*>("II*\0"), 4);
@@ -63,7 +67,7 @@ namespace imageloader
             reinterpret_cast<const uint8_t*>("MM\0+"), 4);
         if (tiff_le || tiff_be || big_le || big_be)
         {
-            status = CreateTiffAdapter(shared, adapter, error);
+            status = CreateTiffAdapter(shared, backends.get(), adapter, error);
             if (status == IVP_STATUS_OK)
                 container = (big_le || big_be) ? IVP_LOAD_CONTAINER_BIGTIFF
                                                : IVP_LOAD_CONTAINER_TIFF;
@@ -131,7 +135,7 @@ namespace imageloader
         }
         const uint32_t flags = adapter->SourceFlags();
         out = std::make_shared<Source>(std::move(adapter), container, flags,
-            cpu_budget_bytes);
+            cpu_budget_bytes, std::move(backends));
         return IVP_STATUS_OK;
     }
 
@@ -211,7 +215,7 @@ namespace imageloader
         SourceStats s;
         s.cache_hits = cache_hits_.load();
         s.cache_misses = cache_misses_.load();
-        s.hardware_fallbacks = hardware_fallbacks_.load();
+        s.hardware_fallbacks = backends_->Fallbacks();
         s.last_decode_us = last_decode_us_.load();
         s.last_view_us = last_view_us_.load();
         s.cache_bytes = cache_.UsedBytes();

@@ -911,6 +911,9 @@ namespace imageloader
         std::shared_ptr<Source> source = FindSource(view_req.handle);
         if (!source)
             return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        // The contract puts the backend hint on the viewport request, while the
+        // seam lives per source: apply it here, before any tile is scheduled.
+        source->SetPreferredBackend(view_req.preferred_backend);
         IvpBuffer* out = OutputBuffer(request, response, 0);
         IvpBuffer* info_buf = OutputBuffer(request, response, 1);
         if (out == nullptr)

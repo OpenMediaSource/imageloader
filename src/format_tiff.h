@@ -9,8 +9,12 @@
 
 namespace imageloader
 {
+    class BackendSet;
+
+    // `backends` is not owned: the Source owns it and outlives the adapter.
     IvpStatus CreateTiffAdapter(std::shared_ptr<FileReader> file,
-        std::unique_ptr<FormatAdapter>& out, std::string& error);
+        BackendSet* backends, std::unique_ptr<FormatAdapter>& out,
+        std::string& error);
 } // namespace imageloader
 
 #endif // IMAGELOADER_FORMAT_TIFF_H

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <set>
 
+#include "backend_select.h"
 #include "decoder_backend.h"
 #include "imageloader/loader_contract.h"
 #include "pixel_format.h"
@@ -137,9 +138,9 @@ namespace imageloader
         {
         public:
             TiffAdapter(std::shared_ptr<FileReader> file, bool big_tiff,
-                bool big_endian)
+                bool big_endian, BackendSet* backends)
                 : file_(std::move(file)), big_tiff_(big_tiff),
-                  big_endian_(big_endian)
+                  big_endian_(big_endian), backends_(backends)
             {
             }
 
@@ -202,6 +203,8 @@ namespace imageloader
             std::shared_ptr<FileReader> file_;
             bool big_tiff_ = false;
             bool big_endian_ = false;
+            // Not owned: the Source outlives its adapter and owns the backend set.
+            BackendSet* backends_ = nullptr;
             uint32_t source_flags_ = 0;
             std::vector<TiffLevel> levels_;
             uint32_t ifd_count_ = 0;
@@ -866,9 +869,21 @@ namespace imageloader
                 bytes_read += loc.size;
                 const size_t min_expected = static_cast<size_t>(
                     std::min(full_bytes, actual_bytes));
-                const IvpStatus st = DecodeTiffBlock(level.compression_tiff,
-                    compressed.data(), compressed.size(),
-                    static_cast<size_t>(full_bytes), min_expected, raw, error);
+                // The adapter located the block; decompression is the backend's
+                // job, with §7.1 fallback to the CPU reference path inside.
+                DecodeBlockRequest request;
+                request.codec = level.info.compression;
+                request.data = compressed.data();
+                request.size = compressed.size();
+                request.width = decode_w;
+                request.height = decode_h;
+                request.expected_limit = static_cast<size_t>(full_bytes);
+                request.min_expected = min_expected;
+                const IvpStatus st = backends_ != nullptr
+                    ? backends_->DecodeBytes(request, raw, error)
+                    : DecodeTiffBlock(level.compression_tiff, compressed.data(),
+                        compressed.size(), static_cast<size_t>(full_bytes),
+                        min_expected, raw, error);
                 if (st != IVP_STATUS_OK)
                     return st;
                 if (raw.size() != full_bytes && raw.size() != actual_bytes)
@@ -945,59 +960,30 @@ namespace imageloader
                 return IVP_STATUS_IO_ERROR;
             out.source_bytes += loc.size;
 
-            std::vector<uint8_t> combined;
-            const uint8_t* jpeg = compressed.data();
-            size_t jpeg_size = compressed.size();
-            if (!level.jpeg_tables.empty())
+            if (backends_ == nullptr)
             {
-                combined = CombineJpegTables(level.jpeg_tables,
-                    compressed.data(), compressed.size());
-                jpeg = combined.data();
-                jpeg_size = combined.size();
-            }
-            uint32_t decoded_w = 0;
-            uint32_t decoded_h = 0;
-            std::vector<uint16_t> rgba;
-            std::string decode_error;
-            const bool ok = StbDecodeJpegRgba16(jpeg, jpeg_size, decoded_w,
-                decoded_h, rgba, decode_error);
-            if (!ok && !level.jpeg_tables.empty() && compressed.size() >= 2 &&
-                compressed[0] == 0xff && compressed[1] == 0xd8)
-            {
-                decode_error.clear();
-                if (!StbDecodeJpegRgba16(compressed.data(), compressed.size(),
-                        decoded_w, decoded_h, rgba, decode_error))
-                {
-                    error = "JPEG tile decode failed: " + decode_error;
-                    return IVP_STATUS_PLUGIN_ERROR;
-                }
-            }
-            else if (!ok)
-            {
-                error = "JPEG tile decode failed: " + decode_error;
+                error = "decode backend set is missing";
                 return IVP_STATUS_PLUGIN_ERROR;
             }
-            if (decoded_w < actual_w || decoded_h < actual_h)
-            {
-                error = "JPEG tile is smaller than its declared geometry";
-                return IVP_STATUS_PLUGIN_ERROR;
-            }
-            const uint32_t bpp = FormatBytesPerPixel(target_format);
-            out.width = actual_w;
-            out.height = actual_h;
-            out.format = target_format;
-            out.stride = actual_w * bpp;
-            out.pixels.assign(static_cast<size_t>(out.stride) * actual_h, 0);
-            for (uint32_t y = 0; y < actual_h; ++y)
-            {
-                uint8_t* row = out.pixels.data() + static_cast<size_t>(y) * out.stride;
-                for (uint32_t x = 0; x < actual_w; ++x)
-                {
-                    const size_t i = (static_cast<size_t>(y) * decoded_w + x) * 4u;
-                    Rgba16 p{rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]};
-                    WriteRgba16(target_format, row, x, p);
-                }
-            }
+            // JPEG tiles are the codec a hardware backend takes over, so the
+            // adapter hands over the located block and stops caring how it is
+            // decoded; BackendSet keeps the CPU reference path as the fallback.
+            DecodeBlockRequest request;
+            request.codec = IVP_LOAD_CODEC_JPEG;
+            request.data = compressed.data();
+            request.size = compressed.size();
+            request.tables = level.jpeg_tables.empty() ? nullptr
+                                                       : &level.jpeg_tables;
+            request.width = actual_w;
+            request.height = actual_h;
+            request.target_format = target_format;
+            DecodedTile decoded;
+            const IvpStatus st = backends_->DecodePixels(request, decoded, error);
+            if (st != IVP_STATUS_OK)
+                return st;
+            // Bytes already read with the block location must survive the swap.
+            decoded.source_bytes += out.source_bytes;
+            out = std::move(decoded);
             return IVP_STATUS_OK;
         }
 
@@ -1237,7 +1223,8 @@ namespace imageloader
     } // namespace
 
     IvpStatus CreateTiffAdapter(std::shared_ptr<FileReader> file,
-        std::unique_ptr<FormatAdapter>& out, std::string& error)
+        BackendSet* backends, std::unique_ptr<FormatAdapter>& out,
+        std::string& error)
     {
         uint8_t header[4] = {};
         if (file->Size() < 4 || !file->ReadAt(0, header, 4, error))
@@ -1282,7 +1269,8 @@ namespace imageloader
                 return IVP_STATUS_UNSUPPORTED;
             }
         }
-        auto adapter = std::make_unique<TiffAdapter>(file, big_tiff, big_endian);
+        auto adapter = std::make_unique<TiffAdapter>(file, big_tiff, big_endian,
+            backends);
         if (!adapter->Parse(error))
             return IVP_STATUS_PLUGIN_ERROR;
         out = std::move(adapter);

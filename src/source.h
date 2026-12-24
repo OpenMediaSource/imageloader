@@ -8,6 +8,7 @@
 #include <string>
 
 #include "image_types.h"
+#include "backend_select.h"
 #include "tile_cache.h"
 
 namespace imageloader
@@ -37,7 +38,8 @@ namespace imageloader
             uint64_t cpu_budget_bytes, std::shared_ptr<Source>& out,
             std::string& error);
         Source(std::unique_ptr<FormatAdapter> adapter, uint32_t container,
-            uint32_t source_flags, uint64_t cpu_budget_bytes);
+            uint32_t source_flags, uint64_t cpu_budget_bytes,
+            std::shared_ptr<BackendSet> backends);
         ~Source() = default;
 
         Source(const Source&) = delete;
@@ -79,14 +81,19 @@ namespace imageloader
         void SetCpuBudget(uint64_t bytes);
         uint64_t CpuBudget() const { return cache_.BudgetBytes(); }
 
+        // Session-level decode preference (IvpLoad*Request.preferred_backend).
+        // The set keeps CPU as the last resort, so AUTO is always decodable.
+        void SetPreferredBackend(uint32_t backend) { backends_->SetPreferred(backend); }
+        uint32_t LastBackend() const { return backends_->LastBackend(); }
+
     private:
         std::unique_ptr<FormatAdapter> adapter_;
         uint32_t container_ = 0;
         uint32_t source_flags_ = 0;
+        std::shared_ptr<BackendSet> backends_;
         TileCache cache_;
         std::atomic<uint64_t> cache_hits_{0};
         std::atomic<uint64_t> cache_misses_{0};
-        std::atomic<uint64_t> hardware_fallbacks_{0};
         std::atomic<uint32_t> last_decode_us_{0};
         std::atomic<uint32_t> last_view_us_{0};
         std::atomic<uint64_t> peak_decode_bytes_{0};
