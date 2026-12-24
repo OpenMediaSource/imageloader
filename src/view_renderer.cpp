@@ -4,8 +4,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "pixel_format.h"
 #include "thread_pool.h"
@@ -71,6 +73,435 @@ namespace imageloader
                 static_cast<double>(tiles_x - 1))));
             ty1 = static_cast<uint32_t>(std::max(0.0, std::min(fy1,
                 static_cast<double>(tiles_y - 1))));
+            return true;
+        }
+
+        // Sampling used to resolve every tap through an unordered_map lookup, a
+        // pixels.size() recheck and a ReadRgba16 call. At 125 ns/px that overhead
+        // dominated the frame (§13 P1-6), so each level's decoded tiles are laid
+        // out once as a sparse grid: index math plus one pointer dereference per
+        // tap, and the tile's format/stride/readability resolved at build time.
+        enum class CellKind : uint32_t
+        {
+            None,
+            Rgba8,
+            Bgra8,
+            Rgb8,
+            Bgr8,
+            Gray8,
+            Gray16,
+            Rgba16,
+            Rgb16,
+        };
+
+        struct GridCell
+        {
+            const DecodedTile* tile = nullptr;
+            uint32_t bpp = 0;
+            CellKind kind = CellKind::None;
+        };
+
+        struct LevelGrid
+        {
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t tile_w = 1;
+            uint32_t tile_h = 1;
+            uint32_t tx0 = 0;
+            uint32_t ty0 = 0;
+            uint32_t cols = 0;
+            uint32_t rows = 0;
+            std::vector<GridCell> cells;
+        };
+
+        CellKind ClassifyTileFormat(uint32_t format, uint32_t& bpp)
+        {
+            switch (format)
+            {
+            case IVP_FORMAT_RGBA8: bpp = 4; return CellKind::Rgba8;
+            case IVP_FORMAT_BGRA8: bpp = 4; return CellKind::Bgra8;
+            case IVP_FORMAT_RGB8: bpp = 3; return CellKind::Rgb8;
+            case IVP_FORMAT_BGR8: bpp = 3; return CellKind::Bgr8;
+            case IVP_FORMAT_GRAY8: bpp = 1; return CellKind::Gray8;
+            case IVP_FORMAT_GRAY16: bpp = 2; return CellKind::Gray16;
+            case IVP_FORMAT_RGBA16: bpp = 8; return CellKind::Rgba16;
+            case IVP_FORMAT_RGB16: bpp = 6; return CellKind::Rgb16;
+            default: bpp = 0; return CellKind::None;
+            }
+        }
+
+        void BuildGrid(const LevelInfo& level,
+            const std::unordered_map<uint64_t,
+                std::shared_ptr<const DecodedTile>>& tiles,
+            LevelGrid& grid)
+        {
+            grid = LevelGrid{};
+            grid.width = level.width;
+            grid.height = level.height;
+            grid.tile_w = level.tile_width == 0 ? level.width : level.tile_width;
+            grid.tile_h = level.tile_height == 0 ? level.height : level.tile_height;
+            if (grid.tile_w == 0)
+                grid.tile_w = 1;
+            if (grid.tile_h == 0)
+                grid.tile_h = 1;
+            if (tiles.empty())
+                return;
+            uint32_t min_tx = UINT32_MAX;
+            uint32_t max_tx = 0;
+            uint32_t min_ty = UINT32_MAX;
+            uint32_t max_ty = 0;
+            for (const auto& entry : tiles)
+            {
+                const uint32_t tx = static_cast<uint32_t>(entry.first >> 32);
+                const uint32_t ty = static_cast<uint32_t>(entry.first & 0xffffffffu);
+                min_tx = std::min(min_tx, tx);
+                max_tx = std::max(max_tx, tx);
+                min_ty = std::min(min_ty, ty);
+                max_ty = std::max(max_ty, ty);
+            }
+            grid.tx0 = min_tx;
+            grid.ty0 = min_ty;
+            grid.cols = max_tx - min_tx + 1;
+            grid.rows = max_ty - min_ty + 1;
+            grid.cells.assign(static_cast<size_t>(grid.cols) * grid.rows,
+                GridCell{});
+            for (const auto& entry : tiles)
+            {
+                if (!entry.second)
+                    continue;
+                const DecodedTile& tile = *entry.second;
+                uint32_t bpp = 0;
+                const CellKind kind = ClassifyTileFormat(tile.format, bpp);
+                if (kind == CellKind::None || tile.width == 0 ||
+                    tile.height == 0 || tile.stride < bpp)
+                {
+                    continue;
+                }
+                // The only size check ReadRgba16 made per pixel was monotone in
+                // the row, so proving it for the last row covers every row.
+                const size_t need = static_cast<size_t>(tile.height - 1) *
+                        tile.stride +
+                    static_cast<size_t>(tile.width) * bpp;
+                if (tile.pixels.size() < need)
+                    continue;
+                const uint32_t tx = static_cast<uint32_t>(entry.first >> 32);
+                const uint32_t ty = static_cast<uint32_t>(entry.first & 0xffffffffu);
+                GridCell& cell = grid.cells[static_cast<size_t>(ty - grid.ty0) *
+                        grid.cols + (tx - grid.tx0)];
+                cell.tile = &tile;
+                cell.bpp = bpp;
+                cell.kind = kind;
+            }
+        }
+
+        inline const GridCell* CellAt(const LevelGrid& grid, uint32_t tx,
+            uint32_t ty)
+        {
+            if (tx < grid.tx0 || ty < grid.ty0)
+                return nullptr;
+            const uint32_t cx = tx - grid.tx0;
+            const uint32_t cy = ty - grid.ty0;
+            if (cx >= grid.cols || cy >= grid.rows)
+                return nullptr;
+            return &grid.cells[static_cast<size_t>(cy) * grid.cols + cx];
+        }
+
+        inline void ReadCellPixel(const GridCell& cell, uint32_t x, uint32_t y,
+            Rgba16& out)
+        {
+            const DecodedTile& tile = *cell.tile;
+            const uint8_t* src = tile.pixels.data() +
+                static_cast<size_t>(y) * tile.stride +
+                static_cast<size_t>(x) * cell.bpp;
+            switch (cell.kind)
+            {
+            case CellKind::Rgba8:
+                out = {static_cast<uint16_t>(src[0] * 257u),
+                    static_cast<uint16_t>(src[1] * 257u),
+                    static_cast<uint16_t>(src[2] * 257u),
+                    static_cast<uint16_t>(src[3] * 257u)};
+                break;
+            case CellKind::Bgra8:
+                out = {static_cast<uint16_t>(src[2] * 257u),
+                    static_cast<uint16_t>(src[1] * 257u),
+                    static_cast<uint16_t>(src[0] * 257u),
+                    static_cast<uint16_t>(src[3] * 257u)};
+                break;
+            case CellKind::Rgb8:
+                out = {static_cast<uint16_t>(src[0] * 257u),
+                    static_cast<uint16_t>(src[1] * 257u),
+                    static_cast<uint16_t>(src[2] * 257u), 0xffffu};
+                break;
+            case CellKind::Bgr8:
+                out = {static_cast<uint16_t>(src[2] * 257u),
+                    static_cast<uint16_t>(src[1] * 257u),
+                    static_cast<uint16_t>(src[0] * 257u), 0xffffu};
+                break;
+            case CellKind::Gray8:
+            {
+                const uint16_t g = static_cast<uint16_t>(src[0] * 257u);
+                out = {g, g, g, 0xffffu};
+                break;
+            }
+            case CellKind::Gray16:
+            {
+                const uint16_t g = static_cast<uint16_t>(src[0]) |
+                    static_cast<uint16_t>(static_cast<uint16_t>(src[1]) << 8);
+                out = {g, g, g, 0xffffu};
+                break;
+            }
+            case CellKind::Rgba16:
+            {
+                uint16_t v[4];
+                std::memcpy(v, src, sizeof(v));
+                out = {v[0], v[1], v[2], v[3]};
+                break;
+            }
+            case CellKind::Rgb16:
+            {
+                uint16_t v[3];
+                std::memcpy(v, src, sizeof(v));
+                out = {v[0], v[1], v[2], 0xffffu};
+                break;
+            }
+            default:
+                out = {0, 0, 0, 0};
+                break;
+            }
+        }
+
+        inline bool FetchPixel(const LevelGrid& grid, int64_t ix, int64_t iy,
+            Rgba16& out)
+        {
+            if (ix < 0 || iy < 0 ||
+                ix >= static_cast<int64_t>(grid.width) ||
+                iy >= static_cast<int64_t>(grid.height))
+                return false;
+            const uint32_t ux = static_cast<uint32_t>(ix);
+            const uint32_t uy = static_cast<uint32_t>(iy);
+            const uint32_t tx = ux / grid.tile_w;
+            const uint32_t ty = uy / grid.tile_h;
+            const GridCell* cell = CellAt(grid, tx, ty);
+            if (cell == nullptr || cell->tile == nullptr)
+                return false;
+            const uint32_t lx = ux - tx * grid.tile_w;
+            const uint32_t ly = uy - ty * grid.tile_h;
+            if (lx >= cell->tile->width || ly >= cell->tile->height)
+                return false;
+            ReadCellPixel(*cell, lx, ly, out);
+            return true;
+        }
+
+        uint16_t Quantize(double value)
+        {
+            if (value <= 0.0)
+                return 0;
+            if (value >= 65535.0)
+                return 65535;
+            return static_cast<uint16_t>(value + 0.5);
+        }
+
+        // Bilinear taps come in horizontal pairs on the same source row, so the
+        // tile row is resolved once for both samples.
+        bool FetchRowPair(const LevelGrid& grid, int64_t ix0, int64_t ix1,
+            int64_t iy, Rgba16& out0, Rgba16& out1)
+        {
+            if (iy < 0 || iy >= static_cast<int64_t>(grid.height))
+                return false;
+            const uint32_t uy = static_cast<uint32_t>(iy);
+            const uint32_t ty = uy / grid.tile_h;
+            const uint32_t ly = uy - ty * grid.tile_h;
+            const auto one = [&](int64_t ix, Rgba16& out) -> bool {
+                if (ix < 0 || ix >= static_cast<int64_t>(grid.width))
+                    return false;
+                const uint32_t ux = static_cast<uint32_t>(ix);
+                const uint32_t tx = ux / grid.tile_w;
+                const GridCell* cell = CellAt(grid, tx, ty);
+                if (cell == nullptr || cell->tile == nullptr)
+                    return false;
+                const uint32_t lx = ux - tx * grid.tile_w;
+                if (lx >= cell->tile->width || ly >= cell->tile->height)
+                    return false;
+                ReadCellPixel(*cell, lx, ly, out);
+                return true;
+            };
+            const bool left = one(ix0, out0);
+            const bool right = one(ix1, out1);
+            return left | right;
+        }
+
+        // Area kernel with a per-row tile cursor: the source row is resolved once
+        // and the tile pointer only changes when the x run crosses a tile edge,
+        // so a 4x4 tap block costs one multiply-add per tap and no lookup. The
+        // accumulation order and rounding are identical to the per-pixel path.
+        bool SampleArea(const LevelGrid& grid, double sx, double sy, double fw_x,
+            double fw_y, Rgba16& out)
+        {
+            const double x0 = sx - fw_x * 0.5;
+            const double x1 = sx + fw_x * 0.5;
+            const double y0 = sy - fw_y * 0.5;
+            const double y1 = sy + fw_y * 0.5;
+            const double total_w = (x1 - x0) * (y1 - y0);
+            if (!(total_w > 0.0))
+                return false;
+            const int64_t w = static_cast<int64_t>(grid.width);
+            const int64_t h = static_cast<int64_t>(grid.height);
+            // Clamping the tap range up front replaces the per-tap bounds test;
+            // the interior taps then all weigh exactly 1.0, so only the first and
+            // last row/column of the kernel need the partial-overlap arithmetic.
+            const int64_t ix_lo = std::max<int64_t>(0,
+                static_cast<int64_t>(std::floor(x0)));
+            const int64_t ix_hi = std::min<int64_t>(w,
+                static_cast<int64_t>(std::ceil(x1)));
+            const int64_t iy_lo = std::max<int64_t>(0,
+                static_cast<int64_t>(std::floor(y0)));
+            const int64_t iy_hi = std::min<int64_t>(h,
+                static_cast<int64_t>(std::ceil(y1)));
+            if (ix_lo >= ix_hi || iy_lo >= iy_hi)
+            {
+                out = {0, 0, 0, 0};
+                return true;
+            }
+            const uint32_t tile_w = grid.tile_w;
+            const uint32_t tile_h = grid.tile_h;
+            double acc_r = 0.0;
+            double acc_g = 0.0;
+            double acc_b = 0.0;
+            double acc_a = 0.0;
+            for (int64_t iy = iy_lo; iy < iy_hi; ++iy)
+            {
+                const double wy = (iy == iy_lo || iy == iy_hi - 1)
+                    ? std::min(y1, static_cast<double>(iy + 1)) -
+                        std::max(y0, static_cast<double>(iy))
+                    : 1.0;
+                if (wy <= 0.0)
+                    continue;
+                const uint32_t uy = static_cast<uint32_t>(iy);
+                const uint32_t ty = uy / tile_h;
+                const uint32_t ly = uy - ty * tile_h;
+                const GridCell* cell = nullptr;
+                uint32_t tx = 0;
+                uint32_t run_end = 0;
+                for (int64_t ix = ix_lo; ix < ix_hi; ++ix)
+                {
+                    const double wx = (ix == ix_lo || ix == ix_hi - 1)
+                        ? std::min(x1, static_cast<double>(ix + 1)) -
+                            std::max(x0, static_cast<double>(ix))
+                        : 1.0;
+                    if (wx <= 0.0)
+                        continue;
+                    const uint32_t ux = static_cast<uint32_t>(ix);
+                    if (cell == nullptr || ux >= run_end)
+                    {
+                        tx = ux / tile_w;
+                        run_end = (tx + 1) * tile_w;
+                        cell = CellAt(grid, tx, ty);
+                        if (cell == nullptr || cell->tile == nullptr)
+                            continue;
+                    }
+                    const uint32_t lx = ux - tx * tile_w;
+                    if (lx >= cell->tile->width || ly >= cell->tile->height)
+                        continue;
+                    Rgba16 p{0, 0, 0, 0};
+                    ReadCellPixel(*cell, lx, ly, p);
+                    // The 1/65535 alpha scale is common to every tap and cancels in
+                    // acc/acc_a, so the kernel keeps integer alpha and drops one
+                    // division per tap.
+                    const double weighted = wx * wy * static_cast<double>(p.a);
+                    acc_r += static_cast<double>(p.r) * weighted;
+                    acc_g += static_cast<double>(p.g) * weighted;
+                    acc_b += static_cast<double>(p.b) * weighted;
+                    acc_a += weighted;
+                }
+            }
+            if (acc_a <= 0.0)
+            {
+                out = {0, 0, 0, 0};
+                return true;
+            }
+            out = {Quantize(acc_r / acc_a), Quantize(acc_g / acc_a),
+                Quantize(acc_b / acc_a), Quantize(acc_a / total_w)};
+            return true;
+        }
+
+        bool SampleGrid(const LevelGrid& grid, double sx, double sy, double fw_x,
+            double fw_y, uint32_t filter, Rgba16& out)
+        {
+            const double w = static_cast<double>(grid.width);
+            const double h = static_cast<double>(grid.height);
+            if (!(sx >= 0.0 && sx < w && sy >= 0.0 && sy < h))
+                return false;
+            if (filter == IVP_LOAD_FILTER_NEAREST)
+            {
+                const int64_t ix = static_cast<int64_t>(std::floor(sx));
+                const int64_t iy = static_cast<int64_t>(std::floor(sy));
+                if (!FetchPixel(grid, ix, iy, out))
+                {
+                    out = {0, 0, 0, 0};
+                    return false;
+                }
+                return true;
+            }
+            if (filter == IVP_LOAD_FILTER_AREA &&
+                (fw_x > 1.0 || fw_y > 1.0) &&
+                std::ceil(std::min(fw_x, 64.0)) <= 32.0 &&
+                std::ceil(std::min(fw_y, 64.0)) <= 32.0)
+            {
+                return SampleArea(grid, sx, sy, fw_x, fw_y, out);
+            }
+
+            const double fx = sx - 0.5;
+            const double fy = sy - 0.5;
+            const int64_t x0 = static_cast<int64_t>(std::floor(fx));
+            const int64_t y0 = static_cast<int64_t>(std::floor(fy));
+            const double ax = fx - static_cast<double>(x0);
+            const double ay = fy - static_cast<double>(y0);
+            const auto clamp_x = [&](int64_t x) -> int64_t {
+                return std::max<int64_t>(0, std::min<int64_t>(
+                    static_cast<int64_t>(grid.width) - 1, x));
+            };
+            const auto clamp_y = [&](int64_t y) -> int64_t {
+                return std::max<int64_t>(0, std::min<int64_t>(
+                    static_cast<int64_t>(grid.height) - 1, y));
+            };
+            const int64_t cx0 = clamp_x(x0);
+            const int64_t cx1 = clamp_x(x0 + 1);
+            const int64_t cy0 = clamp_y(y0);
+            const int64_t cy1 = clamp_y(y0 + 1);
+            Rgba16 p00{0, 0, 0, 0};
+            Rgba16 p10{0, 0, 0, 0};
+            Rgba16 p01{0, 0, 0, 0};
+            Rgba16 p11{0, 0, 0, 0};
+            const bool any = FetchRowPair(grid, cx0, cx1, cy0, p00, p10) |
+                FetchRowPair(grid, cx0, cx1, cy1, p01, p11);
+            if (!any)
+                return false;
+            const Rgba16 samples[4] = {p00, p10, p01, p11};
+            const double weights[4] = {
+                (1.0 - ax) * (1.0 - ay), ax * (1.0 - ay),
+                (1.0 - ax) * ay, ax * ay};
+            double sum_r = 0.0;
+            double sum_g = 0.0;
+            double sum_b = 0.0;
+            double sum_a = 0.0;
+            // Same 1/65535 cancellation as the area kernel: weighting by integer
+            // alpha keeps the colour ratio intact and makes the accumulated alpha
+            // already the 0..65535 coverage value.
+            for (size_t i = 0; i < 4; ++i)
+            {
+                const double weighted = weights[i] * static_cast<double>(samples[i].a);
+                sum_r += static_cast<double>(samples[i].r) * weighted;
+                sum_g += static_cast<double>(samples[i].g) * weighted;
+                sum_b += static_cast<double>(samples[i].b) * weighted;
+                sum_a += weighted;
+            }
+            if (sum_a <= 0.0)
+            {
+                out = {0, 0, 0, 0};
+                return true;
+            }
+            out = {Quantize(sum_r / sum_a), Quantize(sum_g / sum_a),
+                Quantize(sum_b / sum_a), Quantize(sum_a)};
             return true;
         }
     } // namespace
@@ -468,179 +899,18 @@ namespace imageloader
             }
         }
 
-        auto FetchLevelPixel = [&](bool blend, int64_t ix, int64_t iy,
-                                   Rgba16& out) -> bool {
-            const LevelInfo& lv = blend ? blend_level_info : level;
-            const auto& map = blend ? blend_tiles : tiles;
-            if (ix < 0 || iy < 0 ||
-                ix >= static_cast<int64_t>(lv.width) ||
-                iy >= static_cast<int64_t>(lv.height))
-                return false;
-            const uint32_t tw = lv.tile_width == 0 ? lv.width : lv.tile_width;
-            const uint32_t th = lv.tile_height == 0 ? lv.height : lv.tile_height;
-            const uint32_t ux = static_cast<uint32_t>(ix);
-            const uint32_t uy = static_cast<uint32_t>(iy);
-            const uint32_t tx = ux / tw;
-            const uint32_t ty = uy / th;
-            auto it = map.find(AlignTileKey(tx, ty));
-            if (it == map.end() || !it->second)
-                return false;
-            return ReadRgba16(*it->second, ux - tx * tw, uy - ty * th, out);
-        };
-
-        auto SampleAt = [&](bool blend, double sx, double sy, double fw_x,
-                            double fw_y, uint32_t filter, Rgba16& out) -> bool {
-            const LevelInfo& lv = blend ? blend_level_info : level;
-            const double w = static_cast<double>(lv.width);
-            const double h = static_cast<double>(lv.height);
-            if (!(sx >= 0.0 && sx < w && sy >= 0.0 && sy < h))
-                return false;
-            if (filter == IVP_LOAD_FILTER_NEAREST)
-            {
-                const int64_t ix = static_cast<int64_t>(std::floor(sx));
-                const int64_t iy = static_cast<int64_t>(std::floor(sy));
-                if (!FetchLevelPixel(blend, ix, iy, out))
-                {
-                    out = {0, 0, 0, 0};
-                    return false;
-                }
-                return true;
-            }
-            if (filter == IVP_LOAD_FILTER_AREA &&
-                (fw_x > 1.0 || fw_y > 1.0) &&
-                std::ceil(std::min(fw_x, 64.0)) <= 32.0 &&
-                std::ceil(std::min(fw_y, 64.0)) <= 32.0)
-            {
-                const double x0 = sx - fw_x * 0.5;
-                const double x1 = sx + fw_x * 0.5;
-                const double y0 = sy - fw_y * 0.5;
-                const double y1 = sy + fw_y * 0.5;
-                const double total_w = (x1 - x0) * (y1 - y0);
-                if (!(total_w > 0.0))
-                    return false;
-                double acc_r = 0.0;
-                double acc_g = 0.0;
-                double acc_b = 0.0;
-                double acc_a = 0.0;
-                const int64_t ix0 = static_cast<int64_t>(std::floor(x0));
-                const int64_t ix1 = static_cast<int64_t>(std::ceil(x1));
-                const int64_t iy0 = static_cast<int64_t>(std::floor(y0));
-                const int64_t iy1 = static_cast<int64_t>(std::ceil(y1));
-                for (int64_t iy = iy0; iy < iy1; ++iy)
-                {
-                    const double wy = std::min(y1, static_cast<double>(iy + 1)) -
-                        std::max(y0, static_cast<double>(iy));
-                    if (wy <= 0.0)
-                        continue;
-                    for (int64_t ix = ix0; ix < ix1; ++ix)
-                    {
-                        const double wx = std::min(x1, static_cast<double>(ix + 1)) -
-                            std::max(x0, static_cast<double>(ix));
-                        if (wx <= 0.0)
-                            continue;
-                        const double weight = wx * wy;
-                        if (ix < 0 || iy < 0 ||
-                            ix >= static_cast<int64_t>(lv.width) ||
-                            iy >= static_cast<int64_t>(lv.height))
-                            continue;
-                        Rgba16 p{0, 0, 0, 0};
-                        if (!FetchLevelPixel(blend, ix, iy, p))
-                            continue;
-                        const double alpha = static_cast<double>(p.a) / 65535.0;
-                        const double weighted = weight * alpha;
-                        acc_r += static_cast<double>(p.r) * weighted;
-                        acc_g += static_cast<double>(p.g) * weighted;
-                        acc_b += static_cast<double>(p.b) * weighted;
-                        acc_a += weighted;
-                    }
-                }
-                if (acc_a <= 0.0)
-                {
-                    out = {0, 0, 0, 0};
-                    return true;
-                }
-                auto finish = [](double sum) -> uint16_t {
-                    const double value = sum;
-                    if (value <= 0.0)
-                        return 0;
-                    if (value >= 65535.0)
-                        return 65535;
-                    return static_cast<uint16_t>(value + 0.5);
-                };
-                const double alpha = acc_a / total_w * 65535.0;
-                out = {finish(acc_r / acc_a), finish(acc_g / acc_a),
-                    finish(acc_b / acc_a), finish(alpha)};
-                return true;
-            }
-
-            const double fx = sx - 0.5;
-            const double fy = sy - 0.5;
-            const int64_t x0 = static_cast<int64_t>(std::floor(fx));
-            const int64_t y0 = static_cast<int64_t>(std::floor(fy));
-            const double ax = fx - static_cast<double>(x0);
-            const double ay = fy - static_cast<double>(y0);
-            const int64_t x1 = x0 + 1;
-            const int64_t y1 = y0 + 1;
-            auto clamp_x = [&](int64_t x) -> int64_t {
-                return std::max<int64_t>(0, std::min<int64_t>(
-                    static_cast<int64_t>(lv.width) - 1, x));
-            };
-            auto clamp_y = [&](int64_t y) -> int64_t {
-                return std::max<int64_t>(0, std::min<int64_t>(
-                    static_cast<int64_t>(lv.height) - 1, y));
-            };
-            const int64_t cx0 = clamp_x(x0);
-            const int64_t cx1 = clamp_x(x1);
-            const int64_t cy0 = clamp_y(y0);
-            const int64_t cy1 = clamp_y(y1);
-            Rgba16 p00{0, 0, 0, 0};
-            Rgba16 p10{0, 0, 0, 0};
-            Rgba16 p01{0, 0, 0, 0};
-            Rgba16 p11{0, 0, 0, 0};
-            const bool any = FetchLevelPixel(blend, cx0, cy0, p00) |
-                FetchLevelPixel(blend, cx1, cy0, p10) |
-                FetchLevelPixel(blend, cx0, cy1, p01) |
-                FetchLevelPixel(blend, cx1, cy1, p11);
-            if (!any)
-                return false;
-            const Rgba16 samples[4] = {p00, p10, p01, p11};
-            const double weights[4] = {
-                (1.0 - ax) * (1.0 - ay), ax * (1.0 - ay),
-                (1.0 - ax) * ay, ax * ay};
-            double sum_r = 0.0;
-            double sum_g = 0.0;
-            double sum_b = 0.0;
-            double sum_a = 0.0;
-            for (size_t i = 0; i < 4; ++i)
-            {
-                const double alpha = static_cast<double>(samples[i].a) /
-                    65535.0;
-                const double weighted = weights[i] * alpha;
-                sum_r += static_cast<double>(samples[i].r) * weighted;
-                sum_g += static_cast<double>(samples[i].g) * weighted;
-                sum_b += static_cast<double>(samples[i].b) * weighted;
-                sum_a += weighted;
-            }
-            if (sum_a <= 0.0)
-            {
-                out = {0, 0, 0, 0};
-                return true;
-            }
-            auto finish = [](double value) -> uint16_t {
-                if (value <= 0.0)
-                    return 0;
-                if (value >= 65535.0)
-                    return 65535;
-                return static_cast<uint16_t>(value + 0.5);
-            };
-            out = {finish(sum_r / sum_a), finish(sum_g / sum_a),
-                finish(sum_b / sum_a), finish(sum_a * 65535.0)};
-            return true;
-        };
+        LevelGrid coarse_grid;
+        BuildGrid(level, tiles, coarse_grid);
+        LevelGrid fine_grid;
+        if (has_blend)
+            BuildGrid(blend_level_info, blend_tiles, fine_grid);
 
         const double d_out_w = static_cast<double>(plan.out_width);
         const double d_out_h = static_cast<double>(plan.out_height);
         const bool output_has_alpha = FormatHasAlpha(plan.format);
+        // RGBA8 is the common display format; keeping it out of the dispatched
+        // writer removes a call plus two switches from every output pixel.
+        const bool rgba8_output = plan.format == IVP_FORMAT_RGBA8;
         const double fw_x = plan.footprint_x;
         const double fw_y = plan.footprint_y;
         const bool rotated_view = plan.rotation == 90 || plan.rotation == 270;
@@ -711,15 +981,15 @@ namespace imageloader
                 const double sx = plan.lx0 + u0 * plan.lw;
                 const double sy = plan.ly0 + v0 * plan.lh;
                 Rgba16 pixel{0, 0, 0, 0};
-                if (!SampleAt(false, sx, sy, fw_x, fw_y, plan.effective_filter,
-                        pixel))
+                if (!SampleGrid(coarse_grid, sx, sy, fw_x, fw_y,
+                        plan.effective_filter, pixel))
                     pixel = {0, 0, 0, 0};
                 if (has_blend)
                 {
                     const double bx = plan.bx0 + u0 * plan.bw;
                     const double by = plan.by0 + v0 * plan.bh;
                     Rgba16 fine{0, 0, 0, 0};
-                    if (SampleAt(true, bx, by, bfw_x, bfw_y,
+                    if (SampleGrid(fine_grid, bx, by, bfw_x, bfw_y,
                             plan.effective_filter, fine))
                     {
                         pixel = blend_levels(pixel, coarse_weight, fine,
@@ -734,7 +1004,18 @@ namespace imageloader
                     pixel.b = static_cast<uint16_t>(pixel.b * alpha + 0.5);
                     pixel.a = 65535;
                 }
-                WriteRgba16(plan.format, row, dx, pixel);
+                if (rgba8_output)
+                {
+                    uint8_t* dst = row + static_cast<size_t>(dx) * 4;
+                    dst[0] = static_cast<uint8_t>(pixel.r >> 8);
+                    dst[1] = static_cast<uint8_t>(pixel.g >> 8);
+                    dst[2] = static_cast<uint8_t>(pixel.b >> 8);
+                    dst[3] = static_cast<uint8_t>(pixel.a >> 8);
+                }
+                else
+                {
+                    WriteRgba16(plan.format, row, dx, pixel);
+                }
             }
         }
 

@@ -177,6 +177,7 @@ git -C imageloader diff --stat
 - 新增/修改解码与视口逻辑要有对应测试或基准：32K×32K 随机视口与 `READ_TILE` 对齐参考解码；4K 视口仅含目标尺寸像素；边缘/越界/旋转正确；硬件/CPU 容差一致；强制硬件失败可回退；内存/显存不超预算。
 - 视口性能用 `-DIMAGELOADER_BUILD_BENCH=ON` 产出的 `imageloader_bench` 量（`--size` 可缩小，默认 32K 会写约 3.2 GiB 临时文件）：它流式生成合成 tiled BigTIFF，报首屏/p50/p95、命中率、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。它不是 CTest 用例，变更采样热路径时应先跑基准再提交数据。
 - 内存预算来自宿主，不在本仓库写死：`OPEN` 的 `IvpLoadOpenRequest` 与 `IVP_LOAD_SET_BUDGET` 都落到 `Source::SetCpuBudget`（下限 `kMinCacheBytes` 32 MiB），预取队列一律按 `预算/4` 派生。改预算相关逻辑时不要恢复常量限流，也不要让 `INFO` 报的不是真实生效值；`imageloader_bench --budget MiB` 可直接验证端到端封顶。
+- 采样热路径（`view_renderer.cpp`）依赖三个不变量，改它之前先跑 `imageloader_bench` 留基线：每层瓦片先摊成 `LevelGrid` 稀疏网格，循环里不要再回到 `unordered_map` 查表；抽头区间要预先夹紧，只有首末行/列算部分覆盖；面积/双线性都用整数 alpha 加权（`1/65535` 在 `acc/acc_a` 里约掉），别把逐抽头除法加回来。`decode_test` 的 "sample reference" 两组用例钉住了这些算术，改动后若失败说明是算术变了而不是性能变了。
 - 第三方库启用后补齐 LICENSE/专利说明；HEVC 依赖在 v0.4 前完成许可确认。
 - 许可门禁策略尚未拍板；落地前不要照抄 imagegl-plugin 的 licchk 流程。
 

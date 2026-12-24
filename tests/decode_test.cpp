@@ -1847,6 +1847,68 @@ int main()
     }
 
     {
+        // Pins the sampler arithmetic to values computed by hand, so the tiled
+        // grid and the 1/65535 cancellation in the kernels cannot drift silently.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_sample_reference.tif").string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, path, MakeTiledTiff(), h, inst),
+            "sample reference open succeeds");
+        IvpLoadViewRequest rv{};
+        rv.struct_size = sizeof(rv);
+        rv.handle = h;
+        rv.format = IVP_FORMAT_RGBA8;
+        rv.quality = IVP_LOAD_QUALITY_NORMAL;
+        rv.preferred_backend = IVP_LOAD_BACKEND_AUTO;
+
+        std::vector<uint8_t> pixels;
+        IvpLoadViewInfo meta{};
+        // 4x4 -> 1x1 AREA averages the whole image, so the taps span all four
+        // tiles: R = mean(10 + 20x) = 40, G = mean(20 + 20y) = 50, B = 30.
+        rv.dst_width = 1;
+        rv.dst_height = 1;
+        rv.src_width = 4.0;
+        rv.src_height = 4.0;
+        rv.filter = IVP_LOAD_FILTER_AREA;
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "AREA full-image average succeeds");
+        Check(std::abs(static_cast<int>(pixels[0]) - 40) <= 1 &&
+                std::abs(static_cast<int>(pixels[1]) - 50) <= 1 &&
+                std::abs(static_cast<int>(pixels[2]) - 30) <= 1 &&
+                pixels[3] == 255,
+            "AREA full-image average matches the per-tile mean");
+
+        // 1:1 bilinear lands exactly on source pixel centres, so every channel
+        // must round-trip the tiled fixture values, including the tiles that
+        // straddle a tile boundary.
+        rv.dst_width = 4;
+        rv.dst_height = 4;
+        rv.filter = IVP_LOAD_FILTER_BILINEAR;
+        Check(view(rv, pixels, meta) == IVP_STATUS_OK,
+            "bilinear 1:1 view succeeds");
+        bool identity = true;
+        for (uint32_t y = 0; y < 4; ++y)
+        {
+            for (uint32_t x = 0; x < 4; ++x)
+            {
+                const size_t at = (static_cast<size_t>(y) * 4 + x) * 4;
+                identity = identity &&
+                    std::abs(static_cast<int>(pixels[at]) -
+                        (10 + static_cast<int>(x) * 20)) <= 1 &&
+                    std::abs(static_cast<int>(pixels[at + 1]) -
+                        (20 + static_cast<int>(y) * 20)) <= 1 &&
+                    std::abs(static_cast<int>(pixels[at + 2]) - 30) <= 1 &&
+                    pixels[at + 3] == 255;
+            }
+        }
+        Check(identity, "bilinear 1:1 view reproduces the tiled fixture");
+
+        CloseHandle(session, h);
+        std::filesystem::remove(path);
+    }
+
+    {
         const std::string path = (std::filesystem::temp_directory_path() /
             "imageloader_prefetch_cache.tif").string();
         uint32_t h = 0;
