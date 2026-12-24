@@ -717,7 +717,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 
 ## 18. 实现现状与后续修改计划
 
-> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）已在工作区落地，尚未提交。
+> 核对基线：`d458eac`（v0.1 CPU 路径）；`cmake --build build --config Release` + `ctest -C Release` 2/2 通过。本节记录「代码现在是什么样」与「下一步改什么」，与第 17 节的文件规划互补：本节按差距排序，完成后回写到上方分期表。P0-1（线程池 + 异步预取 + 视口并行）、P0-2（`view_id` 代次丢弃）与 P0-5（畸形输入收紧）已在工作区落地，尚未提交。
 
 ### 18.1 已落地（对照第 17 节）
 
@@ -729,7 +729,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | 单块格式 | `src/format_single.cpp`、`src/decoder_stb.cpp` | JPEG/PNG 头解析（PNG `tRNS` 报 alpha），像素解码延迟到 `READ_TILE`/`READ_VIEW` |
 | 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据 |
 | 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
-| 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码 |
+| 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码；`view_id` 代次（单调递增）落地：过期视口丢块并报 `PARTIAL`，排队中的预取随新代次提前结束 |
 | 测试与流水线 | `tests/contract_test.cpp`、`tests/decode_test.cpp`、`scripts/build_windows.cmd`、`.github/workflows/ci.yml` | 契约一致性与 TIFF/PNG/JPEG/视口 fixture；三平台编译 + 原生平台跑测试 |
 
 ### 18.2 差距与优先级
@@ -739,10 +739,10 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | 编号 | 差距 | 依据 | 落点 |
 | --- | --- | --- | --- |
 | P0-1 ✅ | `PREFETCH` 在 `invoke` 线程同步解码；`Source::GetTile` 持锁解码，瓦片不可并行 | §8.5、§10 | 已完成：`src/thread_pool.*`（`Post`/`RunParallel`，worker 内调用退化为内联，避免自死锁）；`source.*` 去掉粗粒度锁，`format_tiff` 只锁索引、`decoder_stb` 只锁 stb 全局失败原因；`Prefetch` 投递队列并返回 `deferred`，`JobTracker` 让 `CLOSE` 等预取 job 释放文件后再返回 |
-| P0-2 | `view_id` 未参与调度：无代次比较、无过期工作丢弃与请求合并 | §5、§8.5 | `loader_session.*` 记当前代次；`view_renderer` 只处理最新代次 |
+| P0-2 ✅ | `view_id` 未参与调度：无代次比较、无过期工作丢弃与请求合并 | §5、§8.5 | 已完成：`loader_session.*` 的 `ViewGeneration`（`Begin` 单调、`IsCurrent(0)` 恒真）记录宿主手势；`view_renderer` 在 `decode_one` 与采样循环里检查 `superseded`，丢掉的瓦片计入 `tiles_missing` 并置 `IVP_LOAD_INFO_PARTIAL`；`PREFETCH` job 带排队时的代次，新代次到来即提前结束 |
 | P0-3 | 相邻层混合（`IVP_LOAD_INFO_LOD_BLEND`）与渐进细化未实现 | §8.2、§8.5 | `view_renderer.*` 双层采样 + 滞回选层 |
 | P0-4 | 缺大图验收与基准：无 32K×32K 生成器、无首屏/命中帧/传输量度量 | §14、§16 | 新增 `tests/bench_view.cpp` + `imageloader_bench` target（合成 tiled BigTIFF，不落盘或写临时文件） |
-| P0-5 | 畸形输入覆盖不足：SubIFD 环、`tiles_x*tiles_y` 上限、64 位偏移溢出、声明尺寸不一致 | §12 | `tests/decode_test.cpp` 增补用例；`format_tiff.cpp` 校验收紧 |
+| P0-5 ✅ | 畸形输入覆盖不足：SubIFD 环、`tiles_x*tiles_y` 上限、64 位偏移溢出、声明尺寸不一致 | §12 | 已完成：`file_reader` 的 `ReadVector` 先校验区间再 `resize`（谎报字节数不再先分配再失败）；`format_tiff` 对 `tiles_x*tiles_y*planes` 施加 `kMaxIndexEntries` 上限；测试新增 IFD 环、SubIFD 环 / 越界、4G×4G 声明尺寸、越界瓦片偏移、谎报瓦片字节数五类 fixture |
 | P0-6 | CPU 缓存预算写死 512 MiB、GPU 预算恒 0，宿主无法下发 | §9、§15.4 | 先做运行期上限保护；预算字段需在 SDK 契约追加后接入（不要在本仓库自造） |
 
 **P1（v0.2 硬件与并行）**

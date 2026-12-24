@@ -289,6 +289,13 @@ namespace
         bool tiled = true;
         bool omit_counts = false;
         bool big_endian = false;
+        // Malformed-input knobs: they write header values that no real encoder
+        // would produce so the parser guards can be exercised.
+        bool next_ifd_self = false;
+        uint32_t sub_ifd_self = 0;
+        std::vector<uint32_t> sub_ifd_offsets;
+        bool far_offsets = false;
+        uint32_t forced_count = 0;
         std::vector<uint8_t> jpeg_tables;
         std::vector<uint8_t> color_map;
         std::vector<std::vector<uint8_t>> blocks;
@@ -389,6 +396,19 @@ namespace
             counts.push_back(static_cast<uint32_t>(block.size()));
             data.insert(data.end(), block.begin(), block.end());
         }
+        if (spec.far_offsets)
+        {
+            for (uint32_t& v : offsets)
+                v = 0xFFFFFF00u;
+        }
+        if (spec.forced_count != 0)
+        {
+            for (uint32_t& v : counts)
+                v = spec.forced_count;
+        }
+        // The directory starts right after the block payload, which is known
+        // before the tags are laid out; SubIFD self-references need it.
+        const uint32_t ifd_offset = static_cast<uint32_t>(8 + data.size());
         std::vector<uint8_t> off_bytes;
         std::vector<uint8_t> count_bytes;
         for (uint32_t v : offsets)
@@ -420,10 +440,24 @@ namespace
                     block_count == 1 ? std::vector<uint8_t>{} : count_bytes});
             }
         }
+        if (spec.sub_ifd_self != 0 || !spec.sub_ifd_offsets.empty())
+        {
+            std::vector<uint32_t> values = spec.sub_ifd_offsets;
+            for (uint32_t i = 0; i < spec.sub_ifd_self; ++i)
+                values.push_back(ifd_offset);
+            std::vector<uint8_t> ext;
+            for (uint32_t v : values)
+                put32(ext, v);
+            // A single LONG fits the 4-byte value field, so it must stay inline;
+            // the parser only follows a pointer when the count exceeds it.
+            const bool inline_value = values.size() == 1;
+            tags.push_back(TagDef{330, 4, static_cast<uint32_t>(values.size()),
+                inline_value ? values[0] : 0,
+                inline_value ? std::vector<uint8_t>{} : ext});
+        }
         std::sort(tags.begin(), tags.end(),
             [](const TagDef& a, const TagDef& b) { return a.tag < b.tag; });
 
-        const uint32_t ifd_offset = static_cast<uint32_t>(8 + data.size());
         const uint32_t ifd_size = 2 +
             static_cast<uint32_t>(tags.size()) * 12u + 4u;
         uint32_t aux_cursor = ifd_offset + ifd_size;
@@ -459,7 +493,7 @@ namespace
                 put32(out, t.value);
             }
         }
-        put32(out, 0);
+        put32(out, spec.next_ifd_self ? ifd_offset : 0u);
         out.insert(out.end(), aux.begin(), aux.end());
         return out;
     }
@@ -707,6 +741,82 @@ namespace
                 raw[2] = 30;
                 spec.blocks.push_back(std::move(raw));
             }
+        return BuildClassicTiff(spec);
+    }
+
+    // Directory chain loops back to itself: the parser must stop at the first
+    // repeat instead of walking forever.
+    std::vector<uint8_t> MakeIfdCycleTiff()
+    {
+        TiffSpec spec;
+        spec.width = 2;
+        spec.height = 2;
+        spec.tile_width = 2;
+        spec.tile_height = 2;
+        spec.next_ifd_self = true;
+        spec.blocks.push_back(std::vector<uint8_t>(12, 7));
+        return BuildClassicTiff(spec);
+    }
+
+    // SubIFD pointing at the directory that owns it: same guard, different tag.
+    std::vector<uint8_t> MakeSubIfdCycleTiff()
+    {
+        TiffSpec spec;
+        spec.width = 2;
+        spec.height = 2;
+        spec.tile_width = 2;
+        spec.tile_height = 2;
+        spec.sub_ifd_self = 3;
+        spec.blocks.push_back(std::vector<uint8_t>(12, 7));
+        return BuildClassicTiff(spec);
+    }
+
+    // SubIFD pointing past the end of the file makes the whole index
+    // untrustworthy, so OPEN has to fail rather than silently drop the level.
+    std::vector<uint8_t> MakeSubIfdPastEofTiff()
+    {
+        TiffSpec spec;
+        spec.width = 2;
+        spec.height = 2;
+        spec.tile_width = 2;
+        spec.tile_height = 2;
+        spec.sub_ifd_offsets = {0xFFFFFFF0u};
+        spec.blocks.push_back(std::vector<uint8_t>(12, 7));
+        return BuildClassicTiff(spec);
+    }
+
+    // Declared 4G x 4G with 1x1 tiles: the grid is rejected before any table is
+    // indexed.
+    std::vector<uint8_t> MakeHugeGridTiff()
+    {
+        TiffSpec spec;
+        spec.width = 0xFFFFFFFFu;
+        spec.height = 0xFFFFFFFFu;
+        spec.tile_width = 1;
+        spec.tile_height = 1;
+        spec.blocks.push_back(std::vector<uint8_t>(3, 0));
+        return BuildClassicTiff(spec);
+    }
+
+    // Tile offsets point past the end of the file.
+    std::vector<uint8_t> MakeFarTileOffsetTiff()
+    {
+        TiffSpec spec;
+        spec.width = 4;
+        spec.height = 4;
+        spec.far_offsets = true;
+        spec.blocks = RawRgbTiles();
+        return BuildClassicTiff(spec);
+    }
+
+    // Tile byte counts claim 3.75 GiB each.
+    std::vector<uint8_t> MakeLyingTileCountTiff()
+    {
+        TiffSpec spec;
+        spec.width = 4;
+        spec.height = 4;
+        spec.forced_count = 0xF0000000u;
+        spec.blocks = RawRgbTiles();
         return BuildClassicTiff(spec);
     }
 
@@ -1975,14 +2085,14 @@ int main()
         {
             imageloader::ThreadPool single_pool(1);
             Check(imageloader::RenderView(*source, plan, &single_pool,
-                    single_pixels, single_meta, no_cancel, error) ==
+                    single_pixels, single_meta, no_cancel, no_cancel, error) ==
                     IVP_STATUS_OK,
                 "single-worker view renders");
         }
         {
             imageloader::ThreadPool worker_pool(4);
             Check(imageloader::RenderView(*source, plan, &worker_pool,
-                    pooled_pixels, pooled_meta, no_cancel, error) ==
+                    pooled_pixels, pooled_meta, no_cancel, no_cancel, error) ==
                     IVP_STATUS_OK,
                 "pooled view renders");
         }
@@ -1994,6 +2104,143 @@ int main()
         source.reset();
         std::error_code remove_error;
         std::filesystem::remove(path, remove_error);
+    }
+
+    {
+        // view_id is the host gesture generation: work queued for an older
+        // gesture is dropped and the frame reports PARTIAL, so a pan/zoom burst
+        // cannot starve the view the user is actually looking at.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_view_generation.tif").string();
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, path, MakeRectTiff(), h, inst),
+            "view generation TIFF open succeeds");
+        auto render = [&session, h](uint64_t view_id,
+                          std::vector<uint8_t>& pixels, IvpLoadViewInfo& meta) {
+            IvpLoadViewRequest rv{};
+            rv.struct_size = sizeof(rv);
+            rv.handle = h;
+            rv.view_id = view_id;
+            rv.src_width = 4.0;
+            rv.src_height = 2.0;
+            rv.dst_width = 4;
+            rv.dst_height = 2;
+            rv.format = IVP_FORMAT_RGBA8;
+            rv.filter = IVP_LOAD_FILTER_NEAREST;
+            rv.quality = IVP_LOAD_QUALITY_NORMAL;
+            rv.flags = IVP_LOAD_VIEW_NO_CACHE;
+            pixels.assign(4 * 2 * 4, 0);
+            meta = IvpLoadViewInfo{};
+            IvpBuffer vb[2] = {};
+            vb[0].desc.struct_size = sizeof(IvpBufferDesc);
+            vb[0].desc.role = IVP_ROLE_OUTPUT;
+            vb[0].desc.size = pixels.size();
+            vb[0].data = pixels.data();
+            vb[1].desc.struct_size = sizeof(IvpBufferDesc);
+            vb[1].desc.role = IVP_ROLE_OUTPUT;
+            vb[1].desc.size = sizeof(meta);
+            vb[1].data = &meta;
+            IvpConfigBlob cfg{};
+            cfg.kind = IVP_LOAD_CONFIG_READ_VIEW;
+            cfg.size = sizeof(rv);
+            cfg.data = &rv;
+            IvpInvokeRequest req{};
+            req.struct_size = sizeof(req);
+            req.request_id = 5100;
+            req.opcode = IVP_LOAD_READ_VIEW;
+            req.config = cfg;
+            req.buffer_count = 2;
+            req.buffers = vb;
+            IvpInvokeResponse resp{};
+            resp.struct_size = sizeof(resp);
+            resp.buffer_count = 2;
+            resp.buffers = vb;
+            return session.Dispatch(req, resp);
+        };
+
+        std::vector<uint8_t> pixels;
+        IvpLoadViewInfo meta{};
+        Check(render(2, pixels, meta) == IVP_STATUS_OK &&
+                (meta.flags & IVP_LOAD_INFO_PARTIAL) == 0 &&
+                meta.tiles_decoded == 2,
+            "newest view_id renders the whole frame");
+        Check(render(1, pixels, meta) == IVP_STATUS_OK &&
+                (meta.flags & IVP_LOAD_INFO_PARTIAL) != 0 &&
+                meta.tiles_decoded == 0 && meta.tiles_missing == 2,
+            "stale view_id drops its tiles and reports PARTIAL");
+        Check(std::all_of(pixels.begin(), pixels.end(),
+                  [](uint8_t v) { return v == 0; }),
+            "stale view leaves the output untouched");
+        Check(render(0, pixels, meta) == IVP_STATUS_OK &&
+                (meta.flags & IVP_LOAD_INFO_PARTIAL) == 0 &&
+                meta.tiles_decoded == 2,
+            "view_id 0 is always current");
+        CloseHandle(session, h);
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+    }
+
+    {
+        // Malformed directories must stay bounded: cycles stop at the first
+        // repeat, impossible grids and lying tables are rejected instead of being
+        // indexed, and payloads outside the file fail the read.
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        const auto temp = [](const char* name) {
+            return (std::filesystem::temp_directory_path() / name).string();
+        };
+        std::vector<uint8_t> pixels;
+        IvpBufferDesc desc{};
+        std::string error;
+        std::string path;
+
+        path = temp("imageloader_ifd_cycle.tif");
+        Check(OpenTempFile(session, path, MakeIfdCycleTiff(), h, inst),
+            "IFD chain cycle still opens");
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_RGB8, pixels, desc,
+                  error) == IVP_STATUS_OK && pixels[0] == 7,
+            "IFD cycle yields one usable level");
+        CloseHandle(session, h);
+        std::filesystem::remove(path);
+
+        path = temp("imageloader_subifd_cycle.tif");
+        Check(OpenTempFile(session, path, MakeSubIfdCycleTiff(), h, inst),
+            "SubIFD cycle still opens");
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_RGB8, pixels, desc,
+                  error) == IVP_STATUS_OK,
+            "SubIFD cycle does not duplicate the level");
+        CloseHandle(session, h);
+        std::filesystem::remove(path);
+
+        path = temp("imageloader_subifd_past_eof.tif");
+        Check(!OpenTempFile(session, path, MakeSubIfdPastEofTiff(), h, inst),
+            "SubIFD past EOF is rejected");
+        std::filesystem::remove(path);
+
+        path = temp("imageloader_huge_grid.tif");
+        Check(!OpenTempFile(session, path, MakeHugeGridTiff(), h, inst),
+            "impossible tile grid is rejected");
+        std::filesystem::remove(path);
+
+        path = temp("imageloader_far_tile.tif");
+        Check(OpenTempFile(session, path, MakeFarTileOffsetTiff(), h, inst),
+            "far tile offsets still open (offsets are read lazily)");
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_RGB8, pixels, desc,
+                  error) == IVP_STATUS_IO_ERROR &&
+                error.find("past end of source file") != std::string::npos,
+            "tile offset past EOF fails the read");
+        CloseHandle(session, h);
+        std::filesystem::remove(path);
+
+        path = temp("imageloader_lying_count.tif");
+        Check(OpenTempFile(session, path, MakeLyingTileCountTiff(), h, inst),
+            "lying tile byte counts still open");
+        Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_RGB8, pixels, desc,
+                  error) == IVP_STATUS_OUT_OF_MEMORY,
+            "tile byte count past the payload limit is refused");
+        CloseHandle(session, h);
+        std::filesystem::remove(path);
     }
 
     {

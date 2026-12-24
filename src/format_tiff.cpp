@@ -501,6 +501,14 @@ namespace imageloader
             }
             const uint64_t planes = level.planar == 2 ? level.samples : 1u;
             const uint64_t blocks = tiles_x * tiles_y * planes;
+            // Both the offset and byte-count tables are read with this bound, so
+            // reject a grid that can never be indexed instead of reporting the
+            // table as truncated later.
+            if (blocks > kMaxIndexEntries)
+            {
+                error = "TIFF tile grid is too large";
+                return false;
+            }
             if (level.offsets_entry.count < blocks)
             {
                 error = "TIFF tile offset table is truncated";

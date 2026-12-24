@@ -262,6 +262,30 @@ namespace imageloader
 
     Session::Session() : pool_(std::make_shared<ThreadPool>()) {}
 
+    void ViewGeneration::Begin(uint64_t viewId)
+    {
+        if (viewId == 0)
+            return;
+        uint64_t current = current_.load(std::memory_order_relaxed);
+        while (viewId > current &&
+            !current_.compare_exchange_weak(current, viewId,
+                std::memory_order_relaxed))
+        {
+        }
+    }
+
+    uint64_t ViewGeneration::Current() const
+    {
+        return current_.load(std::memory_order_relaxed);
+    }
+
+    bool ViewGeneration::IsCurrent(uint64_t viewId) const
+    {
+        if (viewId == 0)
+            return true;
+        return current_.load(std::memory_order_relaxed) <= viewId;
+    }
+
     void JobTracker::Begin(uint32_t handle)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -700,6 +724,11 @@ namespace imageloader
         if (cancel_state->IsCancelled(request.request_id))
             return Fail(response, IVP_STATUS_CANCELLED, "request cancelled");
 
+        // Hints belong to the gesture that asked for them: once a newer view_id
+        // arrives the remaining tiles are wasted work.
+        const std::shared_ptr<ViewGeneration> generation = generation_;
+        const uint64_t queued_generation = generation->Current();
+
         // Queue only the prefix that still fits the in-flight budget; the rest is
         // dropped because PREFETCH is a hint and must not fail a viewer.
         const std::shared_ptr<std::atomic<uint64_t>> pending = prefetch_pending_bytes_;
@@ -737,9 +766,14 @@ namespace imageloader
         pending->fetch_add(queued_bytes);
         const bool posted = pool_->Post(
             [source, items = std::move(queued), request_id, handle, cancel_state,
-                pending, jobs, queued_bytes]() mutable {
-                const auto is_cancelled = [&cancel_state, request_id]() {
-                    return cancel_state->IsCancelled(request_id);
+                generation, queued_generation, pending, jobs,
+                queued_bytes]() mutable {
+                const auto is_cancelled = [&cancel_state, &generation, request_id,
+                                              queued_generation]() {
+                    if (cancel_state->IsCancelled(request_id))
+                        return true;
+                    return queued_generation != 0 &&
+                        !generation->IsCurrent(queued_generation);
                 };
                 std::string job_error;
                 for (const IvpLoadPrefetchItem& item : items)
@@ -809,6 +843,10 @@ namespace imageloader
             view_req.preferred_backend > IVP_LOAD_BACKEND_CPU)
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "invalid READ_VIEW reserved/backend field");
+        const uint64_t view_id = view_req.view_id;
+        // Record the gesture before any tile work so an older request still
+        // rendering elsewhere in the pool stops early.
+        generation_->Begin(view_id);
         std::shared_ptr<Source> source = FindSource(view_req.handle);
         if (!source)
             return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
@@ -881,7 +919,12 @@ namespace imageloader
         const auto cancelled = [this, &request]() {
             return IsCancelled(request.request_id);
         };
-        st = RenderView(*source, plan, pool_.get(), pixels, meta, cancelled, error);
+        const std::shared_ptr<ViewGeneration> generation = generation_;
+        const auto superseded = [generation, view_id]() {
+            return !generation->IsCurrent(view_id);
+        };
+        st = RenderView(*source, plan, pool_.get(), pixels, meta, cancelled,
+            superseded, error);
         if (st != IVP_STATUS_OK)
         {
             if (meta.struct_size == 0)

@@ -99,6 +99,14 @@ namespace imageloader
             error = "read size does not fit address space";
             return false;
         }
+        // Validate the range before resizing: a malformed container can declare a
+        // byte count far past the end of the file, and allocating for it first
+        // would turn a bad tag into a multi-gigabyte bump.
+        if (offset > size_ || bytes > size_ - offset)
+        {
+            error = "read past end of source file";
+            return false;
+        }
         out.resize(static_cast<size_t>(bytes));
         if (bytes == 0)
             return true;

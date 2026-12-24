@@ -46,9 +46,14 @@ namespace imageloader
     // `pool` may be null (tests, no-GPU builds): tile misses are then decoded
     // inline. With a pool the misses fan out and the sampling pass stays on the
     // calling thread, so the returned pixels are independent of the worker count.
+    //
+    // `superseded` reports that a newer host gesture replaced this view: pending
+    // tiles are dropped and the frame comes back as `IVP_LOAD_INFO_PARTIAL`
+    // instead of holding the pool for a result nobody will show.
     IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
         std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
-        const std::function<bool()>& cancelled, std::string& error);
+        const std::function<bool()>& cancelled,
+        const std::function<bool()>& superseded, std::string& error);
 } // namespace imageloader
 
 #endif // IMAGELOADER_VIEW_RENDERER_H

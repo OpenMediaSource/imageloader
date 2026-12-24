@@ -46,6 +46,21 @@ namespace imageloader
         std::unordered_map<uint32_t, uint32_t> pending_;
     };
 
+    // Host gesture generation (`IvpLoadViewRequest::view_id`). Tiles decoded for
+    // an older gesture are worthless once a newer one lands, so the renderer and
+    // the queued hints give up on them instead of competing for the pool. `Begin`
+    // is monotonic: a late request carrying an older id never rolls it back.
+    struct ViewGeneration
+    {
+        void Begin(uint64_t viewId);
+        uint64_t Current() const;
+        // `viewId == 0` means "unspecified" and is always current.
+        bool IsCurrent(uint64_t viewId) const;
+
+    private:
+        std::atomic<uint64_t> current_{0};
+    };
+
     class Session
     {
     public:
@@ -91,6 +106,8 @@ namespace imageloader
         std::shared_ptr<std::atomic<uint64_t>> prefetch_pending_bytes_ =
             std::make_shared<std::atomic<uint64_t>>(0);
         std::shared_ptr<JobTracker> jobs_ = std::make_shared<JobTracker>();
+        std::shared_ptr<ViewGeneration> generation_ =
+            std::make_shared<ViewGeneration>();
         // Declared last so it is destroyed first and joins the workers before
         // the rest of the session state goes away.
         std::shared_ptr<ThreadPool> pool_;

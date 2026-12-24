@@ -293,7 +293,8 @@ namespace imageloader
 
     IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
         std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
-        const std::function<bool()>& cancelled, std::string& error)
+        const std::function<bool()>& cancelled,
+        const std::function<bool()>& superseded, std::string& error)
     {
         const auto start = std::chrono::steady_clock::now();
         const uint32_t bpp = FormatBytesPerPixel(plan.format);
@@ -337,6 +338,7 @@ namespace imageloader
                 uint32_t tx = 0;
                 uint32_t ty = 0;
                 bool hit = false;
+                bool superseded = false;
                 uint64_t bytes = 0;
                 IvpStatus status = IVP_STATUS_OK;
                 std::shared_ptr<const DecodedTile> tile;
@@ -359,12 +361,18 @@ namespace imageloader
             // Every worker owns exactly one slot, so decoding needs no lock; the
             // aggregation below runs back on the calling thread and keeps the
             // result independent of the worker count and finish order.
-            auto decode_one = [&slots, &source, &plan, &cancelled](uint32_t index) {
+            auto decode_one = [&slots, &source, &plan, &cancelled,
+                                  &superseded](uint32_t index) {
                 TileSlot& slot = slots[index];
                 if (cancelled && cancelled())
                 {
                     slot.status = IVP_STATUS_CANCELLED;
                     slot.error = "request cancelled";
+                    return;
+                }
+                if (superseded && superseded())
+                {
+                    slot.superseded = true;
                     return;
                 }
                 slot.status = source.GetTile(plan.level, slot.tx, slot.ty,
@@ -382,6 +390,14 @@ namespace imageloader
 
             for (TileSlot& slot : slots)
             {
+                if (slot.superseded)
+                {
+                    // Counted as missing so the caller sees PARTIAL rather than
+                    // a silently complete-looking frame.
+                    ++missing;
+                    partial = true;
+                    continue;
+                }
                 if (slot.status == IVP_STATUS_CANCELLED)
                 {
                     error = slot.error;
@@ -580,10 +596,20 @@ namespace imageloader
 
         for (uint32_t dy = 0; dy < plan.out_height; ++dy)
         {
-            if ((dy & 63u) == 0 && cancelled && cancelled())
+            if ((dy & 63u) == 0)
             {
-                error = "request cancelled";
-                return IVP_STATUS_CANCELLED;
+                if (cancelled && cancelled())
+                {
+                    error = "request cancelled";
+                    return IVP_STATUS_CANCELLED;
+                }
+                if (superseded && superseded())
+                {
+                    // The rest of this frame would never be displayed; hand back
+                    // what has been sampled so far and say it is incomplete.
+                    partial = true;
+                    break;
+                }
             }
             uint8_t* row = pixels.data() + static_cast<size_t>(dy) *
                 plan.out_width * bpp;
