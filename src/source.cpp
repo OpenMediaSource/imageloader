@@ -21,14 +21,17 @@ namespace imageloader
     } // namespace
 
     Source::Source(std::unique_ptr<FormatAdapter> adapter, uint32_t container,
-        uint32_t source_flags)
+        uint32_t source_flags, uint64_t cpu_budget_bytes)
         : adapter_(std::move(adapter)), container_(container),
-          source_flags_(source_flags), cache_(kDefaultCacheBytes)
+          source_flags_(source_flags),
+          cache_(static_cast<size_t>(std::max<uint64_t>(
+              kMinCacheBytes, cpu_budget_bytes)))
     {
     }
 
     IvpStatus Source::Open(const std::string& utf8_path,
-        std::shared_ptr<Source>& out, std::string& error)
+        uint64_t cpu_budget_bytes, std::shared_ptr<Source>& out,
+        std::string& error)
     {
         uint64_t file_size = 0;
         std::unique_ptr<FileReader> reader;
@@ -127,7 +130,8 @@ namespace imageloader
             return IVP_STATUS_PLUGIN_ERROR;
         }
         const uint32_t flags = adapter->SourceFlags();
-        out = std::make_shared<Source>(std::move(adapter), container, flags);
+        out = std::make_shared<Source>(std::move(adapter), container, flags,
+            cpu_budget_bytes);
         return IVP_STATUS_OK;
     }
 
@@ -186,6 +190,17 @@ namespace imageloader
             return IVP_STATUS_CANCELLED;
         }
         bytes_read = tile->source_bytes;
+        {
+            // Peak accounting for INFO: a decode holds the compressed block and
+            // the decoded pixels at the same time.
+            const uint64_t touched = tile->source_bytes + tile->pixels.size();
+            uint64_t seen = peak_decode_bytes_.load(std::memory_order_relaxed);
+            while (touched > seen &&
+                !peak_decode_bytes_.compare_exchange_weak(seen, touched,
+                    std::memory_order_relaxed))
+            {
+            }
+        }
         cache_.Put(key, tile, !no_cache);
         out = std::move(tile);
         return IVP_STATUS_OK;
@@ -201,7 +216,15 @@ namespace imageloader
         s.last_view_us = last_view_us_.load();
         s.cache_bytes = cache_.UsedBytes();
         s.cache_budget_bytes = cache_.BudgetBytes();
+        s.cpu_peak_bytes = static_cast<uint64_t>(cache_.PeakBytes()) +
+            peak_decode_bytes_.load(std::memory_order_relaxed);
         return s;
+    }
+
+    void Source::SetCpuBudget(uint64_t bytes)
+    {
+        cache_.SetBudget(static_cast<size_t>(
+            std::max<uint64_t>(kMinCacheBytes, bytes)));
     }
 
     void Source::SetLastViewUs(uint64_t us)

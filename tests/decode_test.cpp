@@ -15,6 +15,7 @@
 #include "imageloader/loader_contract.h"
 #include "loader_session.h"
 #include "pixel_format.h"
+#include "tile_cache.h"
 #include "view_renderer.h"
 
 namespace
@@ -2061,7 +2062,8 @@ int main()
         }
         std::shared_ptr<imageloader::Source> source;
         std::string error;
-        Check(imageloader::Source::Open(path, source, error) == IVP_STATUS_OK,
+        Check(imageloader::Source::Open(path, imageloader::kDefaultCacheBytes,
+                  source, error) == IVP_STATUS_OK,
             "threaded view source opens");
         IvpLoadViewRequest rv{};
         rv.struct_size = sizeof(rv);
@@ -2120,7 +2122,8 @@ int main()
         }
         std::shared_ptr<imageloader::Source> source;
         std::string error;
-        Check(imageloader::Source::Open(path, source, error) == IVP_STATUS_OK,
+        Check(imageloader::Source::Open(path, imageloader::kDefaultCacheBytes,
+                  source, error) == IVP_STATUS_OK,
             "LOD blend source opens");
         IvpLoadViewRequest rv{};
         rv.struct_size = sizeof(rv);
@@ -2860,6 +2863,183 @@ int main()
                 IVP_STATUS_NO_INSTANCE, "info on closed handle returns NO_INSTANCE");
         Check(Call(session, IVP_LOAD_CLOSE, close_cfg, nullptr, 0, close_resp) ==
                 IVP_STATUS_NO_INSTANCE, "second close returns NO_INSTANCE");
+    }
+
+    // Host-delivered budgets (contract v3): OPEN carries them, SET_BUDGET adjusts
+    // a live handle, and INFO echoes what the plugin actually took.
+    {
+        // TileCache is exercised directly: shrinking must evict in LRU order, and
+        // a synthetic tile of a few tens of KiB is enough to force it without
+        // building a multi-megabyte fixture. Keep each tile under budget/8, or the
+        // admission rule refuses it and the cache stays empty.
+        imageloader::TileCache cache(1024u * 1024u);
+        for (uint32_t i = 0; i < 4; ++i)
+        {
+            auto tile = std::make_shared<imageloader::DecodedTile>();
+            tile->width = 128;
+            tile->height = 128;
+            tile->format = IVP_FORMAT_RGBA8;
+            tile->stride = 128 * 4;
+            tile->pixels.assign(128 * 128 * 4, static_cast<uint8_t>(i));
+            cache.Put({0, i, 0, IVP_FORMAT_RGBA8}, tile, true);
+        }
+        Check(cache.UsedBytes() == 4u * 128u * 128u * 4u, "cache fills all four tiles");
+        Check(cache.PeakBytes() == cache.UsedBytes(), "cache peak tracks the high-water mark");
+
+        cache.SetBudget(100u * 1024u);
+        Check(cache.BudgetBytes() == 100u * 1024u, "SetBudget takes the new budget");
+        Check(cache.UsedBytes() <= 100u * 1024u, "shrinking evicts down to the budget");
+        std::shared_ptr<const imageloader::DecodedTile> hit;
+        Check(!cache.Get({0, 0, 0, IVP_FORMAT_RGBA8}, hit),
+            "shrinking drops the oldest tile first");
+        Check(cache.Get({0, 3, 0, IVP_FORMAT_RGBA8}, hit),
+            "shrinking keeps the newest tile");
+        Check(cache.PeakBytes() == 4u * 128u * 128u * 4u, "peak survives eviction");
+    }
+
+    {
+        const std::string budget_path = (std::filesystem::temp_directory_path() /
+            "imageloader_decode_budget.tif").string();
+        {
+            std::ofstream f(budget_path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        const std::vector<uint8_t> path_bytes(budget_path.begin(), budget_path.end());
+        auto open_with = [&](bool with_request, uint32_t flags,
+                             uint64_t cpu_bytes, uint64_t gpu_bytes,
+                             IvpLoadInstanceDesc& instance,
+                             IvpInvokeResponse& response) {
+            IvpLoadOpenRequest open_req{};
+            open_req.struct_size = sizeof(open_req);
+            open_req.flags = flags;
+            open_req.cpu_budget_bytes = cpu_bytes;
+            open_req.gpu_budget_bytes = gpu_bytes;
+            IvpBuffer ob[2] = {};
+            ob[0].desc.struct_size = sizeof(IvpBufferDesc);
+            ob[0].desc.role = IVP_ROLE_INPUT;
+            ob[0].desc.size = path_bytes.size();
+            ob[0].data = const_cast<uint8_t*>(path_bytes.data());
+            ob[1].desc.struct_size = sizeof(IvpBufferDesc);
+            ob[1].desc.role = IVP_ROLE_OUTPUT;
+            ob[1].desc.size = sizeof(instance);
+            ob[1].data = &instance;
+            IvpConfigBlob cfg{};
+            cfg.kind = IVP_LOAD_CONFIG_OPEN;
+            if (with_request)
+            {
+                cfg.size = sizeof(open_req);
+                cfg.data = &open_req;
+            }
+            return Call(session, IVP_LOAD_OPEN, cfg, ob, 2, response);
+        };
+
+        // A budget below the floor is clamped up, not rejected.
+        {
+            IvpLoadInstanceDesc instance{};
+            IvpInvokeResponse resp{};
+            Check(open_with(true, 0, 1024u * 1024u, 0, instance, resp) ==
+                    IVP_STATUS_OK,
+                "OPEN with a tiny CPU budget succeeds");
+            Check(instance.cpu_budget_bytes == kMinCacheBytes,
+                "tiny CPU budget is clamped to the floor");
+            Check((instance.capabilities & IVP_LOAD_CAP_HOST_BUDGET) != 0,
+                "OPEN advertises host budgets");
+            CloseHandle(session, instance.handle);
+        }
+
+        // A reasonable budget is honored as-is and echoed by INFO.
+        {
+            IvpLoadInstanceDesc instance{};
+            IvpInvokeResponse resp{};
+            Check(open_with(true, 0, 128u * 1024u * 1024u, 64u * 1024u * 1024u,
+                      instance, resp) == IVP_STATUS_OK,
+                "OPEN with explicit budgets succeeds");
+            Check(instance.cpu_budget_bytes == 128u * 1024u * 1024u &&
+                    instance.gpu_budget_bytes == 64u * 1024u * 1024u,
+                "OPEN echo carries the requested budgets");
+
+            const uint32_t h = instance.handle;
+            std::vector<uint8_t> tile_pixels;
+            IvpBufferDesc tdesc{};
+            std::string error;
+            const IvpStatus decoded = ReadTileGeneric(session, h, 0, 0, 0,
+                IVP_FORMAT_RGBA8, tile_pixels, tdesc, error);
+            Check(decoded == IVP_STATUS_OK, "tile decodes under a host budget");
+
+            IvpLoadInstanceDesc info{};
+            Check(ReadInstanceInfo(session, h, info), "INFO after OPEN");
+            Check(info.cpu_budget_bytes == 128u * 1024u * 1024u &&
+                    info.gpu_budget_bytes == 64u * 1024u * 1024u,
+                "INFO keeps the OPEN budgets");
+            Check(info.cpu_peak_bytes > 0 &&
+                    info.cpu_peak_bytes >= info.cpu_cache_bytes,
+                "INFO reports a CPU peak at least as large as the live cache");
+            Check(info.gpu_peak_bytes == 0, "no GPU backend means no GPU peak");
+
+            // Shrink through SET_BUDGET: the cache must obey immediately.
+            auto set_budget = [&](uint64_t cpu_bytes, uint64_t gpu_bytes,
+                                  uint32_t flags, uint32_t handle,
+                                  IvpInvokeResponse& set_resp) {
+                IvpLoadBudgetRequest req{};
+                req.struct_size = sizeof(req);
+                req.handle = handle;
+                req.flags = flags;
+                req.cpu_budget_bytes = cpu_bytes;
+                req.gpu_budget_bytes = gpu_bytes;
+                IvpConfigBlob cfg{};
+                cfg.kind = IVP_LOAD_CONFIG_SET_BUDGET;
+                cfg.size = sizeof(req);
+                cfg.data = &req;
+                return Call(session, IVP_LOAD_SET_BUDGET, cfg, nullptr, 0,
+                    set_resp);
+            };
+
+            IvpInvokeResponse sr{};
+            Check(set_budget(kMinCacheBytes, 0, 0, h, sr) == IVP_STATUS_OK,
+                "SET_BUDGET shrinks the CPU budget");
+            Check(ReadInstanceInfo(session, h, info) &&
+                    info.cpu_budget_bytes == kMinCacheBytes,
+                "INFO shows the shrunk budget");
+            Check(info.cpu_cache_bytes <= info.cpu_budget_bytes,
+                "cache stays inside the shrunk budget");
+            Check(info.gpu_budget_bytes == 64u * 1024u * 1024u,
+                "a zero GPU field leaves that side alone");
+
+            Check(set_budget(0, 0, 0, h, sr) == IVP_STATUS_OK,
+                "SET_BUDGET with both fields zero is a no-op");
+            Check(ReadInstanceInfo(session, h, info) &&
+                    info.cpu_budget_bytes == kMinCacheBytes,
+                "no-op SET_BUDGET keeps the budget");
+
+            Check(set_budget(0, 0, 1, h, sr) == IVP_STATUS_INVALID_ARGUMENT,
+                "SET_BUDGET rejects non-zero flags");
+            Check(set_budget(kMinCacheBytes, 0, 0, h + 100, sr) ==
+                    IVP_STATUS_NO_INSTANCE,
+                "SET_BUDGET rejects an unknown handle");
+            CloseHandle(session, h);
+        }
+
+        // A v2 host sends OPEN without the optional request: defaults apply.
+        {
+            IvpLoadInstanceDesc instance{};
+            IvpInvokeResponse resp{};
+            Check(open_with(false, 0, 0, 0, instance, resp) == IVP_STATUS_OK,
+                "OPEN without a request struct still works");
+            Check(instance.cpu_budget_bytes == kDefaultCacheBytes,
+                "OPEN without a request keeps the default budget");
+            CloseHandle(session, instance.handle);
+        }
+
+        // Non-zero reserved flags are a caller bug, not a hint.
+        {
+            IvpLoadInstanceDesc instance{};
+            IvpInvokeResponse resp{};
+            Check(open_with(true, 4, 0, 0, instance, resp) ==
+                    IVP_STATUS_INVALID_ARGUMENT,
+                "OPEN rejects unknown request flags");
+        }
+        std::filesystem::remove(budget_path);
     }
 
     std::filesystem::remove(path);

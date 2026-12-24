@@ -81,6 +81,9 @@ namespace imageloader
         struct SourceSlot
         {
             std::shared_ptr<Source> source;
+            // Kept here rather than in Source: the CPU path echoes it back through
+            // INFO but the GPU backend (P1) is what will actually spend it.
+            uint64_t gpu_budget_bytes = 0;
         };
 
         IvpStatus Probe(const IvpInvokeRequest& request, IvpInvokeResponse& response);
@@ -93,8 +96,13 @@ namespace imageloader
             IvpInvokeResponse& response, bool& deferred);
         IvpStatus Close(const IvpInvokeRequest& request, IvpInvokeResponse& response);
         IvpStatus ReadView(const IvpInvokeRequest& request, IvpInvokeResponse& response);
+        IvpStatus SetBudget(const IvpInvokeRequest& request,
+            IvpInvokeResponse& response);
 
         std::shared_ptr<Source> FindSource(uint32_t handle) const;
+        // Returns a copy so the caller never holds the table lock, which matters
+        // because SET_BUDGET evicts tiles while it runs.
+        bool FindSlot(uint32_t handle, SourceSlot& out) const;
         bool IsCancelled(uint32_t requestId) const;
 
         IvpStatus Fail(IvpInvokeResponse& response, IvpStatus status, std::string message);

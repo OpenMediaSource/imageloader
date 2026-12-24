@@ -34,6 +34,7 @@ namespace
         uint32_t dst_width = 1920;
         uint32_t dst_height = 1080;
         uint64_t seed = 1;
+        uint64_t budget_mib = 0;
         bool keep = false;
         bool reuse = false;
         bool no_cache = false;
@@ -237,7 +238,8 @@ namespace
     }
 
     bool Open(imageloader::Session& session, const std::string& path,
-        uint32_t& handle, IvpLoadInstanceDesc& instance, std::string& error)
+        const Options& opts, uint32_t& handle, IvpLoadInstanceDesc& instance,
+        std::string& error)
     {
         std::vector<uint8_t> path_bytes(path.begin(), path.end());
         IvpBuffer buffers[2] = {};
@@ -249,8 +251,18 @@ namespace
         buffers[1].desc.role = IVP_ROLE_OUTPUT;
         buffers[1].desc.size = sizeof(instance);
         buffers[1].data = &instance;
+        // --budget sends the contract v3 OPEN request; without it the plugin keeps
+        // its own default, which is what a v2 host would do.
+        IvpLoadOpenRequest open_req{};
+        open_req.struct_size = sizeof(open_req);
+        open_req.cpu_budget_bytes = opts.budget_mib * 1024ull * 1024ull;
         IvpConfigBlob config{};
         config.kind = IVP_LOAD_CONFIG_OPEN;
+        if (opts.budget_mib != 0)
+        {
+            config.size = sizeof(open_req);
+            config.data = &open_req;
+        }
         IvpInvokeResponse response{};
         const IvpStatus status = Call(session, IVP_LOAD_OPEN, config, buffers, 2,
             response, 1);
@@ -330,6 +342,7 @@ namespace
             "  --views N       viewport count (default 24)\n"
             "  --dst WxH       on-screen viewport (default 1920x1080)\n"
             "  --seed N        viewport placement seed (default 1)\n"
+            "  --budget MiB    CPU cache budget to request from the plugin\n"
             "  --file PATH     image path (default: temp)\n"
             "  --reuse         keep an existing image at --file\n"
             "  --keep          keep the generated image\n"
@@ -408,6 +421,13 @@ namespace
                     return false;
                 opts.seed = std::strtoull(value, nullptr, 10);
             }
+            else if (arg == "--budget")
+            {
+                const char* value = next("--budget");
+                if (value == nullptr)
+                    return false;
+                opts.budget_mib = std::strtoull(value, nullptr, 10);
+            }
             else if (arg == "--file")
             {
                 const char* value = next("--file");
@@ -479,7 +499,7 @@ int main(int argc, char** argv)
     uint32_t handle = 0;
     IvpLoadInstanceDesc instance{};
     const Clock::time_point open_start = Clock::now();
-    if (!Open(session, path, handle, instance, error))
+    if (!Open(session, path, opts, handle, instance, error))
     {
         std::printf("open failed: %s\n", error.c_str());
         return 1;
@@ -656,7 +676,7 @@ int main(int argc, char** argv)
         IvpLoadInstanceDesc again{};
         uint32_t again_handle = 0;
         const Clock::time_point start = Clock::now();
-        if (Open(session, path, again_handle, again, error))
+        if (Open(session, path, opts, again_handle, again, error))
         {
             const double warm_ms = std::chrono::duration<double, std::milli>(
                 Clock::now() - start).count();

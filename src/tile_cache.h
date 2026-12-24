@@ -55,8 +55,14 @@ namespace imageloader
             bool allow_cache);
         void Clear();
 
-        size_t BudgetBytes() const { return budget_; }
+        // Applies a host budget. Shrinking evicts immediately, in LRU order, so
+        // UsedBytes() never exceeds the new budget once this returns.
+        void SetBudget(size_t bytes);
+
+        size_t BudgetBytes() const;
         size_t UsedBytes() const;
+        // High-water mark of UsedBytes(); INFO reports it as part of the peak.
+        size_t PeakBytes() const;
 
     private:
         struct Entry
@@ -70,6 +76,7 @@ namespace imageloader
 
         size_t budget_ = 0;
         size_t used_ = 0;
+        size_t peak_ = 0;
         mutable std::mutex mutex_;
         std::list<Entry> lru_;
         std::unordered_map<TileKey, std::list<Entry>::iterator, TileKeyHash> map_;

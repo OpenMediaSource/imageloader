@@ -55,12 +55,14 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 | `+ 5` | `IVP_LOAD_PREFETCH` | 预取提示，不返回像素 | 无 |
 | `+ 6` | `IVP_LOAD_CLOSE` | 释放句柄、GPU 资源与缓存 | 无 |
 | `+ 7` | `IVP_LOAD_READ_VIEW` | 选层、采样、缩放并返回单张目标尺寸视口图 | config 请求；`[0]` 像素，`[1]` 可选元数据 |
+| `+ 8` | `IVP_LOAD_SET_BUDGET` | 调整在途句柄的 CPU/GPU 预算（缩小时立即按 LRU 淘汰） | 无 |
 
 要点：
 
-- 契约本身由 SDK 发布：`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`（SDK 1.3.0，`sdk-v1.3.0`）。本仓库不再持有契约头，`src/` 直接 `#include "imageloader/loader_contract.h"` 编译 SDK 的那一份，宿主侧读同一个文件，不存在两份编号。
+- 契约本身由 SDK 发布：`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`（SDK 1.4.0，`sdk-v1.4.0`，`IVP_LOAD_CONTRACT_VERSION` 3）。本仓库不再持有契约头，`src/` 直接 `#include "imageloader/loader_contract.h"` 编译 SDK 的那一份，宿主侧读同一个文件，不存在两份编号。
 - `IVP_CAP_BIT(op)` 是 `1u << (op - 1)`，vendor opcode 落在 `0x10000` 之后无法用该宏表达能力位，所以握手时只置 `IVP_CAP_VENDOR`，具体支持的 vendor op 由 `IVP_LOAD_INFO` 的 `contract_version` 与能力位回报。
-- 配置块走 `IVP_CONFIG_VENDOR_BASE + n`，结构体全部 POD 且带 `struct_size`，字段只追加。`READ_VIEW` 使用 `IVP_CONFIG_VENDOR_BASE + 7`，`contract_version` 由 1 升到 2。
+- 配置块走 `IVP_CONFIG_VENDOR_BASE + n`，结构体全部 POD 且带 `struct_size`，字段只追加。`READ_VIEW` 使用 `IVP_CONFIG_VENDOR_BASE + 7`（`contract_version` 2 引入），`SET_BUDGET` 用 `+ 8` 并带 `IVP_LOAD_CAP_HOST_BUDGET`（`contract_version` 3 引入）。
+- 内存预算由宿主下发：`OPEN` 可选携带 `IvpLoadOpenRequest`（缓存就在 `OPEN` 里构造），运行期用 `SET_BUDGET` 调整；过小的值抬到插件下限（32 MiB）并由 `INFO` 回真实值，某侧为 0 表示该侧不变。`INFO` 另报 `cpu_peak_bytes`/`gpu_peak_bytes`。
 - `READ_VIEW` 请求携带源图视口、目标显示尺寸、旋转/翻转、滤波与质量档、输出格式、`view_id` 等；输出为最终显示尺寸像素，推荐走 shared arena，元数据回报实际层、是否部分结果/硬件回退/放大裁剪等。
 - `READ_TILE` 保留为底层原始瓦片接口，正常查看使用 `READ_VIEW`，避免宿主传输源分辨率瓦片后再缩放。
 
@@ -101,12 +103,13 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - TIFF/BigTIFF 支持 tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、水平预测器、Planar 1/2、调色板与 JPEG-compressed tile（含 `JPEGTables`）；JPEG/PNG 单块 `PROBE`/`OPEN` 只解析头部（PNG `tRNS` 正确报告 alpha），解码延迟到 `READ_TILE`/`READ_VIEW`。
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
-- `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 128 MiB 估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
+- `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 CPU 预算的 1/4（下限 8 MiB）估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
 - 每个会话持有一个工作池（`clamp(hw-1,1,8)` 个线程）：`READ_VIEW` 的缺块并行解码，主线程按瓦片坐标聚合，输出与线程数无关；同一瓦片被重复请求时可能被解两次，结果一致。
+- CPU 缓存预算可由宿主下发：`OPEN` 带 `IvpLoadOpenRequest` 或运行期 `SET_BUDGET`，低于 32 MiB 抬到下限，`INFO` 回真实值与峰值；预取队列按 `预算/4` 派生（下限 8 MiB），缩预算时立即按 LRU 淘汰，未下发时仍是默认 512 MiB。
 - `READ_VIEW` 的 `view_id` 按宿主手势代次比较（单调，0 视为未指定）：新代次一到，旧请求丢块并带 `PARTIAL` 返回，排队中的 `PREFETCH` 也随之提前结束。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 
-尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存、共享内存输出；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存、共享内存输出；GPU 预算字段已进契约并在 `INFO` 回传，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 

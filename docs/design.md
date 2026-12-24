@@ -420,6 +420,7 @@ tile codec/profile/位深/色度/尺寸
   - CPU 瓦片/回读缓存：键 `(level, tx, ty, output_format)`，用于 `READ_TILE`、无 GPU 路径或回读结果复用；按 CPU 内存字节计 LRU
   - staging/回读池与共享输出槽位：按帧复用，不进入 LRU 内容缓存
 - 策略：GPU 与 CPU 分别使用 LRU、分别计预算；默认 CPU 缓存 512 MB，GPU 显存预算由插件按适配器可用显存与宿主上限取较小值（默认建议不超过可用显存的 25% 且 ≤ 2 GB，可配置）；单瓦片超过对应预算 1/8 时不入缓存
+- 预算来源：宿主通过 `OPEN` 的 `IvpLoadOpenRequest` 下发初始预算，运行期用 `IVP_LOAD_SET_BUDGET` 调整（宿主内存压力变化时不重开文件）；低于插件下限（CPU 32 MB）时抬高并以 `INFO` 回报真实值，不报错。未下发预算的宿主（契约 v2 及更早）仍用默认值
 - 当前视口覆盖瓦片在帧完成前固定（pin），不被 LRU 淘汰；正在解码/回读的 resource 不计为可淘汰
 - 不计入内容缓存但计入峰值的部分：文件映射（页缓存管理）、解码器 CPU 临时缓冲（按「CPU 预算 × 1.5」估算）、硬件解码 surface pool、staging 缓冲、GPU 命令/描述符开销；`INFO` 对外声明 CPU/GPU 峰值估算
 - `INFO` 回报：CPU/GPU 命中率、命中/未命中计数、当前占用、硬件回退计数、最近一次解码与视口耗时、后端状态
@@ -666,7 +667,7 @@ enum
 1. **发现机制**：宿主怎么知道某文件应该走 loader 插件？倾向于「`PROBE` 成功即可用」，但需要 `ImageViewLib` 提供不解码像素的能力查询，或宿主按扩展名 + magic 试探后调 `PROBE`。
 2. **契约归属**：已定——loader 语义留在 vendor 空间，但契约本身已上收到 SDK 1.3.0 的 `include/imageloader/loader_contract.h`，宿主与插件编译同一份声明。后续字段/枚举追加走 SDK 侧提交并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只升 pin，不再自带契约头。
 3. **金字塔持久化**：是否允许插件写 `.ivptile` 旁路缓存（会改变「插件不写盘」约束），需要宿主侧的缓存目录约定。
-4. **内存/显存预算来源**：倾向宿主按可用物理内存与显存下发预算，插件只做上限保护；显存探测与多进程共享预算需宿主约定。
+4. **内存/显存预算来源**：已落地——契约 v3 由宿主经 `OPEN`/`SET_BUDGET` 下发，插件只做下限保护并在 `INFO` 回真实值与峰值；剩下未定的是显存探测与多进程共享预算（由宿主统一编排）。
 5. **色彩管理**：ICC、传递函数、线性/非线性空间中的滤波精度放在 loader 还是 `imagegl-plugin`，需要和宿主显示路径一起定；当前请求只保留 `color_space` 字段。
 6. **硬件后端策略**：D3D11 与 D3D12 的默认优先级、NVDEC/NVJPEG 是否默认启用、驱动黑名单与探测超时，需要在 v0.2 基准测试后定稿。
 7. **跨进程 GPU 共享**：当前最终视口必须回读共享内存；是否需要 GPU 纹理/外部内存共享扩展，取决于宿主合成路径与 4K/8K 帧率实测。
@@ -743,7 +744,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.3.0（契约头�
 | P0-3 ✅ | 相邻层混合（`IVP_LOAD_INFO_LOD_BLEND`）与渐进细化未实现 | §8.2、§8.5 | 相邻层混合已完成：`PlanView` 在 `footprint > 1` 且存在更细层时给出 `blend_level` 与 `log2(footprint)` 权重；`RenderView` 双层取块（槽位带层号）、按层采样后在预乘空间混合，INFO 只按实际执行结果置 `LOD_BLEND`。渐进细化（先出 DRAFT 再补细节）仍未做 |
 | P0-4 ✅ | 缺大图验收与基准：无 32K×32K 生成器、无首屏/命中帧/传输量度量 | §14、§16 | 已完成：`tests/bench_view.cpp` + `imageloader_bench`（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）。流式生成合成 tiled BigTIFF（`--size/--width/--height/--tile`，默认 32768×32768 / 256，约 3.2 GiB），先查可用空间并在不足时明确拒绝；随后量 `OPEN`（含同文件二次 `OPEN` 以区分冷页读入与索引构建）、逐视口 `READ_VIEW` 的 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与吞吐，最后用 1:1 `NEAREST` 小窗对照生成公式抽查像素。实测（32768²、16384 块、3.0 GiB 源、1920×1080 输出、8 个视口）：`OPEN` 冷 215 ms / 暖 0.20 ms（冷值来自刚写完文件的回读，索引构建本身可忽略）；1:1 首屏 260 ms，4× 缩小时 1.67 s；总读盘 287 MiB、命中率 0.9%。耗时几乎全部在逐像素采样（≈125 ns/px，与目标像素数成正比，瓦片解码只占小头；`last_view_us` 3.1 ms 只是缓存命中帧本身）→ 采样热路径（每抽头一次 `unordered_map` 查表 + 每通道解码 + 预乘）是下一个优化目标 |
 | P0-5 ✅ | 畸形输入覆盖不足：SubIFD 环、`tiles_x*tiles_y` 上限、64 位偏移溢出、声明尺寸不一致 | §12 | 已完成：`file_reader` 的 `ReadVector` 先校验区间再 `resize`（谎报字节数不再先分配再失败）；`format_tiff` 对 `tiles_x*tiles_y*planes` 施加 `kMaxIndexEntries` 上限；测试新增 IFD 环、SubIFD 环 / 越界、4G×4G 声明尺寸、越界瓦片偏移、谎报瓦片字节数五类 fixture |
-| P0-6 | CPU 缓存预算写死 512 MiB、GPU 预算恒 0，宿主无法下发 | §9、§15.4 | 先做运行期上限保护；预算字段需在 SDK 契约追加后接入（不要在本仓库自造） |
+| P0-6 ✅ | CPU 缓存预算写死 512 MiB、GPU 预算恒 0，宿主无法下发 | §9、§15.4 | 已完成，契约先走 SDK：`IVP_LOAD_CONTRACT_VERSION` 升 3（`sdk-v1.4.0`）新增 `IvpLoadOpenRequest`（`OPEN` 可选负载，缓存在 `OPEN` 里构造）、`IVP_LOAD_SET_BUDGET` + `IvpLoadBudgetRequest`（运行期调整，缩小时立即按 LRU 淘汰）、能力位 `IVP_LOAD_CAP_HOST_BUDGET`（握手只比 ABI 版本，宿主必须查位而不是猜版本）、`IvpLoadInstanceDesc` 追加 `cpu_peak_bytes`/`gpu_peak_bytes`（120→136 字节）。本仓库：`Source::Open`/构造接收预算并 `SetCpuBudget`（下限 `kMinCacheBytes` = 32 MiB，按 1920×1080 单视口工作集 ≈23 MiB 加预取与 LOD 混合推出）、`TileCache::SetBudget`/`PeakBytes`、`Session::SetBudget` 与 `FindSlot`、INFO 回真实预算与峰值、预取队列改为 `预算/4`（下限 8 MiB）。预算越界一律抬到下限而非报错（宿主以 INFO 为准），格式错误仍是 `INVALID_ARGUMENT`。实测 `imageloader_bench --budget 24`（4K 图、6 视口）：预算被抬到 32 MiB 后缓存稳定封顶 32.0 MiB、无 OOM，命中率随之下降；未下发预算时仍是 512 MiB。GPU 预算进契约并在 INFO 回传，但要等 P1-2/P1-4 的后端才会真正花掉 |
 
 **P1（v0.2 硬件与并行）**
 

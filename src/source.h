@@ -21,15 +21,23 @@ namespace imageloader
         uint32_t last_view_us = 0;
         uint64_t cache_bytes = 0;
         uint64_t cache_budget_bytes = 0;
+        // Peak cache occupancy plus the largest decode scratch seen, which is the
+        // closest the plugin can report to a real CPU peak without instrumenting
+        // every decoder allocation.
+        uint64_t cpu_peak_bytes = 0;
     };
 
     class Source
     {
     public:
+        // `cpu_budget_bytes` is only clamped up to kMinCacheBytes: the host's
+        // number is a statement of what it can spare, and INFO echoes what the
+        // plugin actually took.
         static IvpStatus Open(const std::string& utf8_path,
-            std::shared_ptr<Source>& out, std::string& error);
+            uint64_t cpu_budget_bytes, std::shared_ptr<Source>& out,
+            std::string& error);
         Source(std::unique_ptr<FormatAdapter> adapter, uint32_t container,
-            uint32_t source_flags);
+            uint32_t source_flags, uint64_t cpu_budget_bytes);
         ~Source() = default;
 
         Source(const Source&) = delete;
@@ -66,6 +74,11 @@ namespace imageloader
         SourceStats Stats() const;
         void SetLastViewUs(uint64_t us);
 
+        // IVP_LOAD_SET_BUDGET / OPEN. Clamped to kMinCacheBytes; shrinking evicts
+        // before returning, so Stats().cache_bytes respects the new budget.
+        void SetCpuBudget(uint64_t bytes);
+        uint64_t CpuBudget() const { return cache_.BudgetBytes(); }
+
     private:
         std::unique_ptr<FormatAdapter> adapter_;
         uint32_t container_ = 0;
@@ -76,6 +89,7 @@ namespace imageloader
         std::atomic<uint64_t> hardware_fallbacks_{0};
         std::atomic<uint32_t> last_decode_us_{0};
         std::atomic<uint32_t> last_view_us_{0};
+        std::atomic<uint64_t> peak_decode_bytes_{0};
     };
 } // namespace imageloader
 

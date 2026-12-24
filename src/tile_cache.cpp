@@ -6,6 +6,12 @@ namespace imageloader
 {
     TileCache::TileCache(size_t budget_bytes) : budget_(budget_bytes) {}
 
+    size_t TileCache::BudgetBytes() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return budget_;
+    }
+
     size_t TileCache::UsedBytes() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -40,12 +46,12 @@ namespace imageloader
         if (!allow_cache || !tile)
             return;
         const size_t bytes = tile->pixels.size();
-        if (bytes == 0 || budget_ == 0)
-            return;
-        if (bytes > budget_ / 8u)
+        if (bytes == 0)
             return;
 
         std::lock_guard<std::mutex> lock(mutex_);
+        if (budget_ == 0 || bytes > budget_ / 8u)
+            return;
         auto existing = map_.find(key);
         if (existing != map_.end())
             Erase(existing->second);
@@ -54,6 +60,22 @@ namespace imageloader
         lru_.push_front(Entry{key, tile, bytes});
         map_.emplace(key, lru_.begin());
         used_ += bytes;
+        if (used_ > peak_)
+            peak_ = used_;
+    }
+
+    void TileCache::SetBudget(size_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        budget_ = bytes;
+        while (!lru_.empty() && used_ > budget_)
+            Erase(std::prev(lru_.end()));
+    }
+
+    size_t TileCache::PeakBytes() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_;
     }
 
     void TileCache::Clear()

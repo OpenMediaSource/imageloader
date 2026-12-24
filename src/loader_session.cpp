@@ -20,10 +20,18 @@ namespace imageloader
     {
         constexpr uint64_t kMaxTilePayloadBytes = 256ull * 1024ull * 1024ull;
         constexpr uint32_t kMaxPrefetchItems = 4096;
-        // PREFETCH is a hint, so its queue is capped well below the tile cache
-        // (a quarter of kDefaultCacheBytes): decoded bytes land in the cache and
-        // the pending estimate only bounds work that is still in flight.
-        constexpr uint64_t kPrefetchBudgetBytes = 128ull * 1024ull * 1024ull;
+        // PREFETCH is a hint, so its queue stays well below the tile cache: the
+        // decoded bytes land in the cache and the pending estimate only bounds
+        // work that is still in flight. Derived from the handle's budget (design
+        // §10: a quarter of it) so a host-shrunk cache cannot end up smaller than
+        // the queue that feeds it, with a small floor for tiny budgets.
+        constexpr uint64_t kMinPrefetchBudgetBytes = 8ull * 1024ull * 1024ull;
+
+        uint64_t PrefetchBudgetFor(uint64_t cpu_budget_bytes)
+        {
+            return std::max<uint64_t>(kMinPrefetchBudgetBytes,
+                cpu_budget_bytes / 4u);
+        }
 
         void CopyError(IvpInvokeResponse& response, const std::string& text)
         {
@@ -190,14 +198,14 @@ namespace imageloader
         }
 
         void FillInstanceDesc(IvpLoadInstanceDesc& desc, uint32_t handle,
-            const Source& source)
+            const Source& source, uint64_t gpu_budget_bytes)
         {
             const SourceStats stats = source.Stats();
             desc = IvpLoadInstanceDesc{};
             desc.struct_size = sizeof(IvpLoadInstanceDesc);
             desc.contract_version = IVP_LOAD_CONTRACT_VERSION;
             desc.handle = handle;
-            desc.capabilities = IVP_LOAD_CAP_VIEW_SAMPLE;
+            desc.capabilities = IVP_LOAD_CAP_VIEW_SAMPLE | IVP_LOAD_CAP_HOST_BUDGET;
             if (source.HasNativePyramid())
                 desc.capabilities |= IVP_LOAD_CAP_NATIVE_PYRAMID;
             desc.backend_active = IVP_LOAD_BACKEND_CPU;
@@ -207,7 +215,7 @@ namespace imageloader
             desc.height = source.Height();
             desc.pixel_count = source.PixelCount();
             desc.cpu_budget_bytes = stats.cache_budget_bytes;
-            desc.gpu_budget_bytes = 0;
+            desc.gpu_budget_bytes = gpu_budget_bytes;
             desc.cpu_cache_bytes = stats.cache_bytes;
             desc.gpu_cache_bytes = 0;
             desc.cache_hits = stats.cache_hits;
@@ -215,6 +223,38 @@ namespace imageloader
             desc.hardware_fallbacks = stats.hardware_fallbacks;
             desc.last_decode_us = stats.last_decode_us;
             desc.last_view_us = stats.last_view_us;
+            desc.cpu_peak_bytes = stats.cpu_peak_bytes;
+            // No GPU backend exists yet, so nothing has been allocated there.
+            desc.gpu_peak_bytes = 0;
+        }
+
+        // OPEN may carry an IvpLoadOpenRequest; an empty config keeps the
+        // defaults, which is what a host built against contract v2 sends.
+        bool ReadOpenRequest(const IvpInvokeRequest& request,
+            uint64_t& cpu_budget_bytes, uint64_t& gpu_budget_bytes,
+            std::string& error)
+        {
+            cpu_budget_bytes = kDefaultCacheBytes;
+            gpu_budget_bytes = 0;
+            if (request.config.data == nullptr ||
+                request.config.size < sizeof(IvpLoadOpenRequest))
+                return true;
+            IvpLoadOpenRequest open_req{};
+            std::memcpy(&open_req, request.config.data, sizeof(open_req));
+            if (open_req.struct_size < sizeof(IvpLoadOpenRequest))
+            {
+                error = "OPEN config struct_size is too small";
+                return false;
+            }
+            if (open_req.flags != 0)
+            {
+                error = "OPEN config flags must be zero";
+                return false;
+            }
+            if (open_req.cpu_budget_bytes != 0)
+                cpu_budget_bytes = open_req.cpu_budget_bytes;
+            gpu_budget_bytes = open_req.gpu_budget_bytes;
+            return true;
         }
 
         void FillLevelDesc(IvpLoadLevelDesc& desc, const LevelInfo& level)
@@ -346,6 +386,16 @@ namespace imageloader
         return it->second.source;
     }
 
+    bool Session::FindSlot(uint32_t handle, SourceSlot& out) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sources_.find(handle);
+        if (it == sources_.end() || !it->second.source)
+            return false;
+        out = it->second;
+        return true;
+    }
+
     bool Session::IsCancelled(uint32_t requestId) const
     {
         return cancel_state_->IsCancelled(requestId);
@@ -371,6 +421,7 @@ namespace imageloader
                 break;
             case IVP_LOAD_CLOSE: status = Close(request, response); break;
             case IVP_LOAD_READ_VIEW: status = ReadView(request, response); break;
+            case IVP_LOAD_SET_BUDGET: status = SetBudget(request, response); break;
             default:
                 status = Fail(response, IVP_STATUS_UNSUPPORTED, "unknown opcode");
                 break;
@@ -407,7 +458,9 @@ namespace imageloader
         if (!ReadPath(request, path, error))
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
         std::shared_ptr<Source> source;
-        const IvpStatus st = Source::Open(path, source, error);
+        // PROBE never decodes a pixel, so it does not need a real cache: the
+        // budget is a number until the first tile lands.
+        const IvpStatus st = Source::Open(path, 0, source, error);
         if (st != IVP_STATUS_OK)
             return Fail(response, st, error);
         if (!source)
@@ -472,8 +525,12 @@ namespace imageloader
         std::string path;
         if (!ReadPath(request, path, error))
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        uint64_t cpu_budget_bytes = kDefaultCacheBytes;
+        uint64_t gpu_budget_bytes = 0;
+        if (!ReadOpenRequest(request, cpu_budget_bytes, gpu_budget_bytes, error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
         std::shared_ptr<Source> source;
-        const IvpStatus st = Source::Open(path, source, error);
+        const IvpStatus st = Source::Open(path, cpu_budget_bytes, source, error);
         if (st != IVP_STATUS_OK)
             return Fail(response, st, error);
 
@@ -485,7 +542,7 @@ namespace imageloader
         if (query)
         {
             IvpLoadInstanceDesc desc;
-            FillInstanceDesc(desc, 0, *source);
+            FillInstanceDesc(desc, 0, *source, gpu_budget_bytes);
             SetBufferDesc(*out, sizeof(desc), 1, 1, 1, sizeof(desc),
                 IVP_FORMAT_BYTES);
             SetOk(response);
@@ -512,10 +569,11 @@ namespace imageloader
                 next_handle_ = 1;
             SourceSlot slot;
             slot.source = source;
+            slot.gpu_budget_bytes = gpu_budget_bytes;
             sources_.emplace(handle, std::move(slot));
         }
         IvpLoadInstanceDesc desc;
-        FillInstanceDesc(desc, handle, *source);
+        FillInstanceDesc(desc, handle, *source, gpu_budget_bytes);
         std::memcpy(out->data, &desc, sizeof(desc));
         SetBufferDesc(*out, sizeof(desc), 1, 1, 1, sizeof(desc),
             IVP_FORMAT_BYTES);
@@ -530,9 +588,10 @@ namespace imageloader
         uint32_t handle = 0;
         if (!ExtractHandle(request.config, IVP_LOAD_CONFIG_INFO, handle, error))
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
-        std::shared_ptr<Source> source = FindSource(handle);
-        if (!source)
+        SourceSlot slot;
+        if (!FindSlot(handle, slot))
             return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        const std::shared_ptr<Source>& source = slot.source;
         IvpBuffer* out = OutputBuffer(request, response, 0);
         if (out == nullptr)
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
@@ -549,7 +608,7 @@ namespace imageloader
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "INFO output buffer is too small");
         IvpLoadInstanceDesc desc;
-        FillInstanceDesc(desc, handle, *source);
+        FillInstanceDesc(desc, handle, *source, slot.gpu_budget_bytes);
         std::memcpy(out->data, &desc, sizeof(desc));
         SetBufferDesc(*out, sizeof(desc), 1, 1, 1, sizeof(desc),
             IVP_FORMAT_BYTES);
@@ -731,6 +790,8 @@ namespace imageloader
 
         // Queue only the prefix that still fits the in-flight budget; the rest is
         // dropped because PREFETCH is a hint and must not fail a viewer.
+        const uint64_t prefetch_budget_bytes =
+            PrefetchBudgetFor(source->CpuBudget());
         const std::shared_ptr<std::atomic<uint64_t>> pending = prefetch_pending_bytes_;
         const uint64_t already = pending->load();
         std::vector<IvpLoadPrefetchItem> queued;
@@ -748,7 +809,7 @@ namespace imageloader
                                                            : level.tile_height;
             const uint64_t estimate = static_cast<uint64_t>(tile_w) * tile_h *
                 FormatBytesPerPixel(format);
-            if (already + queued_bytes + estimate > kPrefetchBudgetBytes)
+            if (already + queued_bytes + estimate > prefetch_budget_bytes)
                 continue;
             queued.push_back(item);
             queued_bytes += estimate;
@@ -952,6 +1013,39 @@ namespace imageloader
             std::memcpy(info_buf->data, &meta, sizeof(meta));
             SetBufferDesc(*info_buf, sizeof(meta), 1, 1, 1, sizeof(meta),
                 IVP_FORMAT_BYTES);
+        }
+        SetOk(response);
+        return IVP_STATUS_OK;
+    }
+
+    IvpStatus Session::SetBudget(const IvpInvokeRequest& request,
+        IvpInvokeResponse& response)
+    {
+        IvpLoadBudgetRequest budget_req{};
+        std::string error;
+        if (!ReadConfigStruct(request, IVP_LOAD_CONFIG_SET_BUDGET, budget_req,
+                error))
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT, error);
+        if (budget_req.flags != 0 || budget_req.reserved != 0)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "SET_BUDGET flags/reserved must be zero");
+        if (budget_req.handle == 0)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "SET_BUDGET handle must be non-zero");
+        SourceSlot slot;
+        if (!FindSlot(budget_req.handle, slot))
+            return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
+        // A zero field leaves that side alone, so a host reacting to CPU pressure
+        // never has to restate the GPU budget (and vice versa). Too-small values
+        // are clamped inside Source; INFO reports what was actually taken.
+        if (budget_req.cpu_budget_bytes != 0)
+            slot.source->SetCpuBudget(budget_req.cpu_budget_bytes);
+        if (budget_req.gpu_budget_bytes != 0)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = sources_.find(budget_req.handle);
+            if (it != sources_.end())
+                it->second.gpu_budget_bytes = budget_req.gpu_budget_bytes;
         }
         SetOk(response);
         return IVP_STATUS_OK;

@@ -15,6 +15,7 @@ namespace imageloader
         case IVP_LOAD_PREFETCH: return "PREFETCH";
         case IVP_LOAD_CLOSE: return "CLOSE";
         case IVP_LOAD_READ_VIEW: return "READ_VIEW";
+        case IVP_LOAD_SET_BUDGET: return "SET_BUDGET";
         default: return nullptr;
         }
     }
@@ -30,12 +31,13 @@ namespace imageloader
         case IVP_LOAD_CONFIG_PREFETCH: return "IVP_LOAD_CONFIG_PREFETCH";
         case IVP_LOAD_CONFIG_CLOSE: return "IVP_LOAD_CONFIG_CLOSE";
         case IVP_LOAD_CONFIG_READ_VIEW: return "IVP_LOAD_CONFIG_READ_VIEW";
+        case IVP_LOAD_CONFIG_SET_BUDGET: return "IVP_LOAD_CONFIG_SET_BUDGET";
         default: return nullptr;
         }
     }
 
     bool IsSupportedOpcode(uint32_t opcode)
     {
-        return opcode >= IVP_LOAD_PROBE && opcode <= IVP_LOAD_READ_VIEW;
+        return opcode >= IVP_LOAD_PROBE && opcode <= IVP_LOAD_SET_BUDGET;
     }
 } // namespace imageloader

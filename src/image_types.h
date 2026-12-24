@@ -12,6 +12,11 @@ namespace imageloader
     constexpr uint64_t kDefaultMaxTilePixels = 64ull * 1024ull * 1024ull;
     constexpr uint64_t kMaxTileBytes = 1024ull * 1024ull * 1024ull;
     constexpr uint64_t kDefaultCacheBytes = 512ull * 1024ull * 1024ull;
+    // Smallest CPU budget the plugin accepts from the host. A 1920x1080 viewport
+    // at 1:1 covers 40-45 tiles (~23 MiB decoded as RGBA16), and the prefetch
+    // queue plus the adjacent-level blend sit on top of that, so a smaller budget
+    // could not hold one frame's working set and would evict as fast as it fills.
+    constexpr uint64_t kMinCacheBytes = 32ull * 1024ull * 1024ull;
 
     struct LevelInfo
     {
