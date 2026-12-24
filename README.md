@@ -108,6 +108,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - CPU 缓存预算可由宿主下发：`OPEN` 带 `IvpLoadOpenRequest` 或运行期 `SET_BUDGET`，低于 32 MiB 抬到下限，`INFO` 回真实值与峰值；预取队列按 `预算/4` 派生（下限 8 MiB），缩预算时立即按 LRU 淘汰，未下发时仍是默认 512 MiB。
 - `READ_VIEW` 的 `view_id` 按宿主手势代次比较（单调，0 视为未指定）：新代次一到，旧请求丢块并带 `PARTIAL` 返回，排队中的 `PREFETCH` 也随之提前结束。
 - 解码收在 `IDecodeBackend` 接缝后（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：适配器只定位压缩块，后端解字节流（none/PackBits/LZW/Deflate）或直接出像素（JPEG + `JPEGTables`）；`BackendSet` 按会话首选后端排序、逐候选尝试，非 CPU 后端失败计 `hardware_fallbacks` 后继续下探，CPU 失败才是真错误。
+- 视口输出直写宿主缓冲：`RenderView` 按宿主 stride 采样落笔（`IVP_LOAD_CAP_SHARED_OUTPUT` 已置位，shared arena 无需二次拷贝），行尾 padding 不写，被新代次取代时未采样行清零并报 `PARTIAL`。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 
 尚未实现：GPU 上下文与 D3D11/D3D12 硬件解码、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存、共享内存输出；GPU 预算字段已进契约并在 `INFO` 回传，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。

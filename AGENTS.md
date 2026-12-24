@@ -31,6 +31,7 @@ ImageViewer 宿主
 - `IvpLoadViewRequest::view_id` 是宿主手势代次，`ViewGeneration` 单调记录（0 表示未指定、恒为最新）：`READ_VIEW` 开头的 `Begin` 让旧请求在 `decode_one` 与采样循环里被判为过期，丢掉的瓦片计入 `tiles_missing` 并返回 `IVP_LOAD_INFO_PARTIAL`；`PREFETCH` job 记住排队时的代次，新代次到达即提前结束。新增并发路径时沿用这套「代次检查」，不要用时间戳或请求 id 猜新旧。
 - TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、Predictor、Planar、调色板、JPEG tile/JPEGTables）与单块 JPEG/PNG 解码。单块 `PROBE`/`OPEN` 只解析 JPEG SOF / PNG IHDR+tRNS，不整文件解码；PNG `tRNS` 会报告 alpha 格式。
 - `READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现；AREA 对越界采样按透明黑计权，AREA 与双线性混合使用预乘 alpha，无 alpha 输出合成到黑底，`DRAFT` 报告 `APPROXIMATE`。`READ_TILE`/`READ_VIEW` 输出各有默认 256 MiB 预算。
+- `READ_VIEW` 直接写宿主输出缓冲（`RenderView` 收 `dst + stride`，`CAP_SHARED_OUTPUT` 已置位）：不要再引入私有整幅缓冲或逐行 `memcpy`；行尾 padding 不写，被取代而提前退出时未采样的尾部行必须清零，别把 arena 旧内容当本帧返回。
 - 采样热路径是网格化的（P1-6）：每层已解码瓦片摊成稀疏网格，抽头只做索引；改 `view_renderer` 时不要退回逐抽头 `unordered_map` 查找与逐通道 switch。
 - 解码已抽出后端接缝（`IDecodeBackend` + `BackendSet`，见下「格式与后端要点」）：`FormatAdapter` 只做块定位与 predictor/planar 交织，熵解码与像素产出都在后端；新增硬件后端只注册、不改 `format_tiff`。
 - 内存预算由宿主下发（`IvpLoadOpenRequest` / `IVP_LOAD_SET_BUDGET`，能力位 `IVP_LOAD_CAP_HOST_BUDGET`）：下限 32 MiB、过小抬到下限而不报错，预取预算为 `max(8 MiB, 预算/4)`。
