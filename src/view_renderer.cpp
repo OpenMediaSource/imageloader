@@ -279,6 +279,34 @@ namespace imageloader
             plan.info_flags |= IVP_LOAD_INFO_APPROXIMATE;
         plan.effective_filter = eff;
 
+        // Adjacent-level blend (§8.2): a pyramid level picked for a shrinking
+        // view always has a level-space footprint >= 1, so the coarse level shows
+        // up as a soft upscale. Mixing in the next finer level, weighted by
+        // log2(footprint), restores detail without decoding level 0.
+        plan.blend_level = chosen;
+        plan.blend_weight = 0.0;
+        const double footprint = std::max(plan.footprint_x, plan.footprint_y);
+        if (chosen > 0 && eff != IVP_LOAD_FILTER_NEAREST &&
+            footprint > 1.0 + 1e-9)
+        {
+            const double weight = std::min(1.0, std::log2(footprint));
+            if (weight > 0.02)
+            {
+                const LevelInfo& fine = source.Level(chosen - 1);
+                const double fx = static_cast<double>(fine.width) /
+                    static_cast<double>(base.width);
+                const double fy = static_cast<double>(fine.height) /
+                    static_cast<double>(base.height);
+                plan.blend_level = chosen - 1;
+                plan.blend_weight = weight;
+                plan.bx0 = request.src_x * fx;
+                plan.by0 = request.src_y * fy;
+                plan.bw = request.src_width * fx;
+                plan.bh = request.src_height * fy;
+                plan.info_flags |= IVP_LOAD_INFO_LOD_BLEND;
+            }
+        }
+
         const double base_w = static_cast<double>(base.width);
         const double base_h = static_cast<double>(base.height);
         const double eps = 1e-9;
@@ -308,56 +336,70 @@ namespace imageloader
         pixels.assign(out_bytes, 0);
 
         const LevelInfo& level = source.Level(plan.level);
-        const uint32_t tile_w = level.tile_width == 0 ? level.width
-                                                      : level.tile_width;
-        const uint32_t tile_h = level.tile_height == 0 ? level.height
-                                                       : level.tile_height;
-        const uint32_t tiles_x = level.tile_width == 0 ? 1u : level.tiles_x;
-        const uint32_t tiles_y = level.tile_height == 0 ? 1u : level.tiles_y;
+        const bool has_blend = plan.blend_level != plan.level &&
+            plan.blend_weight > 0.0 && plan.blend_level < source.LevelCount();
+        const LevelInfo& blend_level_info =
+            source.Level(has_blend ? plan.blend_level : plan.level);
 
         const double margin = 2.0;
-        uint32_t tx0 = 0;
-        uint32_t ty0 = 0;
-        uint32_t tx1 = 0;
-        uint32_t ty1 = 0;
-        const bool has_tiles = TileRange(level, plan.lx0 - margin,
-            plan.ly0 - margin, plan.lx0 + plan.lw + margin,
-            plan.ly0 + plan.lh + margin, tx0, ty0, tx1, ty1);
 
         std::unordered_map<uint64_t, std::shared_ptr<const DecodedTile>> tiles;
+        std::unordered_map<uint64_t, std::shared_ptr<const DecodedTile>>
+            blend_tiles;
         uint64_t hits = 0;
         uint64_t decoded = 0;
         uint64_t missing = 0;
         uint64_t source_bytes = 0;
         bool partial = false;
 
-        if (has_tiles)
+        struct TileSlot
         {
-            struct TileSlot
-            {
-                uint32_t tx = 0;
-                uint32_t ty = 0;
-                bool hit = false;
-                bool superseded = false;
-                uint64_t bytes = 0;
-                IvpStatus status = IVP_STATUS_OK;
-                std::shared_ptr<const DecodedTile> tile;
-                std::string error;
-            };
+            uint32_t tx = 0;
+            uint32_t ty = 0;
+            bool blend = false;
+            bool hit = false;
+            bool superseded = false;
+            uint64_t bytes = 0;
+            IvpStatus status = IVP_STATUS_OK;
+            std::shared_ptr<const DecodedTile> tile;
+            std::string error;
+        };
 
+        std::vector<TileSlot> slots;
+        const auto collect = [&slots, margin](const LevelInfo& lv, double x0,
+                                double y0, double w, double h, bool blend) {
+            uint32_t tx0 = 0;
+            uint32_t ty0 = 0;
+            uint32_t tx1 = 0;
+            uint32_t ty1 = 0;
+            if (!TileRange(lv, x0 - margin, y0 - margin, x0 + w + margin,
+                    y0 + h + margin, tx0, ty0, tx1, ty1))
+            {
+                return;
+            }
             const uint32_t columns = tx1 - tx0 + 1;
             const uint32_t rows = ty1 - ty0 + 1;
-            std::vector<TileSlot> slots(static_cast<size_t>(columns) * rows);
             for (uint32_t row = 0; row < rows; ++row)
             {
                 for (uint32_t col = 0; col < columns; ++col)
                 {
-                    TileSlot& slot = slots[static_cast<size_t>(row) * columns + col];
+                    TileSlot slot;
                     slot.tx = tx0 + col;
                     slot.ty = ty0 + row;
+                    slot.blend = blend;
+                    slots.push_back(std::move(slot));
                 }
             }
+        };
+        collect(level, plan.lx0, plan.ly0, plan.lw, plan.lh, false);
+        if (has_blend)
+        {
+            collect(blend_level_info, plan.bx0, plan.by0, plan.bw, plan.bh,
+                true);
+        }
 
+        if (!slots.empty())
+        {
             // Every worker owns exactly one slot, so decoding needs no lock; the
             // aggregation below runs back on the calling thread and keeps the
             // result independent of the worker count and finish order.
@@ -375,7 +417,8 @@ namespace imageloader
                     slot.superseded = true;
                     return;
                 }
-                slot.status = source.GetTile(plan.level, slot.tx, slot.ty,
+                const uint32_t layer = slot.blend ? plan.blend_level : plan.level;
+                slot.status = source.GetTile(layer, slot.tx, slot.ty,
                     plan.internal_format, kDefaultMaxTilePixels, plan.no_cache,
                     slot.tile, slot.hit, slot.bytes, slot.error, cancelled);
             };
@@ -419,37 +462,44 @@ namespace imageloader
                     ++hits;
                 else
                     ++decoded;
-                tiles.emplace(AlignTileKey(slot.tx, slot.ty), std::move(slot.tile));
+                auto& target = slot.blend ? blend_tiles : tiles;
+                target.emplace(AlignTileKey(slot.tx, slot.ty),
+                    std::move(slot.tile));
             }
         }
 
-        auto FetchLevelPixel = [&](int64_t ix, int64_t iy, Rgba16& out) -> bool {
+        auto FetchLevelPixel = [&](bool blend, int64_t ix, int64_t iy,
+                                   Rgba16& out) -> bool {
+            const LevelInfo& lv = blend ? blend_level_info : level;
+            const auto& map = blend ? blend_tiles : tiles;
             if (ix < 0 || iy < 0 ||
-                ix >= static_cast<int64_t>(level.width) ||
-                iy >= static_cast<int64_t>(level.height))
+                ix >= static_cast<int64_t>(lv.width) ||
+                iy >= static_cast<int64_t>(lv.height))
                 return false;
+            const uint32_t tw = lv.tile_width == 0 ? lv.width : lv.tile_width;
+            const uint32_t th = lv.tile_height == 0 ? lv.height : lv.tile_height;
             const uint32_t ux = static_cast<uint32_t>(ix);
             const uint32_t uy = static_cast<uint32_t>(iy);
-            const uint32_t tx = ux / tile_w;
-            const uint32_t ty = uy / tile_h;
-            auto it = tiles.find(AlignTileKey(tx, ty));
-            if (it == tiles.end() || !it->second)
+            const uint32_t tx = ux / tw;
+            const uint32_t ty = uy / th;
+            auto it = map.find(AlignTileKey(tx, ty));
+            if (it == map.end() || !it->second)
                 return false;
-            return ReadRgba16(*it->second, ux - tx * tile_w, uy - ty * tile_h,
-                out);
+            return ReadRgba16(*it->second, ux - tx * tw, uy - ty * th, out);
         };
 
-        auto SampleAt = [&](double sx, double sy, double fw_x, double fw_y,
-                            uint32_t filter, Rgba16& out) -> bool {
-            const double w = static_cast<double>(level.width);
-            const double h = static_cast<double>(level.height);
+        auto SampleAt = [&](bool blend, double sx, double sy, double fw_x,
+                            double fw_y, uint32_t filter, Rgba16& out) -> bool {
+            const LevelInfo& lv = blend ? blend_level_info : level;
+            const double w = static_cast<double>(lv.width);
+            const double h = static_cast<double>(lv.height);
             if (!(sx >= 0.0 && sx < w && sy >= 0.0 && sy < h))
                 return false;
             if (filter == IVP_LOAD_FILTER_NEAREST)
             {
                 const int64_t ix = static_cast<int64_t>(std::floor(sx));
                 const int64_t iy = static_cast<int64_t>(std::floor(sy));
-                if (!FetchLevelPixel(ix, iy, out))
+                if (!FetchLevelPixel(blend, ix, iy, out))
                 {
                     out = {0, 0, 0, 0};
                     return false;
@@ -490,11 +540,11 @@ namespace imageloader
                             continue;
                         const double weight = wx * wy;
                         if (ix < 0 || iy < 0 ||
-                            ix >= static_cast<int64_t>(level.width) ||
-                            iy >= static_cast<int64_t>(level.height))
+                            ix >= static_cast<int64_t>(lv.width) ||
+                            iy >= static_cast<int64_t>(lv.height))
                             continue;
                         Rgba16 p{0, 0, 0, 0};
-                        if (!FetchLevelPixel(ix, iy, p))
+                        if (!FetchLevelPixel(blend, ix, iy, p))
                             continue;
                         const double alpha = static_cast<double>(p.a) / 65535.0;
                         const double weighted = weight * alpha;
@@ -533,11 +583,11 @@ namespace imageloader
             const int64_t y1 = y0 + 1;
             auto clamp_x = [&](int64_t x) -> int64_t {
                 return std::max<int64_t>(0, std::min<int64_t>(
-                    static_cast<int64_t>(level.width) - 1, x));
+                    static_cast<int64_t>(lv.width) - 1, x));
             };
             auto clamp_y = [&](int64_t y) -> int64_t {
                 return std::max<int64_t>(0, std::min<int64_t>(
-                    static_cast<int64_t>(level.height) - 1, y));
+                    static_cast<int64_t>(lv.height) - 1, y));
             };
             const int64_t cx0 = clamp_x(x0);
             const int64_t cx1 = clamp_x(x1);
@@ -547,10 +597,10 @@ namespace imageloader
             Rgba16 p10{0, 0, 0, 0};
             Rgba16 p01{0, 0, 0, 0};
             Rgba16 p11{0, 0, 0, 0};
-            const bool any = FetchLevelPixel(cx0, cy0, p00) |
-                FetchLevelPixel(cx1, cy0, p10) |
-                FetchLevelPixel(cx0, cy1, p01) |
-                FetchLevelPixel(cx1, cy1, p11);
+            const bool any = FetchLevelPixel(blend, cx0, cy0, p00) |
+                FetchLevelPixel(blend, cx1, cy0, p10) |
+                FetchLevelPixel(blend, cx0, cy1, p01) |
+                FetchLevelPixel(blend, cx1, cy1, p11);
             if (!any)
                 return false;
             const Rgba16 samples[4] = {p00, p10, p01, p11};
@@ -591,8 +641,36 @@ namespace imageloader
         const double d_out_w = static_cast<double>(plan.out_width);
         const double d_out_h = static_cast<double>(plan.out_height);
         const bool output_has_alpha = FormatHasAlpha(plan.format);
-        double fw_x = plan.footprint_x;
-        double fw_y = plan.footprint_y;
+        const double fw_x = plan.footprint_x;
+        const double fw_y = plan.footprint_y;
+        const bool rotated_view = plan.rotation == 90 || plan.rotation == 270;
+        const double bfw_x = has_blend
+            ? (rotated_view ? plan.bh : plan.bw) / d_out_w
+            : 1.0;
+        const double bfw_y = has_blend
+            ? (rotated_view ? plan.bw : plan.bh) / d_out_h
+            : 1.0;
+        const double coarse_weight = 1.0 - plan.blend_weight;
+
+        // Trilinear mix in premultiplied space so alpha and colour stay
+        // consistent when the two levels disagree on coverage.
+        const auto blend_levels = [](const Rgba16& a, double wa, const Rgba16& b,
+                                      double wb) -> Rgba16 {
+            const double aa = (static_cast<double>(a.a) / 65535.0) * wa;
+            const double ab = (static_cast<double>(b.a) / 65535.0) * wb;
+            const double sum = aa + ab;
+            if (!(sum > 1e-9))
+                return Rgba16{0, 0, 0, 0};
+            const auto mix = [aa, ab, sum](uint16_t va, uint16_t vb) {
+                const double v = (static_cast<double>(va) * aa +
+                                     static_cast<double>(vb) * ab) /
+                    sum;
+                return static_cast<uint16_t>(v + 0.5);
+            };
+            const double alpha = std::min(65535.0, sum * 65535.0);
+            return Rgba16{mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b),
+                static_cast<uint16_t>(alpha + 0.5)};
+        };
 
         for (uint32_t dy = 0; dy < plan.out_height; ++dy)
         {
@@ -633,8 +711,21 @@ namespace imageloader
                 const double sx = plan.lx0 + u0 * plan.lw;
                 const double sy = plan.ly0 + v0 * plan.lh;
                 Rgba16 pixel{0, 0, 0, 0};
-                if (!SampleAt(sx, sy, fw_x, fw_y, plan.effective_filter, pixel))
+                if (!SampleAt(false, sx, sy, fw_x, fw_y, plan.effective_filter,
+                        pixel))
                     pixel = {0, 0, 0, 0};
+                if (has_blend)
+                {
+                    const double bx = plan.bx0 + u0 * plan.bw;
+                    const double by = plan.by0 + v0 * plan.bh;
+                    Rgba16 fine{0, 0, 0, 0};
+                    if (SampleAt(true, bx, by, bfw_x, bfw_y,
+                            plan.effective_filter, fine))
+                    {
+                        pixel = blend_levels(pixel, coarse_weight, fine,
+                            plan.blend_weight);
+                    }
+                }
                 if (!output_has_alpha && pixel.a < 65535)
                 {
                     const double alpha = static_cast<double>(pixel.a) / 65535.0;
@@ -656,7 +747,11 @@ namespace imageloader
         info = IvpLoadViewInfo{};
         info.struct_size = sizeof(IvpLoadViewInfo);
         info.level = plan.level;
-        info.flags = plan.info_flags | (partial ? IVP_LOAD_INFO_PARTIAL : 0u);
+        // Report what this call actually did: a plan that asks for a blend but
+        // whose second level produced nothing must not claim LOD_BLEND.
+        info.flags = (plan.info_flags & ~IVP_LOAD_INFO_LOD_BLEND) |
+            (has_blend ? IVP_LOAD_INFO_LOD_BLEND : 0u) |
+            (partial ? IVP_LOAD_INFO_PARTIAL : 0u);
         info.quality_achieved = plan.quality;
         info.source_bytes = source_bytes;
         info.tiles_hit = hits;

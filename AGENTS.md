@@ -31,6 +31,7 @@ ImageViewer 宿主
 - `IvpLoadViewRequest::view_id` 是宿主手势代次，`ViewGeneration` 单调记录（0 表示未指定、恒为最新）：`READ_VIEW` 开头的 `Begin` 让旧请求在 `decode_one` 与采样循环里被判为过期，丢掉的瓦片计入 `tiles_missing` 并返回 `IVP_LOAD_INFO_PARTIAL`；`PREFETCH` job 记住排队时的代次，新代次到达即提前结束。新增并发路径时沿用这套「代次检查」，不要用时间戳或请求 id 猜新旧。
 - TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、Predictor、Planar、调色板、JPEG tile/JPEGTables）与单块 JPEG/PNG 解码。单块 `PROBE`/`OPEN` 只解析 JPEG SOF / PNG IHDR+tRNS，不整文件解码；PNG `tRNS` 会报告 alpha 格式。
 - `READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现；AREA 对越界采样按透明黑计权，AREA 与双线性混合使用预乘 alpha，无 alpha 输出合成到黑底，`DRAFT` 报告 `APPROXIMATE`。`READ_TILE`/`READ_VIEW` 输出各有默认 256 MiB 预算。
+- 相邻层混合：`PlanView` 在选定层 `footprint > 1` 且更细层存在时给出 `blend_level` 与 `log2(footprint)` 权重，`RenderView` 为两层各取一次瓦片（槽位带层号）后逐像素在预乘空间混合；只有真正混合时才置 `IVP_LOAD_INFO_LOD_BLEND`，`NEAREST`（含 DRAFT）不混合。启用混合时 `tiles_hit/tiles_decoded/tiles_missing` 统计的是两层合计。
 - GPU/D3D11/D3D12、JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、持久化预瓦片、LOD 混合与真实 GPU 缓存尚未实现，对应格式应明确返回不支持。
 - 畸形容器必须被有界拒绝，而不是先分配再失败：`FileReader::ReadVector` 先校验 `offset/size` 再 `resize`；TIFF 的目录链/SubIFD 用 visited 集合与 `depth < 8` 限深，`tiles_x*tiles_y*planes` 受 `kMaxIndexEntries` 约束，标签读取受 `kMaxTagBytes`、瓦片载荷受 `kMaxCompressedTileBytes`/`kMaxTilePayloadBytes` 约束。新增解析路径时沿用这些上限，不要在 `resize`/`assign` 之后再校验长度。
 - 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.3.0、契约版本 2）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。

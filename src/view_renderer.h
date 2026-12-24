@@ -38,6 +38,15 @@ namespace imageloader
         double lh = 0.0;
         double footprint_x = 0.0;
         double footprint_y = 0.0;
+        // Adjacent-level blend: when `level` is coarser than the view needs, the
+        // next finer level is mixed in with `blend_weight` (0..1). `blend_level
+        // == level` means no blend.
+        uint32_t blend_level = 0;
+        double blend_weight = 0.0;
+        double bx0 = 0.0;
+        double by0 = 0.0;
+        double bw = 0.0;
+        double bh = 0.0;
     };
 
     IvpStatus PlanView(const Source& source, const IvpLoadViewRequest& request,

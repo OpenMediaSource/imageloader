@@ -2107,6 +2107,86 @@ int main()
     }
 
     {
+        // A viewport whose scale sits between two pyramid levels must sample both
+        // and mix them, not show an upscaled coarse level. The fixture's levels
+        // hold deliberately different values so the mix is observable.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_lod_blend.tif").string();
+        {
+            const std::vector<uint8_t> file = MakeBigTiffPyramid();
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        std::shared_ptr<imageloader::Source> source;
+        std::string error;
+        Check(imageloader::Source::Open(path, source, error) == IVP_STATUS_OK,
+            "LOD blend source opens");
+        IvpLoadViewRequest rv{};
+        rv.struct_size = sizeof(rv);
+        rv.src_width = 3.2;
+        rv.src_height = 3.2;
+        rv.dst_width = 1;
+        rv.dst_height = 1;
+        rv.format = IVP_FORMAT_RGB8;
+        rv.quality = IVP_LOAD_QUALITY_NORMAL;
+        imageloader::ViewPlan plan;
+        Check(imageloader::PlanView(*source, rv, plan, error) == IVP_STATUS_OK,
+            "LOD blend plan succeeds");
+        Check(plan.level == 1 && plan.blend_level == 0 &&
+                (plan.info_flags & IVP_LOAD_INFO_LOD_BLEND) != 0,
+            "between-level scale reports LOD_BLEND");
+        Check(plan.blend_weight > 0.5 && plan.blend_weight < 1.0,
+            "blend weight follows log2 of the level footprint");
+
+        const std::function<bool()> none;
+        std::vector<uint8_t> blended;
+        std::vector<uint8_t> coarse;
+        std::vector<uint8_t> fine;
+        IvpLoadViewInfo blended_meta{};
+        IvpLoadViewInfo coarse_meta{};
+        IvpLoadViewInfo fine_meta{};
+        imageloader::ViewPlan coarse_plan = plan;
+        coarse_plan.blend_level = coarse_plan.level;
+        coarse_plan.blend_weight = 0.0;
+        imageloader::ViewPlan fine_plan = plan;
+        fine_plan.blend_weight = 1.0;
+        Check(imageloader::RenderView(*source, plan, nullptr, blended,
+                  blended_meta, none, none, error) == IVP_STATUS_OK,
+            "blended view renders");
+        Check(imageloader::RenderView(*source, coarse_plan, nullptr, coarse,
+                  coarse_meta, none, none, error) == IVP_STATUS_OK,
+            "coarse-only view renders");
+        Check(imageloader::RenderView(*source, fine_plan, nullptr, fine,
+                  fine_meta, none, none, error) == IVP_STATUS_OK,
+            "fine-only view renders");
+        Check((blended_meta.flags & IVP_LOAD_INFO_LOD_BLEND) != 0 &&
+                (coarse_meta.flags & IVP_LOAD_INFO_LOD_BLEND) == 0,
+            "LOD_BLEND flag reflects the plan");
+        Check(blended.size() == 3 && coarse.size() == 3 && fine.size() == 3,
+            "blended view keeps the 1x1 RGB8 geometry");
+        if (blended.size() == 3 && coarse.size() == 3 && fine.size() == 3)
+        {
+            bool between = true;
+            for (size_t i = 0; i < 3; ++i)
+            {
+                const int lo = std::min<int>(coarse[i], fine[i]) - 1;
+                const int hi = std::max<int>(coarse[i], fine[i]) + 1;
+                if (blended[i] < lo || blended[i] > hi)
+                    between = false;
+            }
+            Check(between, "blended colour stays between the two levels");
+            // The levels differ by more than rounding, so the blend must move the
+            // red channel off the coarse value.
+            Check(blended[0] != coarse[0] && blended[0] != fine[0],
+                "blended colour mixes both levels");
+        }
+        source.reset();
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+    }
+
+    {
         // view_id is the host gesture generation: work queued for an older
         // gesture is dropped and the frame reports PARTIAL, so a pan/zoom burst
         // cannot starve the view the user is actually looking at.
