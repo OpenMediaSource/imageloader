@@ -257,7 +257,7 @@ namespace imageloader
                 error = "deflate tile expands past expected size";
                 return IVP_STATUS_PLUGIN_ERROR;
             }
-            if (zret != Z_STREAM_END && produced < min_expected)
+            if (zret != Z_STREAM_END)
             {
                 error = "deflate stream is truncated";
                 return IVP_STATUS_PLUGIN_ERROR;

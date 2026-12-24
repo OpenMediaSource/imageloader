@@ -177,6 +177,11 @@ namespace imageloader
                                               : static_cast<uint32_t>(us));
         if (status != IVP_STATUS_OK)
             return status;
+        if (cancelled && cancelled())
+        {
+            error = "request cancelled";
+            return IVP_STATUS_CANCELLED;
+        }
         bytes_read = tile->source_bytes;
         cache_.Put(key, tile, !no_cache);
         out = std::move(tile);

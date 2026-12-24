@@ -20,6 +20,131 @@ namespace imageloader
                 (static_cast<uint32_t>(p[2]) << 8) | p[3];
         }
 
+        uint16_t ReadBe16(const uint8_t* p)
+        {
+            return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+        }
+
+        bool PngHasTrns(std::shared_ptr<FileReader> file, bool& has_trns,
+            std::string& error)
+        {
+            has_trns = false;
+            uint64_t offset = 8;
+            const uint64_t size = file->Size();
+            uint32_t chunks = 0;
+            while (offset + 12 <= size)
+            {
+                if (++chunks > 4096)
+                {
+                    error = "PNG has too many chunks before image data";
+                    return false;
+                }
+                uint8_t chunk[8] = {};
+                if (!file->ReadAt(offset, chunk, sizeof(chunk), error))
+                    return false;
+                const uint32_t length = ReadBe32(chunk);
+                if (static_cast<uint64_t>(length) > size - offset - 12)
+                {
+                    error = "PNG chunk is truncated";
+                    return false;
+                }
+                if (std::memcmp(chunk + 4, "tRNS", 4) == 0)
+                    has_trns = true;
+                if (std::memcmp(chunk + 4, "IDAT", 4) == 0)
+                    return true;
+                if (std::memcmp(chunk + 4, "IEND", 4) == 0)
+                {
+                    error = "PNG image data is missing";
+                    return false;
+                }
+                offset += 12u + static_cast<uint64_t>(length);
+            }
+            error = "PNG image data is missing";
+            return false;
+        }
+
+        bool ReadJpegHeader(std::shared_ptr<FileReader> file, uint32_t& width,
+            uint32_t& height, uint32_t& components, std::string& error)
+        {
+            const uint64_t size = file->Size();
+            uint64_t offset = 2;
+            uint32_t segments = 0;
+            while (offset + 2 <= size)
+            {
+                if (++segments > 65536)
+                {
+                    error = "JPEG has too many marker segments";
+                    return false;
+                }
+                uint8_t byte = 0;
+                if (!file->ReadAt(offset, &byte, 1, error))
+                    return false;
+                if (byte != 0xff)
+                {
+                    error = "JPEG marker prefix is missing";
+                    return false;
+                }
+                uint8_t marker = 0xff;
+                while (marker == 0xff && offset + 1 < size)
+                {
+                    ++offset;
+                    if (!file->ReadAt(offset, &marker, 1, error))
+                        return false;
+                }
+                ++offset;
+                if (marker == 0xd9 || marker == 0xda)
+                {
+                    error = "JPEG has no supported frame header";
+                    return false;
+                }
+                if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7))
+                    continue;
+                if (marker == 0xd8 || offset + 2 > size)
+                {
+                    error = "JPEG marker is truncated";
+                    return false;
+                }
+                uint8_t length_bytes[2] = {};
+                if (!file->ReadAt(offset, length_bytes, sizeof(length_bytes),
+                        error))
+                    return false;
+                const uint32_t segment_length = ReadBe16(length_bytes);
+                if (segment_length < 2 || segment_length > size - offset)
+                {
+                    error = "JPEG marker segment is truncated";
+                    return false;
+                }
+                const bool is_sof =
+                    (marker >= 0xc0 && marker <= 0xc3) ||
+                    (marker >= 0xc5 && marker <= 0xc7) ||
+                    (marker >= 0xc9 && marker <= 0xcb) ||
+                    (marker >= 0xcd && marker <= 0xcf);
+                if (is_sof)
+                {
+                    if (segment_length < 8)
+                    {
+                        error = "JPEG frame header is truncated";
+                        return false;
+                    }
+                    uint8_t sof[6] = {};
+                    if (!file->ReadAt(offset + 2, sof, sizeof(sof), error))
+                        return false;
+                    height = ReadBe16(sof + 1);
+                    width = ReadBe16(sof + 3);
+                    components = sof[5];
+                    if (width == 0 || height == 0 || components == 0)
+                    {
+                        error = "JPEG frame header has invalid dimensions";
+                        return false;
+                    }
+                    return true;
+                }
+                offset += segment_length;
+            }
+            error = "JPEG frame header is missing";
+            return false;
+        }
+
         class SingleImageAdapter : public FormatAdapter
         {
         public:
@@ -179,6 +304,7 @@ namespace imageloader
         }
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t info_components = 0;
         uint32_t format = IVP_FORMAT_UNKNOWN;
         bool sixteen_bit = false;
         if (container == IVP_LOAD_CONTAINER_PNG)
@@ -200,30 +326,71 @@ namespace imageloader
                 error = "PNG has zero dimensions";
                 return IVP_STATUS_PLUGIN_ERROR;
             }
+            bool valid_depth = false;
             switch (color_type)
             {
             case 0:
-                sixteen_bit = bit_depth == 16;
-                format = sixteen_bit ? IVP_FORMAT_GRAY16 : IVP_FORMAT_GRAY8;
+                valid_depth = bit_depth == 1 || bit_depth == 2 ||
+                    bit_depth == 4 || bit_depth == 8 || bit_depth == 16;
                 break;
             case 2:
-                sixteen_bit = bit_depth == 16;
-                format = sixteen_bit ? IVP_FORMAT_RGB16 : IVP_FORMAT_RGB8;
+                valid_depth = bit_depth == 8 || bit_depth == 16;
+                break;
+            case 3:
+                valid_depth = bit_depth == 1 || bit_depth == 2 ||
+                    bit_depth == 4 || bit_depth == 8;
+                break;
+            case 4:
+            case 6:
+                valid_depth = bit_depth == 8 || bit_depth == 16;
+                break;
+            default:
+                error = "unsupported PNG color type";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            if (!valid_depth)
+            {
+                error = "invalid PNG bit depth for its color type";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            bool has_trns = false;
+            if (!PngHasTrns(file, has_trns, error))
+                return IVP_STATUS_PLUGIN_ERROR;
+            sixteen_bit = bit_depth == 16;
+            switch (color_type)
+            {
+            case 0:
+                format = has_trns ? (sixteen_bit ? IVP_FORMAT_RGBA16
+                                                 : IVP_FORMAT_RGBA8)
+                                  : (sixteen_bit ? IVP_FORMAT_GRAY16
+                                                 : IVP_FORMAT_GRAY8);
+                break;
+            case 2:
+                format = has_trns ? (sixteen_bit ? IVP_FORMAT_RGBA16
+                                                 : IVP_FORMAT_RGBA8)
+                                  : (sixteen_bit ? IVP_FORMAT_RGB16
+                                                 : IVP_FORMAT_RGB8);
                 break;
             case 3:
                 format = IVP_FORMAT_RGBA8;
                 break;
             case 4:
             case 6:
-                sixteen_bit = bit_depth == 16;
                 format = sixteen_bit ? IVP_FORMAT_RGBA16 : IVP_FORMAT_RGBA8;
                 break;
             default:
-                error = "unsupported PNG color type";
-                return IVP_STATUS_UNSUPPORTED;
+                break;
             }
             width = w;
             height = h;
+        }
+        else
+        {
+            if (!ReadJpegHeader(file, width, height, info_components, error))
+                return IVP_STATUS_PLUGIN_ERROR;
+            format = info_components == 1 ? IVP_FORMAT_GRAY8
+                                          : IVP_FORMAT_RGB8;
+            sixteen_bit = false;
         }
 
         if (file->Size() > kMaxSingleImageBytes)
@@ -231,27 +398,7 @@ namespace imageloader
             error = "single-block image file is too large to decode";
             return IVP_STATUS_OUT_OF_MEMORY;
         }
-        std::vector<uint8_t> encoded;
-        if (!file->ReadVector(0, file->Size(), encoded, error))
-            return IVP_STATUS_IO_ERROR;
-        uint32_t info_w = 0;
-        uint32_t info_h = 0;
-        uint32_t components = 0;
-        if (!StbInfo(encoded.data(), encoded.size(), info_w, info_h, components,
-                error))
-            return IVP_STATUS_UNSUPPORTED;
-        if (container == IVP_LOAD_CONTAINER_JPEG)
-        {
-            width = info_w;
-            height = info_h;
-            format = components == 1 ? IVP_FORMAT_GRAY8 : IVP_FORMAT_RGB8;
-            sixteen_bit = false;
-        }
-        else if (info_w != width || info_h != height)
-        {
-            error = "PNG probe reported inconsistent dimensions";
-            return IVP_STATUS_PLUGIN_ERROR;
-        }
+
 
         out = std::make_unique<SingleImageAdapter>(file, container, format,
             container == IVP_LOAD_CONTAINER_JPEG ? IVP_LOAD_CODEC_JPEG

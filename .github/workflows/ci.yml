@@ -1,7 +1,5 @@
 # Pull-request / push gate: compile the plugin shared library and run the
-# headless contract test. This is a build gate only; plugin loading, decoding
-# and the viewport pipeline are not exercised here (they need real sources and a
-# GPU sandbox).
+# headless contract and decode tests on native architectures.
 name: CI
 
 on:
@@ -68,9 +66,11 @@ jobs:
       - name: Build
         run: cmake --build build-linux-${{ matrix.arch }} --config Release --parallel
 
-      - name: Contract test (native only)
+      - name: Contract and decode tests (native only)
         if: matrix.arch == 'x64'
-        run: ./build-linux-x64/imageloader_contract_test
+        run: |
+          ./build-linux-x64/imageloader_contract_test
+          ./build-linux-x64/imageloader_decode_test
 
   macos:
     name: macOS / ${{ matrix.arch }}
@@ -91,5 +91,7 @@ jobs:
       - name: Build
         run: cmake --build build-macos-${{ matrix.arch }} --config Release --parallel
 
-      - name: Contract test
-        run: ./build-macos-${{ matrix.arch }}/imageloader_contract_test
+      - name: Contract and decode tests
+        run: |
+          ./build-macos-${{ matrix.arch }}/imageloader_contract_test
+          ./build-macos-${{ matrix.arch }}/imageloader_decode_test

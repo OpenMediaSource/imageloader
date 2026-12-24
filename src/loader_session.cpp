@@ -17,6 +17,9 @@ namespace imageloader
 {
     namespace
     {
+        constexpr uint64_t kMaxTilePayloadBytes = 256ull * 1024ull * 1024ull;
+        constexpr uint32_t kMaxPrefetchItems = 4096;
+
         void CopyError(IvpInvokeResponse& response, const std::string& text)
         {
             std::strncpy(response.error_text, text.c_str(), IVP_MAX_ERROR_TEXT - 1);
@@ -522,6 +525,9 @@ namespace imageloader
         const uint32_t bpp = FormatBytesPerPixel(format);
         const uint32_t row_bytes = actual_w * bpp;
         const uint64_t need = static_cast<uint64_t>(row_bytes) * actual_h;
+        if (need > kMaxTilePayloadBytes)
+            return Fail(response, IVP_STATUS_OUT_OF_MEMORY,
+                "READ_TILE output exceeds the default 256 MiB payload budget");
         IvpBuffer* out = OutputBuffer(request, response, 0);
         if (out == nullptr)
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
@@ -541,6 +547,9 @@ namespace imageloader
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "output stride is smaller than a tile row");
         const uint64_t total = static_cast<uint64_t>(stride) * actual_h;
+        if (total > kMaxTilePayloadBytes)
+            return Fail(response, IVP_STATUS_OUT_OF_MEMORY,
+                "READ_TILE payload exceeds the default 256 MiB budget");
         if (out->data == nullptr || out->desc.size < total)
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "READ_TILE output buffer is too small");
@@ -584,6 +593,9 @@ namespace imageloader
         if (header.reserved != 0)
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "PREFETCH reserved field must be zero");
+        if (header.item_count > kMaxPrefetchItems)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "PREFETCH item count is too large");
         const uint64_t items_bytes = static_cast<uint64_t>(header.item_count) *
             sizeof(IvpLoadPrefetchItem);
         if (items_bytes > request.config.size - sizeof(header))
@@ -594,6 +606,8 @@ namespace imageloader
             return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
         const uint8_t* base = static_cast<const uint8_t*>(request.config.data) +
             sizeof(header);
+        std::vector<IvpLoadPrefetchItem> items;
+        items.reserve(header.item_count);
         for (uint32_t i = 0; i < header.item_count; ++i)
         {
             IvpLoadPrefetchItem item{};
@@ -618,6 +632,29 @@ namespace imageloader
                 return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                     "PREFETCH tile coordinate out of range");
             }
+            items.push_back(item);
+        }
+
+        const auto cancelled = [this, &request]() {
+            return IsCancelled(request.request_id);
+        };
+        for (const IvpLoadPrefetchItem& item : items)
+        {
+            if (cancelled())
+                return Fail(response, IVP_STATUS_CANCELLED,
+                    "request cancelled");
+            const LevelInfo& level = source->Level(item.level);
+            const uint32_t format = IsSixteenBitFormat(level.format)
+                ? IVP_FORMAT_RGBA16
+                : IVP_FORMAT_RGBA8;
+            std::shared_ptr<const DecodedTile> tile;
+            bool cache_hit = false;
+            uint64_t bytes_read = 0;
+            const IvpStatus st = source->GetTile(item.level, item.tile_x,
+                item.tile_y, format, kDefaultMaxTilePixels, false, tile,
+                cache_hit, bytes_read, error, cancelled);
+            if (st != IVP_STATUS_OK)
+                return Fail(response, st, error);
         }
         SetOk(response);
         return IVP_STATUS_OK;

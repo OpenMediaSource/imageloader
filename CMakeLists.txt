@@ -126,5 +126,8 @@ if(IMAGELOADER_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_link_libraries(imageloader_decode_test PRIVATE imageloader_core ImagePluginSdk)
+    if(ZLIB_FOUND)
+        target_compile_definitions(imageloader_decode_test PRIVATE IMAGELOADER_HAVE_ZLIB=1)
+    endif()
     add_test(NAME imageloader_decode_test COMMAND imageloader_decode_test)
 endif()

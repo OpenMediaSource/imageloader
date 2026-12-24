@@ -14,7 +14,7 @@ echo   arm64  cross-compile build-win-arm64\Release\imageloader_plugin.dll
 echo.
 echo Options:
 echo   -Arch x64^|arm64^|both  Target architecture ^(default: x64^)
-echo   -Tests                  Also build and run the headless contract test
+echo   -Tests                  Also build and run the headless contract and decode tests
 echo   -h, --help              Show this help
 exit /b 0
 
@@ -116,9 +116,11 @@ rem ARM64 cross build only when that architecture can execute there; otherwise
 rem the x64 build covers it.
 if defined BUILD_TESTS (
     if /i "%TARGET_ARCH%"=="x64" (
-        call :run_cmake --build "%BUILD_DIR%" --config Release --target imageloader_contract_test
+        call :run_cmake --build "%BUILD_DIR%" --config Release --target imageloader_contract_test imageloader_decode_test
         if errorlevel 1 exit /b %ERRORLEVEL%
         "%BUILD_DIR%\Release\imageloader_contract_test.exe"
+        if errorlevel 1 exit /b %ERRORLEVEL%
+        "%BUILD_DIR%\Release\imageloader_decode_test.exe"
         if errorlevel 1 exit /b %ERRORLEVEL%
     )
 )

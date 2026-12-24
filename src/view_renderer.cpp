@@ -22,19 +22,10 @@ namespace imageloader
             return std::isfinite(v) != 0;
         }
 
-        Rgba16 Lerp(const Rgba16& a, const Rgba16& b, double t)
+        bool FormatHasAlpha(uint32_t format)
         {
-            auto mix = [t](uint16_t x, uint16_t y) -> uint16_t {
-                const double v = static_cast<double>(x) * (1.0 - t) +
-                    static_cast<double>(y) * t;
-                if (v <= 0.0)
-                    return 0;
-                if (v >= 65535.0)
-                    return 65535;
-                return static_cast<uint16_t>(v + 0.5);
-            };
-            return {mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b),
-                mix(a.a, b.a)};
+            return format == IVP_FORMAT_RGBA8 || format == IVP_FORMAT_BGRA8 ||
+                format == IVP_FORMAT_RGBA16;
         }
 
         uint64_t AlignTileKey(uint32_t tx, uint32_t ty)
@@ -265,7 +256,7 @@ namespace imageloader
         {
             if (request.quality == IVP_LOAD_QUALITY_DRAFT)
                 eff = IVP_LOAD_FILTER_NEAREST;
-            else if (std::max(plan.footprint_x, plan.footprint_y) > 1.25)
+            else if (std::max(plan.footprint_x, plan.footprint_y) > 1.0 + 1e-12)
                 eff = IVP_LOAD_FILTER_AREA;
             else
                 eff = IVP_LOAD_FILTER_BILINEAR;
@@ -273,13 +264,17 @@ namespace imageloader
         if (eff == IVP_LOAD_FILTER_LANCZOS3 ||
             eff == IVP_LOAD_FILTER_BICUBIC)
         {
-            // v0.1 ships the bilinear kernel for these; the result is still
-            // correctly scaled and antialiased by the AREA path when shrinking.
-            eff = IVP_LOAD_FILTER_BILINEAR;
+            // v0.1 uses the antialiased AREA kernel for shrinking and bilinear
+            // for enlargement; both preserve full-resolution coverage.
+            eff = std::max(plan.footprint_x, plan.footprint_y) > 1.0 + 1e-12
+                ? IVP_LOAD_FILTER_AREA
+                : IVP_LOAD_FILTER_BILINEAR;
         }
         if (request.quality == IVP_LOAD_QUALITY_DRAFT &&
             request.filter == IVP_LOAD_FILTER_AUTO)
             eff = IVP_LOAD_FILTER_NEAREST;
+        if (request.quality == IVP_LOAD_QUALITY_DRAFT)
+            plan.info_flags |= IVP_LOAD_INFO_APPROXIMATE;
         plan.effective_filter = eff;
 
         const double base_w = static_cast<double>(base.width);
@@ -412,54 +407,61 @@ namespace imageloader
                 const double x1 = sx + fw_x * 0.5;
                 const double y0 = sy - fw_y * 0.5;
                 const double y1 = sy + fw_y * 0.5;
-                const double cx0 = std::max(0.0, x0);
-                const double cx1 = std::min(w, x1);
-                const double cy0 = std::max(0.0, y0);
-                const double cy1 = std::min(h, y1);
-                if (!(cx1 > cx0 && cy1 > cy0))
+                const double total_w = (x1 - x0) * (y1 - y0);
+                if (!(total_w > 0.0))
                     return false;
                 double acc_r = 0.0;
                 double acc_g = 0.0;
                 double acc_b = 0.0;
                 double acc_a = 0.0;
-                double acc_w = 0.0;
-                const int64_t ix0 = static_cast<int64_t>(std::floor(cx0));
-                const int64_t ix1 = static_cast<int64_t>(std::ceil(cx1));
-                const int64_t iy0 = static_cast<int64_t>(std::floor(cy0));
-                const int64_t iy1 = static_cast<int64_t>(std::ceil(cy1));
+                const int64_t ix0 = static_cast<int64_t>(std::floor(x0));
+                const int64_t ix1 = static_cast<int64_t>(std::ceil(x1));
+                const int64_t iy0 = static_cast<int64_t>(std::floor(y0));
+                const int64_t iy1 = static_cast<int64_t>(std::ceil(y1));
                 for (int64_t iy = iy0; iy < iy1; ++iy)
                 {
-                    const double wy = std::min(cy1, static_cast<double>(iy + 1)) -
-                        std::max(cy0, static_cast<double>(iy));
+                    const double wy = std::min(y1, static_cast<double>(iy + 1)) -
+                        std::max(y0, static_cast<double>(iy));
                     if (wy <= 0.0)
                         continue;
                     for (int64_t ix = ix0; ix < ix1; ++ix)
                     {
-                        const double wx = std::min(cx1, static_cast<double>(ix + 1)) -
-                            std::max(cx0, static_cast<double>(ix));
+                        const double wx = std::min(x1, static_cast<double>(ix + 1)) -
+                            std::max(x0, static_cast<double>(ix));
                         if (wx <= 0.0)
                             continue;
-                        Rgba16 p{0, 0, 0, 0};
-                        FetchLevelPixel(ix, iy, p);
                         const double weight = wx * wy;
-                        acc_r += static_cast<double>(p.r) * weight;
-                        acc_g += static_cast<double>(p.g) * weight;
-                        acc_b += static_cast<double>(p.b) * weight;
-                        acc_a += static_cast<double>(p.a) * weight;
-                        acc_w += weight;
+                        if (ix < 0 || iy < 0 ||
+                            ix >= static_cast<int64_t>(level.width) ||
+                            iy >= static_cast<int64_t>(level.height))
+                            continue;
+                        Rgba16 p{0, 0, 0, 0};
+                        if (!FetchLevelPixel(ix, iy, p))
+                            continue;
+                        const double alpha = static_cast<double>(p.a) / 65535.0;
+                        const double weighted = weight * alpha;
+                        acc_r += static_cast<double>(p.r) * weighted;
+                        acc_g += static_cast<double>(p.g) * weighted;
+                        acc_b += static_cast<double>(p.b) * weighted;
+                        acc_a += weighted;
                     }
                 }
-                if (acc_w <= 0.0)
-                    return false;
-                auto finish = [acc_w](double sum) -> uint16_t {
-                    const double value = sum / acc_w;
+                if (acc_a <= 0.0)
+                {
+                    out = {0, 0, 0, 0};
+                    return true;
+                }
+                auto finish = [](double sum) -> uint16_t {
+                    const double value = sum;
                     if (value <= 0.0)
                         return 0;
                     if (value >= 65535.0)
                         return 65535;
                     return static_cast<uint16_t>(value + 0.5);
                 };
-                out = {finish(acc_r), finish(acc_g), finish(acc_b), finish(acc_a)};
+                const double alpha = acc_a / total_w * 65535.0;
+                out = {finish(acc_r / acc_a), finish(acc_g / acc_a),
+                    finish(acc_b / acc_a), finish(alpha)};
                 return true;
             }
 
@@ -493,14 +495,44 @@ namespace imageloader
                 FetchLevelPixel(cx1, cy1, p11);
             if (!any)
                 return false;
-            const Rgba16 top = Lerp(p00, p10, ax);
-            const Rgba16 bottom = Lerp(p01, p11, ax);
-            out = Lerp(top, bottom, ay);
+            const Rgba16 samples[4] = {p00, p10, p01, p11};
+            const double weights[4] = {
+                (1.0 - ax) * (1.0 - ay), ax * (1.0 - ay),
+                (1.0 - ax) * ay, ax * ay};
+            double sum_r = 0.0;
+            double sum_g = 0.0;
+            double sum_b = 0.0;
+            double sum_a = 0.0;
+            for (size_t i = 0; i < 4; ++i)
+            {
+                const double alpha = static_cast<double>(samples[i].a) /
+                    65535.0;
+                const double weighted = weights[i] * alpha;
+                sum_r += static_cast<double>(samples[i].r) * weighted;
+                sum_g += static_cast<double>(samples[i].g) * weighted;
+                sum_b += static_cast<double>(samples[i].b) * weighted;
+                sum_a += weighted;
+            }
+            if (sum_a <= 0.0)
+            {
+                out = {0, 0, 0, 0};
+                return true;
+            }
+            auto finish = [](double value) -> uint16_t {
+                if (value <= 0.0)
+                    return 0;
+                if (value >= 65535.0)
+                    return 65535;
+                return static_cast<uint16_t>(value + 0.5);
+            };
+            out = {finish(sum_r / sum_a), finish(sum_g / sum_a),
+                finish(sum_b / sum_a), finish(sum_a * 65535.0)};
             return true;
         };
 
         const double d_out_w = static_cast<double>(plan.out_width);
         const double d_out_h = static_cast<double>(plan.out_height);
+        const bool output_has_alpha = FormatHasAlpha(plan.format);
         double fw_x = plan.footprint_x;
         double fw_y = plan.footprint_y;
 
@@ -535,6 +567,14 @@ namespace imageloader
                 Rgba16 pixel{0, 0, 0, 0};
                 if (!SampleAt(sx, sy, fw_x, fw_y, plan.effective_filter, pixel))
                     pixel = {0, 0, 0, 0};
+                if (!output_has_alpha && pixel.a < 65535)
+                {
+                    const double alpha = static_cast<double>(pixel.a) / 65535.0;
+                    pixel.r = static_cast<uint16_t>(pixel.r * alpha + 0.5);
+                    pixel.g = static_cast<uint16_t>(pixel.g * alpha + 0.5);
+                    pixel.b = static_cast<uint16_t>(pixel.b * alpha + 0.5);
+                    pixel.a = 65535;
+                }
                 WriteRgba16(plan.format, row, dx, pixel);
             }
         }
