@@ -751,7 +751,7 @@ namespace imageloader
     }
 
     IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
-        std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
+        uint8_t* dst, size_t dst_stride, IvpLoadViewInfo& info,
         const std::function<bool()>& cancelled,
         const std::function<bool()>& superseded, std::string& error)
     {
@@ -762,9 +762,12 @@ namespace imageloader
             error = "invalid viewport plan";
             return IVP_STATUS_PLUGIN_ERROR;
         }
-        const size_t out_bytes = static_cast<size_t>(plan.out_width) *
-            plan.out_height * bpp;
-        pixels.assign(out_bytes, 0);
+        const size_t row_bytes = static_cast<size_t>(plan.out_width) * bpp;
+        if (dst == nullptr || dst_stride < row_bytes)
+        {
+            error = "viewport destination is too small";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
 
         const LevelInfo& level = source.Level(plan.level);
         const bool has_blend = plan.blend_level != plan.level &&
@@ -942,6 +945,7 @@ namespace imageloader
                 static_cast<uint16_t>(alpha + 0.5)};
         };
 
+        uint32_t rows_done = 0;
         for (uint32_t dy = 0; dy < plan.out_height; ++dy)
         {
             if ((dy & 63u) == 0)
@@ -959,8 +963,7 @@ namespace imageloader
                     break;
                 }
             }
-            uint8_t* row = pixels.data() + static_cast<size_t>(dy) *
-                plan.out_width * bpp;
+            uint8_t* row = dst + static_cast<size_t>(dy) * dst_stride;
             const double v = (static_cast<double>(dy) + 0.5) / d_out_h;
             for (uint32_t dx = 0; dx < plan.out_width; ++dx)
             {
@@ -1006,17 +1009,25 @@ namespace imageloader
                 }
                 if (rgba8_output)
                 {
-                    uint8_t* dst = row + static_cast<size_t>(dx) * 4;
-                    dst[0] = static_cast<uint8_t>(pixel.r >> 8);
-                    dst[1] = static_cast<uint8_t>(pixel.g >> 8);
-                    dst[2] = static_cast<uint8_t>(pixel.b >> 8);
-                    dst[3] = static_cast<uint8_t>(pixel.a >> 8);
+                    uint8_t* px = row + static_cast<size_t>(dx) * 4;
+                    px[0] = static_cast<uint8_t>(pixel.r >> 8);
+                    px[1] = static_cast<uint8_t>(pixel.g >> 8);
+                    px[2] = static_cast<uint8_t>(pixel.b >> 8);
+                    px[3] = static_cast<uint8_t>(pixel.a >> 8);
                 }
                 else
                 {
                     WriteRgba16(plan.format, row, dx, pixel);
                 }
             }
+            rows_done = dy + 1;
+        }
+        if (rows_done < plan.out_height)
+        {
+            // A superseded frame stops mid-loop; the arena already held someone
+            // else's pixels, so clear the rows this call never sampled.
+            std::memset(dst + static_cast<size_t>(rows_done) * dst_stride, 0,
+                static_cast<size_t>(plan.out_height - rows_done) * dst_stride);
         }
 
         const auto end = std::chrono::steady_clock::now();
@@ -1042,5 +1053,22 @@ namespace imageloader
                                           : static_cast<uint32_t>(us);
         info.reserved = 0;
         return IVP_STATUS_OK;
+    }
+
+    IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
+        std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
+        const std::function<bool()>& cancelled,
+        const std::function<bool()>& superseded, std::string& error)
+    {
+        const uint32_t bpp = FormatBytesPerPixel(plan.format);
+        if (bpp == 0 || plan.out_width == 0 || plan.out_height == 0)
+        {
+            error = "invalid viewport plan";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        const size_t stride = static_cast<size_t>(plan.out_width) * bpp;
+        pixels.assign(static_cast<size_t>(plan.out_height) * stride, 0);
+        return RenderView(source, plan, pool, pixels.data(), stride, info,
+            cancelled, superseded, error);
     }
 } // namespace imageloader

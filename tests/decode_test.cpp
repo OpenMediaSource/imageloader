@@ -2171,6 +2171,98 @@ int main()
     }
 
     {
+        // READ_VIEW renders straight into the host buffer (the shared arena), so
+        // a padded stride must be honoured and the padding left untouched.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_direct_dst.tif").string();
+        {
+            const std::vector<uint8_t> file = MakeRectTiff();
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        std::shared_ptr<imageloader::Source> source;
+        std::string error;
+        Check(imageloader::Source::Open(path, imageloader::kDefaultCacheBytes,
+                  source, error) == IVP_STATUS_OK,
+            "direct destination source opens");
+        IvpLoadViewRequest rv{};
+        rv.struct_size = sizeof(rv);
+        rv.src_width = 4.0;
+        rv.src_height = 2.0;
+        rv.dst_width = 8;
+        rv.dst_height = 4;
+        rv.format = IVP_FORMAT_RGBA8;
+        rv.filter = IVP_LOAD_FILTER_BILINEAR;
+        rv.quality = IVP_LOAD_QUALITY_NORMAL;
+        rv.flags = IVP_LOAD_VIEW_NO_CACHE | IVP_LOAD_VIEW_ALLOW_UPSCALE;
+        imageloader::ViewPlan plan;
+        Check(imageloader::PlanView(*source, rv, plan, error) == IVP_STATUS_OK,
+            "direct destination plan succeeds");
+        const std::function<bool()> never;
+
+        std::vector<uint8_t> reference;
+        IvpLoadViewInfo reference_meta{};
+        Check(imageloader::RenderView(*source, plan, nullptr, reference,
+                  reference_meta, never, never, error) == IVP_STATUS_OK,
+            "direct destination reference renders");
+        const size_t row_bytes = static_cast<size_t>(plan.out_width) * 4u;
+        const size_t stride = row_bytes + 24u;
+        std::vector<uint8_t> arena(static_cast<size_t>(plan.out_height) * stride,
+            0xcd);
+        IvpLoadViewInfo meta{};
+        Check(imageloader::RenderView(*source, plan, nullptr, arena.data(),
+                  stride, meta, never, never, error) == IVP_STATUS_OK,
+            "direct destination renders into the host buffer");
+        Check(meta.tiles_decoded == reference_meta.tiles_decoded &&
+                meta.tiles_missing == reference_meta.tiles_missing,
+            "direct destination reports the same tile counts");
+        bool rows_match = true;
+        bool padding_kept = true;
+        for (uint32_t y = 0; y < plan.out_height; ++y)
+        {
+            const uint8_t* row = arena.data() + static_cast<size_t>(y) * stride;
+            if (std::memcmp(row, reference.data() + static_cast<size_t>(y) *
+                    row_bytes, row_bytes) != 0)
+                rows_match = false;
+            for (size_t i = row_bytes; i < stride; ++i)
+            {
+                if (row[i] != 0xcd)
+                    padding_kept = false;
+            }
+        }
+        Check(rows_match, "direct destination pixels match the vector path");
+        Check(padding_kept, "direct destination leaves row padding untouched");
+
+        // A superseded frame stops early; whatever the arena held before must not
+        // leak into the rows the call never sampled.
+        std::vector<uint8_t> stale(static_cast<size_t>(plan.out_height) * stride,
+            0x5a);
+        IvpLoadViewInfo superseded_meta{};
+        const std::function<bool()> always_superseded = []() { return true; };
+        Check(imageloader::RenderView(*source, plan, nullptr, stale.data(),
+                  stride, superseded_meta, never, always_superseded, error) ==
+                IVP_STATUS_OK,
+            "superseded direct render returns");
+        Check((superseded_meta.flags & IVP_LOAD_INFO_PARTIAL) != 0,
+            "superseded direct render reports PARTIAL");
+        bool cleared = true;
+        for (size_t y = 0; y < plan.out_height; ++y)
+        {
+            const uint8_t* row = stale.data() + y * stride;
+            for (size_t i = 0; i < row_bytes; ++i)
+            {
+                if (row[i] != 0)
+                    cleared = false;
+            }
+        }
+        Check(cleared, "superseded direct render clears the unsampled rows");
+        source.reset();
+        std::error_code direct_remove_error;
+        std::filesystem::remove(path, direct_remove_error);
+    }
+
+    {
         // A viewport whose scale sits between two pyramid levels must sample both
         // and mix them, not show an upscaled coarse level. The fixture's levels
         // hold deliberately different values so the mix is observable.

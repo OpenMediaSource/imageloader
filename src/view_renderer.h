@@ -56,9 +56,21 @@ namespace imageloader
     // inline. With a pool the misses fan out and the sampling pass stays on the
     // calling thread, so the returned pixels are independent of the worker count.
     //
+    // Pixels go straight into the host buffer (`dst`, `dst_stride` bytes per row,
+    // at least `out_width * bpp`). That buffer is normally the shared arena, so
+    // the plugin never allocates or copies a second viewport-sized image.
+    //
     // `superseded` reports that a newer host gesture replaced this view: pending
     // tiles are dropped and the frame comes back as `IVP_LOAD_INFO_PARTIAL`
-    // instead of holding the pool for a result nobody will show.
+    // instead of holding the pool for a result nobody will show. Rows after the
+    // cut are zero-filled so a partial frame never exposes stale arena content.
+    IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
+        uint8_t* dst, size_t dst_stride, IvpLoadViewInfo& info,
+        const std::function<bool()>& cancelled,
+        const std::function<bool()>& superseded, std::string& error);
+
+    // Convenience wrapper for callers that keep pixels in a vector (tests): sizes
+    // `pixels` to the viewport and renders through the pointer form above.
     IvpStatus RenderView(Source& source, const ViewPlan& plan, ThreadPool* pool,
         std::vector<uint8_t>& pixels, IvpLoadViewInfo& info,
         const std::function<bool()>& cancelled,

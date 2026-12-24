@@ -205,7 +205,8 @@ namespace imageloader
             desc.struct_size = sizeof(IvpLoadInstanceDesc);
             desc.contract_version = IVP_LOAD_CONTRACT_VERSION;
             desc.handle = handle;
-            desc.capabilities = IVP_LOAD_CAP_VIEW_SAMPLE | IVP_LOAD_CAP_HOST_BUDGET;
+            desc.capabilities = IVP_LOAD_CAP_VIEW_SAMPLE |
+                IVP_LOAD_CAP_SHARED_OUTPUT | IVP_LOAD_CAP_HOST_BUDGET;
             if (source.HasNativePyramid())
                 desc.capabilities |= IVP_LOAD_CAP_NATIVE_PYRAMID;
             desc.backend_active = IVP_LOAD_BACKEND_CPU;
@@ -978,7 +979,6 @@ namespace imageloader
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "READ_VIEW metadata buffer is too small");
 
-        std::vector<uint8_t> pixels;
         IvpLoadViewInfo meta{};
         const auto cancelled = [this, &request]() {
             return IsCancelled(request.request_id);
@@ -987,8 +987,11 @@ namespace imageloader
         const auto superseded = [generation, view_id]() {
             return !generation->IsCurrent(view_id);
         };
-        st = RenderView(*source, plan, pool_.get(), pixels, meta, cancelled,
-            superseded, error);
+        // The host buffer is the shared arena: render into it directly instead of
+        // a private frame plus a row-by-row copy.
+        st = RenderView(*source, plan, pool_.get(),
+            static_cast<uint8_t*>(out->data), stride, meta, cancelled, superseded,
+            error);
         if (st != IVP_STATUS_OK)
         {
             if (meta.struct_size == 0)
@@ -1003,12 +1006,6 @@ namespace imageloader
             return Fail(response, st, error);
         }
 
-        uint8_t* dst = static_cast<uint8_t*>(out->data);
-        for (uint32_t y = 0; y < plan.out_height; ++y)
-        {
-            std::memcpy(dst + static_cast<size_t>(y) * stride,
-                pixels.data() + static_cast<size_t>(y) * row_bytes, row_bytes);
-        }
         SetBufferDesc(*out, total, plan.out_width, plan.out_height,
             FormatChannels(plan.format), stride, plan.format);
         if (info_buf != nullptr)
