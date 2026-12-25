@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +21,9 @@
 #include "view_renderer.h"
 #ifdef IMAGELOADER_HAS_D3D11
 #include "gpu_context.h"
+#endif
+#ifdef IMAGELOADER_HAS_D3D12
+#include "decoder_d3d12.h"
 #endif
 
 namespace
@@ -1446,6 +1450,78 @@ int main()
             "the D3D11 backend claims no codec, so nothing is counted as a fallback");
         Check(info.gpu_peak_bytes == 0,
             "no GPU bytes are accounted while the backend serves nothing");
+    }
+#endif
+
+#ifdef IMAGELOADER_HAS_D3D12
+    // The D3D12 seam must answer the capability questions honestly and claim
+    // nothing. Whether the machine has a video device, a profile or a decodable
+    // geometry is reported, not asserted; the invariants are that the answers
+    // are self-consistent and that an unimplemented submission never pretends
+    // to have served a block (§7.1: a claim without a decode is a fake success).
+    {
+        const imageloader::D3d12ProbeResult probe =
+            imageloader::ProbeD3d12(1920, 1080);
+        std::printf("d3d12 backend: %s (%s), %u decode profiles, "
+                    "hevc m10 %s/decodable %s, av1 %s/decodable %s\n",
+            probe.device_available ? "available" : "unavailable",
+            probe.device_available ? probe.adapter_name.c_str()
+                                   : probe.error.c_str(),
+            probe.profile_count,
+            probe.hevc_main_profile ? "yes" : "no",
+            probe.hevc_decode_supported ? "yes" : "no",
+            probe.av1_profile0 ? "yes" : "no",
+            probe.av1_decode_supported ? "yes" : "no");
+        if (probe.device_available)
+        {
+            Check(probe.hevc_decode_supported ? probe.hevc_main_profile : true,
+                "D3D12 HEVC decode support implies the HEVC Main profile");
+            Check(probe.av1_decode_supported ? probe.av1_profile0 : true,
+                "D3D12 AV1 decode support implies the AV1 Profile 0");
+            Check(probe.hevc_decode_supported ? probe.hevc_decode_tier >= 1
+                                              : probe.hevc_decode_tier == 0,
+                "D3D12 reports a decode tier exactly when HEVC is decodable");
+        }
+        else
+        {
+            Check(probe.profile_count == 0,
+                "an unavailable D3D12 device enumerates no decode profile");
+        }
+
+        const std::shared_ptr<imageloader::IDecodeBackend> d3d12 =
+            imageloader::CreateD3d12Backend();
+        Check(d3d12 != nullptr, "the D3D12 backend constructs");
+        Check(d3d12->Kind() == IVP_LOAD_BACKEND_HARDWARE,
+            "the D3D12 backend reports HARDWARE");
+        Check(!d3d12->SupportsBytes(IVP_LOAD_CODEC_HEVC) &&
+                !d3d12->SupportsPixels(IVP_LOAD_CODEC_HEVC),
+            "the D3D12 seam claims no HEVC until submission is implemented");
+        Check(!d3d12->SupportsPixels(IVP_LOAD_CODEC_AV1),
+            "the D3D12 seam claims no AV1 either");
+        Check(!d3d12->SupportsPixels(IVP_LOAD_CODEC_JPEG),
+            "the D3D12 seam never claims JPEG");
+
+        imageloader::DecodeBlockRequest d3d12_request;
+        d3d12_request.codec = IVP_LOAD_CODEC_HEVC;
+        imageloader::DecodedTile d3d12_tile;
+        std::string d3d12_error;
+        Check(d3d12->DecodePixels(d3d12_request, d3d12_tile, d3d12_error) ==
+                IVP_STATUS_UNSUPPORTED,
+            "a direct D3D12 decode reports UNSUPPORTED");
+        Check(d3d12_error.find("not implemented") != std::string::npos,
+            "the D3D12 refusal says the submission is missing");
+        Check(d3d12_tile.pixels.empty(),
+            "a refused D3D12 decode produces no pixels");
+
+        // The set must behave as if the seam were absent: the JPEG source above
+        // is still served by the CPU and nothing was counted as a fallback.
+        IvpLoadInstanceDesc d3d12_info{};
+        Check(ReadInstanceInfo(session, handle, d3d12_info),
+            "D3D12 INFO succeeds");
+        Check(d3d12_info.backend_active == IVP_LOAD_BACKEND_CPU,
+            "the D3D12 seam does not change backend_active");
+        Check(d3d12_info.hardware_fallbacks == 0,
+            "an unclaimed D3D12 block is not a hardware fallback");
     }
 #endif
 

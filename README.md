@@ -68,7 +68,7 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 
 ## 硬件解码与格式
 
-Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底。D3D11 硬件后端已落地设备与接缝（`gpu_context.*` / `decoder_d3d11.*`，构建开关 `IMAGELOADER_WITH_D3D11`，默认关）：它建自己的无界面 D3D11 设备、按驱动的真实 profile 判定每个块能否硬件解码，设备不可用或驱动不支持时整条路径退回 CPU 且不误报能力——但实测 D3D11/D3D12/DXVA 都没有 JPEG decoder profile，所以 **JPEG 目前恒走 CPU**。
+Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底。D3D11 硬件后端已落地设备与接缝（`gpu_context.*` / `decoder_d3d11.*`，构建开关 `IMAGELOADER_WITH_D3D11`，默认关）：它建自己的无界面 D3D11 设备、按驱动的真实 profile 判定每个块能否硬件解码，设备不可用或驱动不支持时整条路径退回 CPU 且不误报能力——但实测 D3D11/D3D12/DXVA 都没有 JPEG decoder profile，所以 **JPEG 目前恒走 CPU**。D3D12 Video 作为增强层（`decoder_d3d12.*`，构建开关 `IMAGELOADER_WITH_D3D12`，默认关）目前只到能力探测：设备、`ID3D12VideoDevice`、profile 枚举与逐块 `D3D12_FEATURE_VIDEO_DECODE_SUPPORT` 都问，但解码提交未写，因此不声称任何 codec（细节见下文状态一节）。
 
 HEVC 的位流解析与解码管线（`src/parser/` 下的 `bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 的 D3D11 硬件路径同样暂不声称：本机没有支持 AV1 的适配器，`av1_parser` 没写；但 AV1 的软件解码已由 dav1d 提供，见下。细节见 `docs/design.md` §7.2.2。
 
@@ -121,12 +121,13 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - CPU 缓存预算可由宿主下发：`OPEN` 带 `IvpLoadOpenRequest` 或运行期 `SET_BUDGET`，低于 32 MiB 抬到下限，`INFO` 回真实值与峰值；预取队列按 `预算/4` 派生（下限 8 MiB），缩预算时立即按 LRU 淘汰，未下发时仍是默认 512 MiB。
 - `READ_VIEW` 的 `view_id` 按宿主手势代次比较（单调，0 视为未指定）：新代次一到，旧请求丢块并带 `PARTIAL` 返回，排队中的 `PREFETCH` 也随之提前结束。
 - 解码收在 `IDecodeBackend` 接缝后（`src/decode/` 下的 `decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：适配器只定位压缩块，后端解字节流（none/PackBits/LZW/Deflate）或直接出像素（JPEG + `JPEGTables`）；`BackendSet` 按会话首选后端排序、逐候选尝试，非 CPU 后端失败计 `hardware_fallbacks` 后继续下探，CPU 失败才是真错误。
+- D3D12 Video 是 D3D11 之上的增强层，目前只有接缝（`src/decode/decoder_d3d12.*`，构建开关 `IMAGELOADER_WITH_D3D12`，默认关）：建无界面 D3D12 设备、取 `ID3D12VideoDevice`、枚举驱动真实提供的 decoder profile，并对具体块几何问 `D3D12_FEATURE_VIDEO_DECODE_SUPPORT`（NV12）；解码提交（decoder heap、命令列表、屏障、回读）还没写，所以它对任何 codec 都回答 `SupportsPixels == false`，一个块也不声称、不计回退。夹具机的 Intel HD 530 驱动不暴露 `ID3D12VideoDevice`（`E_NOINTERFACE`），探测如实回报不可用，整条路径等同不存在。
 - 视口输出直写宿主缓冲：`RenderView` 按宿主 stride 采样落笔（`IVP_LOAD_CAP_SHARED_OUTPUT` 已置位，shared arena 无需二次拷贝），行尾 padding 不写，被新代次取代时未采样行清零并报 `PARTIAL`。
 - `INFO` 如实描述后端：`backend_active` 是最近一次成功解码实际用的后端，`hardware_fallbacks` 只统计“非 CPU 后端尝试后失败”，`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导——当前是 CPU-only 构建，故该位为 0。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 - JPEG XL 只做到容器与头部：`format_jpegxl.*` 认签名 box（`JXL ` + `0D 0A 87 0A`）与裸 codestream（`FF 0A`），box 遍历按各自长度推进并校验（`lbox==1` 读 64 位 XLBox、`lbox==0` 到文件尾），`jxlc` 与 `jxlp`（按序号拼接、要求最后一段标记唯一）取出 codestream，`jxll` 只接受 5/10；SizeHeader 按 18181-1 位序解析（`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 非 0 时按固定比例表导出宽度）。`PROBE`/`OPEN` 不解任何 group，源按单层单块无随机访问建模，超预算返回 `NEEDS_PRETILE`；**像素解码要等 libjxl 后端**，在此之前 `READ_TILE`/`READ_VIEW` 明确返回不支持。
 
-尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile）、JPEG XL 的像素解码（容器与 SizeHeader 已接，缺 libjxl 后端）、J2K 的 `decode area` 视口级裁剪与 `colr`/ICC/sYCC 色彩处理（含 Aperio `33003`）、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的像素解码（容器与 SizeHeader 已接，缺 libjxl 后端）、J2K 的 `decode area` 视口级裁剪与 `colr`/ICC/sYCC 色彩处理（含 Aperio `33003`）、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
@@ -176,6 +177,8 @@ scripts\build_dav1d.cmd
 - `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2 解码与探测、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
 - `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D` / `IMAGELOADER_WITH_OPENJPEG` / `IMAGELOADER_WITH_OPENJPH`（默认 `ON`）：控制 HEVC / AV1 / JPEG 2000 / HTJ2K CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec（`DecodeTile` 明确 `UNSUPPORTED`），而不是半链接。
+- `IMAGELOADER_WITH_D3D11`（默认 `OFF`，仅 Windows）：D3D11 硬件解码后端（`gpu_context.*` / `decoder_d3d11.*` / `parser/hevc_parser.*`），链接 `d3d11 dxgi dxguid`。
+- `IMAGELOADER_WITH_D3D12`（默认 `OFF`，仅 Windows）：D3D12 Video 接缝（`decoder_d3d12.*`），链接 `d3d12 dxgi dxguid`。它与 `IMAGELOADER_WITH_D3D11` 互相独立，可单独或一起打开；打开后 `IMAGELOADER_HAS_D3D12` 会传给测试，`decode_test` 因此多一段探测与不声称能力的断言。
 - 源码用 `src/*.cpp` 的 `CONFIGURE_DEPENDS` glob 收集，新增解码/格式/视口阶段的文件不需要改 `CMakeLists.txt`。
 
 `.github/workflows/ci.yml` 在 push/PR 上编译 Windows x64/ARM64、Linux x64/arm64、macOS arm64/x86_64，并在能本地执行的目标上跑契约测试；流水线只做编译，不加载插件、不解码真实图像。
@@ -213,6 +216,7 @@ src/decode/                   解码后端注册与各后端（CPU / libde265 / 
   decoder_openjpeg.h/.cpp     OpenJPEG JPEG 2000 软件解码后端（单 tile + DWT 层）
   decoder_openjph.h/.cpp      OpenJPH HTJ2K 软件解码后端（整层解码，tile 由适配器裁剪）
   decoder_d3d11.h/.cpp        D3D11 硬件后端（默认不声称能力）
+  decoder_d3d12.h/.cpp        D3D12 Video 接缝：设备、profile 枚举与逐块能力判定（不声称解码）
 src/parser/                   HEVC 位流解析（与解码后端分开）
   bit_reader.h/.cpp           MSB-first 位读取与 NAL 切分
   hevc_headers.h/.cpp         无 DXVA 依赖的 SPS/PPS 解析（始终编译）

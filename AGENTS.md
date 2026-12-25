@@ -23,7 +23,7 @@ ImageViewer 宿主
 
 ## 当前状态（重要）
 
-**v0.1 CPU 加载与视口路径、HEIF/AVIF 容器与 HEVC/AV1 软件解码、JPEG 2000 容器与 OpenJPEG 单 tile 像素解码、HTJ2K 整层解码与裁剪、TIFF 内嵌 J2K/HTJ2K（33004/33005/34712）、JPEG XL 容器与 SizeHeader 探测已实现，硬件后端、libjxl 像素解码与 sYCC（33003）待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_hevc_test`、`imageloader_isobmff_test` 与 `imageloader_jpeg2000_test`（libde265、dav1d、OpenJPEG 与 OpenJPH 可用时，CPU-only 与 D3D11 两套构建各 5/5）。
+**v0.1 CPU 加载与视口路径、HEIF/AVIF 容器与 HEVC/AV1 软件解码、JPEG 2000 容器与 OpenJPEG 单 tile 像素解码、HTJ2K 整层解码与裁剪、TIFF 内嵌 J2K/HTJ2K（33004/33005/34712）、JPEG XL 容器与 SizeHeader 探测、D3D12 Video 能力探测接缝已实现，硬件像素解码（D3D11 HEVC 开闸、AV1 位流解析、D3D12 解码提交、NVDEC/NVJPEG）、libjxl 像素解码与 sYCC（33003）待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_hevc_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test` 与 `imageloader_jpegxl_test`（libde265、dav1d、OpenJPEG 与 OpenJPH 可用时，CPU-only、D3D11、D3D11+D3D12 三套构建）。
 
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录与内存瓦片缓存到 `Session`；不要把 opcode 分支加回入口文件。
 - 每个 `Session` 持一个工作池（`src/thread_pool.*`，线程数 `clamp(hw-1,1,8)`）：`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（行带互不重叠、每带只写自己那段 `dst`），像素与线程数无关；`PREFETCH` 只排队不阻塞 `invoke`（按 `max(8 MiB, 预算/4)` 估算截断、超出预算的前缀静默丢弃），其后端 job 由 `JobTracker` 跟踪，`CLOSE` 会等该句柄的在途 job 释放文件后才删句柄。
@@ -37,7 +37,7 @@ ImageViewer 宿主
 - 解码已抽出后端接缝（`IDecodeBackend` + `BackendSet`，见下「格式与后端要点」）：`FormatAdapter` 只做块定位与 predictor/planar 交织，熵解码与像素产出都在后端；新增硬件后端只注册、不改 `format_tiff`。
 - 内存预算由宿主下发（`IvpLoadOpenRequest` / `IVP_LOAD_SET_BUDGET`，能力位 `IVP_LOAD_CAP_HOST_BUDGET`）：下限 32 MiB、过小抬到下限而不报错，预取预算为 `max(8 MiB, 预算/4)`。
 - 相邻层混合：`PlanView` 在选定层 `footprint > 1` 且更细层存在时给出 `blend_level` 与 `log2(footprint)` 权重，`RenderView` 为两层各取一次瓦片（槽位带层号）后逐像素在预乘空间混合；只有真正混合时才置 `IVP_LOAD_INFO_LOD_BLEND`，`NEAREST`（含 DRAFT）不混合。启用混合时 `tiles_hit/tiles_decoded/tiles_missing` 统计的是两层合计。
-- GPU/D3D11/D3D12、JPEG XL 的**像素**解码（容器与头部探测已接，缺 libjxl 后端）、J2K 的 `decode area` 视口级裁剪与 `colr`/ICC/sYCC 色彩处理（含 Aperio `33003`）、DICOM WSI 分片、WebP 解码、持久化预瓦片与真实 GPU 纹理缓存尚未实现，对应格式应明确返回不支持；`preferred_backend` 目前是会话级提示，`HARDWARE`/`GPU_COMPUTE` 会落到 CPU 且**不**计回退（那是“没有能力”，不是“硬件失败”）。AVIF/HEIF 与 HEVC/AV1 软件解码已接入，JPEG 2000 的容器与分级探测、OpenJPEG 单 tile 与 OpenJPH HTJ2K 像素、TIFF 内嵌 J2K/HTJ2K、JPEG XL 容器与 SizeHeader 探测均已接入（见下）。
+- GPU 视口合成与采样、JPEG XL 的**像素**解码（容器与头部探测已接，缺 libjxl 后端）、J2K 的 `decode area` 视口级裁剪与 `colr`/ICC/sYCC 色彩处理（含 Aperio `33003`）、DICOM WSI 分片、WebP 解码、持久化预瓦片与真实 GPU 纹理缓存尚未实现，对应格式应明确返回不支持；`preferred_backend` 目前是会话级提示，`HARDWARE`/`GPU_COMPUTE` 会落到 CPU 且**不**计回退（那是“没有能力”，不是“硬件失败”）。AVIF/HEIF 与 HEVC/AV1 软件解码已接入，JPEG 2000 的容器与分级探测、OpenJPEG 单 tile 与 OpenJPH HTJ2K 像素、TIFF 内嵌 J2K/HTJ2K、JPEG XL 容器与 SizeHeader 探测均已接入（见下）。
 - JPEG 2000 容器在 `src/format_jpeg2000.*`：`PROBE`/`OPEN` 只读 JP2 box（`ftyp` brand 判 `jph `、`jp2c` 偏移）或裸 codestream 的 `SIZ`/`COD`/SOT，每个 tile-part 只读 12 字节，从不解析 packet 数据；DWT 分辨率层映射成契约层（尺寸与 tile 按 `2^r` 同比减半、`footprint = 2^r`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS`，`SourceFlags` 置 `NATIVE_PYRAMID | PREVIEW_AVAILABLE`），单 tile 码流置 `SINGLE_BLOCK | NO_RANDOM_ACCESS`。**无 J2K 后端（子模块缺失或 `IMAGELOADER_WITH_OPENJPEG=OFF`）时 `DecodeTile` 仍返回 `UNSUPPORTED`**——不要伪造成功；HT 码流同理看 `IMAGELOADER_WITH_OPENJPH`。上限：分量 ≤ 4、分辨率层 ≤ 33、tile ≤ 2^20、tile-part ≤ 65536、单 tile-part ≤ 256 MiB、边长 ≤ 2^30。测试 fixture 为 `tests/data/j2k_still.jp2`、`j2k_raw.j2k`、`j2k_rgb16.jp2`、`j2k_ht.jph`、`tiff_j2k.tif`（33005）、`tiff_j2k_ycbcr.tif`（33003），断言在 `tests/jpeg2000_test.cpp`。
 - JPEG 2000 像素由 `src/decode/decoder_openjpeg.*` 解（OpenJPEG 子模块 `third_party/openjpeg`，pin `v2.5.3`，直接引用上游、不 fork，`Kind()=CPU`，只声称 `JPEG2000`）。**单 tile 必须用 `opj_get_decoded_tile(codec, stream, image, tile_index)`**：`opj_decode` 会按整幅 grid 建图并返回整幅尺寸（实测取一个 64×64 tile 得到 256×192）。适配器把“主头（到第一个 `SOT`）+ 该 tile 的全部 tile-part + `EOC`”拼成迷你码流，`DecodeBlockRequest` 的两个 wavelet 专用字段 `resolution_reduction`（= 层索引，`2^r`）与 `tile_index`（全局 `Isot`）由 `format_jpeg2000` 填，层用 `opj_set_decoded_resolution_factor`（在 `opj_read_header` 之后设）。分量 1/2/3/4 = 灰度/灰度+alpha/RGB/RGBA，MCT 由 OpenJPEG 反变换，子采样按比例最近邻上采样，位深归一化到 16 位后 `WriteRgba16`。CMake 集成有两条硬约束：`add_subdirectory` 前后成对设置/恢复 `CMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY`（否则 OpenJPEG 的 `check_include_file` 会在本机卡在 try_compile 链接上），include 要显式加 `third_party/openjpeg/src/lib/openjp2` 与 `build/openjpeg/src/lib/openjp2`。本机 HTTPS 拉这个包会卡在 objects 0 字节，子模块只能走 SSH 443 拉取。
 - HTJ2K 像素由 `src/decode/decoder_openjph.*` 解（OpenJPH 子模块 `third_party/openjph`，pin `0.33.0`，直接引用上游 `aous72/OpenJPH`、不 fork，`Kind()=CPU`，只声称 `HTJ2K`）。**OpenJPH 没有 tile/ROI 选择**，只有 `read_headers` → `restrict_input_resolution(skip_data, skip_recon)` → `set_planar` → `create` → `pull(comp)` → `close`；单 tile 迷你码流会被它判为码流不完整（`ojph error 0x00030092 ... error reading from file`），`opj_*` 也解不了 HT 块编码。故 `format_jpeg2000` 的 HT 分支是**整层解码 + 裁剪**：按 `(level, format)` 缓存该分辨率层的整幅缩小图（`HtLevelImage` + `std::mutex`，换层即替换），同层各 tile 从缓存按 `(tx,ty)` 裁剪；层像素 > `max_pixels` 或码流 > `kMaxSingleImageBytes` 时返回 `OUT_OF_MEMORY`（会话层映射 `NEEDS_PRETILE`），**不要退回静默整幅解码**。输出只支持 4:4:4 与位深 ≤16；OpenJPH 的可逆路径已对无符号分量做 DC 电平搬移，只对 signed 分量补回偏移。CMake 同样成对设置 `CMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY` 并强制 `BUILD_SHARED_LIBS=OFF`，关掉 `OJPH_BUILD_EXECUTABLES/OJPH_ENABLE_TIFF_SUPPORT/OJPH_BUILD_TESTS/OJPH_BUILD_FUZZER/OJPH_BUILD_STREAM_EXPAND`。fixture 为 `tests/data/j2k_ht.jph` + `j2k_ht_rgb8.raw`（`ojph_compress` 用可逆 5/3 压 ffmpeg `testsrc2`，故解码必须与源完全一致）。
@@ -45,6 +45,7 @@ ImageViewer 宿主
 - JPEG XL 容器在 `src/format_jpegxl.*`（`ProbeJpegXl` + `CreateJpegXlAdapter`）：`PROBE`/`OPEN` 只走 box 与 SizeHeader，**不解任何 group**。签名 box 12 字节（`00 00 00 0C 'JXL ' 0D 0A 87 0A`）或裸 codestream `FF 0A`；box 遍历按每个 box 自身长度推进（`size32==1` 读 64 位 XLBox、`size32==0` 到文件尾），长度一律先对剩余字节校验、box 数受 4096 上限，`jxlp` 按 `index & 0x7FFFFFFF` 排序拼接并要求序号从 0 连续、恰好一位带“最后一段”标记，`jxlc` 与 `jxlp` 混用直接拒绝，`jxll` 只接受 5/10。SizeHeader 严格按 18181-1 位序：`small` 形式存“尺寸/8 减一”（`(u(5)+1)*8`），一般形式是 **2 位选择器 + 9/13/18/30 位偏置值**（`u(n)+1`，不是固定 9 位），`ratio` 非 0 时宽度按固定表 `1:1/12:10/4:3/3:2/16:9/5:4/2:1` 与 `floor(height*num/den)` 导出——这三条都不能凭印象改，改错就是整幅几何错位。适配器建模为单层、单块、无随机访问（`IVP_LOAD_LEVEL_NO_RANDOM_ACCESS` + `SINGLE_BLOCK | NO_RANDOM_ACCESS`），`DecodeTile` 把 `jxlp` 各段拼成一份码流交给 `BackendSet::DecodePixels(JPEG_XL)`；超像素/码流预算返回 `OUT_OF_MEMORY`（会话层 `NEEDS_PRETILE`），无 libjxl 后端时 `UNSUPPORTED`。**ImageMetadata（位深/alpha/preview）尚未解析**，层格式暂按 `RGBA8` 声明，实际位深由后端出像素时确认。测试是 `tests/jpegxl_test.cpp`，用合成 SizeHeader 与畸形 box，不依赖 libjxl。
 - D3D11 后端（`IMAGELOADER_WITH_D3D11=ON`）默认**不对任何 codec 声称支持**：D3D11/D3D12/DXVA 都没有 JPEG decoder profile（JPEG 恒走 CPU）。HEVC 的位流解析与解码管线已经写好（`src/parser/bit_reader.*`、`src/parser/hevc_parser.*`），但 `SupportsPixels(HEVC)` 只在定义 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 时才为真，**默认关**：本机 Intel HD 530 上驱动对 `SubmitDecoderBuffers`/`DecoderEndFrame` 全返 `S_OK` 却输出全 0（ffmpeg 的 d3d11va 在同机也初始化失败），见 design §7.2.2。不要把这条口子默认打开，也不要把 `SupportsBytes/SupportsPixels` 提前改成 true——静默黑图和每块 `hardware_fallbacks` 都是假成功。
 - AV1：本机没有支持 AV1 解码的适配器，没写 `av1_parser`，D3D11 的 `SupportsPixels(AV1)` 恒 false。硬件 AV1 先有可测硬件（RTX 30 系 / Intel Xe 及以上）再接；AV1 的 CPU 解码已由 `src/decode/decoder_dav1d.*` 提供（见下）。
+- D3D12 后端（`IMAGELOADER_WITH_D3D12=ON`，与 `IMAGELOADER_WITH_D3D11` 互相独立、注册在 D3D11 之后）目前只是**能力探测接缝**（`src/decode/decoder_d3d12.*`）：建无界面 D3D12 设备、`QueryInterface` 取 `ID3D12VideoDevice`、`D3D12_FEATURE_VIDEO_DECODE_PROFILE_COUNT/PROFILES` 枚举驱动真实 profile、`D3D12_FEATURE_VIDEO_DECODE_SUPPORT` 按 `(profile, 宽, 高, NV12)` 逐块问可行性，结果经 `ProbeD3d12(w,h)` 以纯整数结构体暴露（头文件不碰 d3d12 头）。**解码提交（decoder heap、命令列表、屏障、回读）没写，所以 `SupportsPixels` 对任何 codec 都返回 false**，一个块也不声称、不计回退，`DecodePixels` 直接调用时返回 `UNSUPPORTED` 并说明缺什么——不要为了让 INFO 好看把它改成 true，那正是 §7.1 的假成功。本机 Intel HD 530 驱动不暴露 `ID3D12VideoDevice`（`E_NOINTERFACE`），`ProbeD3d12` 如实报 `device_available == false`，整条路径等同不存在；D3D12 的真实解码验证要等有 D3D12 Video 能力的机器，`decode_test` 的断言只校验“自洽 + 不声称”，不假设这台机器有。设备被移除（`GetDeviceRemovedReason` 失败）时释放并允许下次重建，创建失败则在同进程内不再重试（免得每个块都去建一次设备）。
 - HEVC 的软件兜底是 `src/decode/decoder_hevc_cpu.*`（libde265 子模块，`Kind()=CPU`，只声称 HEVC）：它是 HEVC 唯一可用的解码路径，任何改动都要让 `imageloader_hevc_test` 继续与 ffmpeg 的重建一致（当前通道平均偏差 0.18、最大 1）。裸 `.265/.hevc`（Annex B）单图由 `src/format_hevc.*` 接入（`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS，像素经 `BackendSet::DecodePixels(HEVC)`）；SPS/PPS 解析在无 DXVA 依赖、始终编译的 `src/parser/hevc_headers.*`，不要让不依赖硬件的代码重新包含 `hevc_parser.h`。`third_party/libde265` 是上游代码，只钉版本、不改进子模块；它的告警在 CMake 目标上用 `/w` 关掉。libde265 为 LGPL-3.0 静态链入，发布需按 LGPL 给出可替换途径（P3 的 LICENSE 汇总）。
 - AV1 的软件兜底是 `src/decode/decoder_dav1d.*`（dav1d 子模块 + `scripts/build_dav1d.cmd` 生成的静态库，`Kind()=CPU`，只声称 AV1，`Av1SoftwareDecoderAvailable()` 反映是否编译进来）：每次解码新建 context，支持 4:0:0/4:2:0/4:2:2/4:4:4 与 8/10/12 bit，输出 RGBA8/RGBA16；色彩矩阵支持 BT.601/BT.709/BT.2020-NCL/identity，limited/full range 区分换算；**未标注矩阵时按 BT.601**（匹配 ffmpeg/常见未标记静图）。`third_party/dav1d` 只钉版本、不改子模块；未找到 dav1d 时 CMake 只告警，AVIF 明确返回 `UNSUPPORTED`，不留半链接。
 - HEIF/AVIF 容器在 `src/format_isobmff.*`：`PROBE`/`OPEN` 只解析 ISOBMFF（`ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`），不解像素；支持非 grid 单帧、grid（cell 映射为 level tile，边缘按输出尺寸裁剪）、`auxl` alpha 合并、`iloc` v0/v1、`hvcC`/`av1C`。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha/缺失/重复辅助项、grid 载荷尾随字节与尺寸不匹配必须明确拒绝；`thmb` 首版只解析、不用于预览。所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。测试 fixture 为 `tests/data/avif_still.avif`、`tests/data/avif_grid_alpha.avif`，以及复用 `hevc_still.265` 构造的 HEIF。
@@ -86,6 +87,7 @@ src/decode/decoder_dav1d.h/.cpp    AV1 软件解码后端（dav1d，Kind=CPU，�
 src/decode/decoder_openjpeg.h/.cpp JPEG 2000 软件解码后端（OpenJPEG，Kind=CPU，只声称 JPEG2000；单 tile + DWT 层；未编译进 OpenJPEG 时自身置空）
 src/decode/decoder_openjph.h/.cpp  HTJ2K 软件解码后端（OpenJPH，Kind=CPU，只声称 HTJ2K；整层解码，tile 由适配器裁剪；未编译进 OpenJPH 时自身置空）
 src/decode/decoder_d3d11.h/.cpp    D3D11 硬件后端（Kind=HARDWARE；HEVC 管线完整但默认不声称能力，见 P1-2 红线）
+src/decode/decoder_d3d12.h/.cpp    D3D12 Video 接缝（Kind=HARDWARE；设备/`ID3D12VideoDevice`/profile 枚举/逐块 decode support，不声称任何 codec，`ProbeD3d12` 输出纯整数探测结果）
 src/decode/decoder_tiff_codecs.cpp TIFF 压缩块解码原语
 src/decode/decoder_stb.cpp         stb 单块 JPEG/PNG 解码
 src/parser/                        HEVC 位流解析（与解码后端分开：不依赖 D3D 的头解析始终编译）
@@ -128,12 +130,11 @@ third_party/openjph              HTJ2K 软件解码子模块（pin 0.33.0，直�
 ```text
 src/decode/decoder_libjxl.cpp/.h    JPEG XL CPU 后端（整帧/DC 预览；容器与 SizeHeader 已在 `src/format_jpegxl.*` 落地）
 src/decode/decoder_hevc.cpp/.h      HEVC CPU/系统后端（按许可策略可选）
-src/decode/decoder_d3d12.cpp/.h     Windows D3D12 Video 硬件解码（增强，可选）
 src/decode/decoder_nv.cpp/.h        NVDEC/NVJPEG 可选后端
 shaders/                            视口采样、缩放、YUV→RGB、格式转换
 ```
 
-D3D11 的设备与接缝已经落地（`src/gpu_context.*`、`src/decode/decoder_d3d11.*`）；HEVC 位流解析与 `DecodePixels` 管线已写完但默认不声称能力（见上），AV1 硬件解析器以及 D3D12/NVDEC 才是 P1-2 剩下的部分。AV1 软件解码（dav1d）与 HEIF/AVIF 容器已落地。
+D3D11 的设备与接缝已经落地（`src/gpu_context.*`、`src/decode/decoder_d3d11.*`）；HEVC 位流解析与 `DecodePixels` 管线已写完但默认不声称能力（见上）。D3D12 的能力探测接缝也已落地（`src/decode/decoder_d3d12.*`，只探测不提交，见上），AV1 硬件解析器、D3D12 的解码提交与 NVDEC 才是 P1-2 剩下的部分。AV1 软件解码（dav1d）与 HEIF/AVIF 容器已落地。
 
 ## 架构与契约约束
 
@@ -218,6 +219,19 @@ cmake --build build-win-x64 --config Release --parallel
 ```
 
 通过标准：产出 `imageloader_plugin.dll`、导出表只有 `ivPluginGetApiV1`、契约测试打印 `imageloader contract test: OK`，且 libde265/dav1d/OpenJPEG/OpenJPH 可用时 `ctest` 六项（contract/decode/hevc/isobmff/jpeg2000/jpegxl）全过。
+
+硬件后端各自一套构建（都默认关，可单独或一起开）：
+
+```powershell
+# D3D11 基线
+cmake -S . -B build-d3d11 -G "Visual Studio 17 2022" -A x64 -DIMAGELOADER_BUILD_TESTS=ON -DIMAGELOADER_WITH_D3D11=ON
+# D3D11 + D3D12 接缝（decode_test 多一段 ProbeD3d12 与“不声称 codec”的断言）
+cmake -S . -B build-d3d12 -G "Visual Studio 17 2022" -A x64 -DIMAGELOADER_BUILD_TESTS=ON -DIMAGELOADER_WITH_D3D11=ON -DIMAGELOADER_WITH_D3D12=ON
+cmake --build build-d3d12 --config Release --parallel
+ctest --test-dir build-d3d12 -C Release --output-on-failure
+```
+
+`-DIMAGELOADER_WITH_D3D12=ON` 只影响 Windows 构建；非 Windows 平台配置它会 `FATAL_ERROR`。`decoder_d3d12.cpp` 只随该选项编译，`/W3 /WX` 下零告警。
 
 改动后同时确认只动本仓库、未夹带生成物：
 

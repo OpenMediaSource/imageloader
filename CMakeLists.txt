@@ -78,6 +78,18 @@ if(IMAGELOADER_WITH_D3D11 AND NOT WIN32)
         "IMAGELOADER_WITH_D3D11 is a Windows D3D11 backend; configure it OFF on this platform")
 endif()
 
+# D3D12 Video is the enhancement tier behind the D3D11 baseline (§7.2), also off
+# by default. This build owns the device, the decoder profiles and the per-block
+# decode-support query; the submission path is not written yet, so it claims no
+# codec and every block stays on the CPU reference path. It is independent of
+# IMAGELOADER_WITH_D3D11 on purpose: the two backends are separate objects and a
+# machine can build only one of them.
+option(IMAGELOADER_WITH_D3D12 "Build the Windows D3D12 Video backend seam" OFF)
+if(IMAGELOADER_WITH_D3D12 AND NOT WIN32)
+    message(FATAL_ERROR
+        "IMAGELOADER_WITH_D3D12 is a Windows D3D12 backend; configure it OFF on this platform")
+endif()
+
 file(GLOB IMAGELOADER_SRC CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c
@@ -97,6 +109,10 @@ if(NOT IMAGELOADER_WITH_D3D11)
         # The HEVC access-unit parser names DXVA structures from dxva.h, so it is
         # part of the hardware backend rather than of the always-built core.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/hevc_parser.cpp)
+endif()
+if(NOT IMAGELOADER_WITH_D3D12)
+    list(REMOVE_ITEM IMAGELOADER_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d12.cpp)
 endif()
 
 add_library(imageloader_core STATIC ${IMAGELOADER_SRC})
@@ -121,6 +137,14 @@ if(IMAGELOADER_WITH_D3D11)
     # dxguid carries the D3D11 decoder profile GUIDs, which d3d11.h only declares.
     target_link_libraries(imageloader_core PUBLIC d3d11 dxgi dxguid)
     message(STATUS "imageloader: D3D11 hardware decode backend enabled")
+endif()
+
+if(IMAGELOADER_WITH_D3D12)
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_HAS_D3D12=1)
+    # d3d12video.h declares the decode-profile GUIDs; dxguid defines them
+    # (D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN and friends are exported there).
+    target_link_libraries(imageloader_core PUBLIC d3d12 dxgi dxguid)
+    message(STATUS "imageloader: D3D12 Video backend seam enabled")
 endif()
 
 # The HEVC decode path is complete but not verified end to end: on the machine it

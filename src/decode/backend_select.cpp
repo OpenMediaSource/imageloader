@@ -10,6 +10,9 @@
 #ifdef IMAGELOADER_HAS_D3D11
 #include "decoder_d3d11.h"
 #endif
+#ifdef IMAGELOADER_HAS_D3D12
+#include "decoder_d3d12.h"
+#endif
 
 namespace imageloader
 {
@@ -30,6 +33,12 @@ namespace imageloader
         // driver exposes a usable profile; on a machine without one it reports
         // itself unavailable and the set behaves as if it were not there.
         Add(CreateD3d11Backend());
+#endif
+#ifdef IMAGELOADER_HAS_D3D12
+        // The enhancement tier of §7.2, registered behind the D3D11 baseline. It
+        // is a seam today: it answers the capability questions and claims no
+        // codec, so the set skips it exactly like a machine without a profile.
+        Add(CreateD3d12Backend());
 #endif
         // Registered last, so hardware gets its attempt first and this is the
         // fallback that keeps HEVC working when the driver declines or is not
