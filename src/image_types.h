@@ -75,6 +75,27 @@ namespace imageloader
         virtual IvpStatus DecodeTile(uint32_t level, uint32_t tx, uint32_t ty,
             uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error) = 0;
+        // Optional: decode one window of one tile. A container that can only
+        // produce whole tiles leaves this unsupported instead of cropping a full
+        // tile and pretending the work was smaller.
+        virtual IvpStatus DecodeRegion(uint32_t level, uint32_t tx, uint32_t ty,
+            uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+            uint32_t format, uint64_t max_pixels, DecodedTile& out,
+            std::string& error)
+        {
+            (void)level;
+            (void)tx;
+            (void)ty;
+            (void)x;
+            (void)y;
+            (void)width;
+            (void)height;
+            (void)format;
+            (void)max_pixels;
+            (void)out;
+            error = "region decode is not supported by this container";
+            return IVP_STATUS_UNSUPPORTED;
+        }
         virtual uint64_t FileSize() const = 0;
     };
 } // namespace imageloader

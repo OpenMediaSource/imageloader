@@ -1002,15 +1002,6 @@ namespace imageloader
                 error = "planar JPEG 2000 TIFF is not supported";
                 return IVP_STATUS_UNSUPPORTED;
             }
-            // Aperio's 33003 stores sYCC inside the codestream and relies on a
-            // colour transform this build does not apply; decoding it as RGB would
-            // return plausible-looking but wrong colours, so refuse instead.
-            if (level.compression_tiff == 33003)
-            {
-                error = "Aperio JPEG 2000 YCbCr (33003) needs sYCC colour "
-                    "conversion, which this build does not implement";
-                return IVP_STATUS_UNSUPPORTED;
-            }
             TileLocation loc;
             if (!GetTileLocation(level_index, 0, tx, ty, loc, error))
                 return IVP_STATUS_PLUGIN_ERROR;
@@ -1076,6 +1067,16 @@ namespace imageloader
             // resolution reduction; the container tiles are the random access unit.
             request.resolution_reduction = 0;
             request.tile_index = 0;
+            // Aperio's 33003 is sYCC, and the compression tag is where that is
+            // declared: the tile's own JP2 header usually carries no `colr`, and
+            // decoding the samples as RGB would shift every colour. The tag alone
+            // is not enough though — a file that still declares RGB photometric
+            // keeps RGB samples — so the two have to agree before a transform is
+            // applied.
+            request.colour_space = level.compression_tiff == 33003 &&
+                    level.photometric == 6
+                ? kDecodeColourSycc
+                : payload.colour_space;
             DecodedTile decoded;
             status = backends_->DecodePixels(request, decoded, error);
             if (status != IVP_STATUS_OK)

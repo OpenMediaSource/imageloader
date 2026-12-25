@@ -27,6 +27,32 @@ namespace imageloader
     std::vector<uint8_t> CombineJpegTables(const std::vector<uint8_t>& tables,
         const uint8_t* tile, size_t tile_size);
 
+    // Colour space of a wavelet block's components, as its container declared it
+    // (JP2 `colr`, Aperio `33003`). It travels with the block because the answer
+    // is not derivable from the bytes: identical three-component codestreams are
+    // RGB or YCbCr depending on what the container said, and a decoder that
+    // assumes RGB returns plausible but wrong colours.
+    enum : uint32_t
+    {
+        kDecodeColourUnspecified = 0, // no container declaration: assume RGB
+        kDecodeColourSrgb = 1,
+        kDecodeColourGrey = 2,
+        kDecodeColourSycc = 3,
+    };
+
+    // Sentinel for "the codestream has no alpha component".
+    enum : uint32_t
+    {
+        kNoAlphaComponent = 0xffffffffu,
+    };
+
+    // Sentinel for "decode every tile", used where a single tile is too small to
+    // exist at the requested resolution reduction.
+    enum : uint32_t
+    {
+        kWholeImageTile = 0xffffffffu,
+    };
+
     // One compressed block as the adapter located it. The format adapter owns
     // container semantics (where the block is, how planes and predictors work);
     // a backend only turns compressed bytes into samples or pixels, which is the
@@ -48,8 +74,28 @@ namespace imageloader
         uint32_t resolution_reduction = 0;
         // Wavelet codecs only: which tile of the codestream this block is. Tile
         // decoders need it because the codestream keeps a single tile grid while
-        // the block itself is one tile.
+        // the block itself is one tile. kWholeImageTile asks for every tile at
+        // once, which is the only way to reach the coarsest levels: there a tile
+        // shrinks below one sample and the decoder refuses to isolate it.
         uint32_t tile_index = 0;
+        // Wavelet codecs only: kDecodeColour* value declared by the container.
+        // Ignoring it is not an option for sYCC, where the samples are Y/Cb/Cr.
+        uint32_t colour_space = kDecodeColourUnspecified;
+        // Wavelet codecs only: component index that carries alpha, or
+        // kNoAlphaComponent. JP2 `cdef` puts opacity on any component, so
+        // "the last one" is only the default, not the rule.
+        uint32_t alpha_component = kNoAlphaComponent;
+    // Wavelet codecs only: viewport window inside the block, in block pixels.
+    // Zero width or height means "the whole block". This is a crop, not a
+    // sub-resolution decode, so it never changes the pixels that are returned —
+    // only how many of them the backend has to produce.
+    uint32_t area_x = 0;
+    uint32_t area_y = 0;
+    uint32_t area_width = 0;
+    uint32_t area_height = 0;
+    // Wavelet codecs only: JP2 `pclr`, set when the codestream's single
+    // component is an index into that table rather than a colour sample.
+    const struct Jpeg2000Palette* palette = nullptr;
         // Byte-stream codecs: the adapter checks the expansion against these.
         size_t expected_limit = 0;
         size_t min_expected = 0;

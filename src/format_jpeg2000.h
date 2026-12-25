@@ -41,6 +41,9 @@ namespace imageloader
         bool ht = false;     // SIZ Rsiz HT bit
         uint32_t width = 0;  // SIZ reference grid minus image origin
         uint32_t height = 0;
+        // `colr` declaration of the payload's own JP2 boxes; a TIFF 33003 tile
+        // says sYCC through its compression tag instead, so the caller decides.
+        uint32_t colour_space = kDecodeColourUnspecified;
     };
 
     // Walks the boxes of an in-memory JP2/JPH payload (or accepts a bare
@@ -48,6 +51,30 @@ namespace imageloader
     // safe to run on a tile payload before the backend is asked for pixels.
     IvpStatus LocateJpeg2000Payload(const uint8_t* data, size_t size,
         Jpeg2000Payload& out, std::string& error);
+
+    // JP2 `pclr`: a table of colour entries that an index component selects
+    // from. Whole-slide files rarely use it, but a JP2 that does would otherwise
+    // decode to an 8-bit index image shown as a grey picture.
+    struct Jpeg2000Palette
+    {
+        uint32_t entries = 0;
+        uint32_t channels = 0;          // samples per entry, 1..3 (R, G, B)
+        uint8_t depths[3] = { 8, 8, 8 }; // declared bit depth per channel
+        // entries * channels samples, widened to 16 bits on parse.
+        std::vector<uint16_t> values;
+
+        bool Present() const
+        {
+            return entries > 0 && channels > 0 &&
+                values.size() >= static_cast<size_t>(entries) * channels;
+        }
+    };
+
+    // Looks an index up and writes RGBA at 16 bits per channel. Returns false
+    // when the index falls outside the table, which is a broken file rather than
+    // something to clamp: a wrong colour is worse than a reported error.
+    bool Jpeg2000PaletteLookup(const Jpeg2000Palette& palette, uint32_t index,
+        uint16_t rgba[4]);
 
     // What PROBE can report without touching pixels: the tile grid, the DWT
     // depth and the component layout all live in SIZ/COD, so the level table is
@@ -80,6 +107,23 @@ namespace imageloader
         uint8_t progression = 0;
         uint8_t transform = 1; // 0 = 9/7 irreversible, 1 = 5/3 reversible
         uint8_t maximum_bit_depth = 8;
+        // `colr` box of the JP2 header, as kDecodeColour*. A bare codestream has
+        // no declaration, which is why the default means "assume RGB" rather
+        // than "unknown, refuse".
+        uint32_t colour_space = kDecodeColourUnspecified;
+        // `cdef` box: which component is opacity, or kNoAlphaComponent. The
+        // premultiplied (Typ 2) form is refused because undoing it needs the
+        // alpha to be linear, which this decoder does not guarantee.
+        uint32_t alpha_component = kNoAlphaComponent;
+        // `pclr` + `cmap`: when the codestream carries indices instead of colour,
+        // expansion happens after the inverse wavelet, not in the container.
+        Jpeg2000Palette palette;
+        // True when `cmap` says every palette channel comes from the same
+        // component, i.e. that component is an index rather than a colour sample.
+        // A mapping spread over several components is left alone: guessing which
+        // one indexes the table would paint the wrong colours.
+        bool palette_indexed = false;
+        uint32_t palette_index_component = 0;
         std::vector<Jpeg2000Component> components;
         std::vector<Jpeg2000TilePart> tile_parts;
     };

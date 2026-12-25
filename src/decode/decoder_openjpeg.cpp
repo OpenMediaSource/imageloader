@@ -11,6 +11,7 @@
 
 #include "image_types.h"
 #include "pixel_format.h"
+#include "format_jpeg2000.h"
 #endif
 
 namespace imageloader
@@ -144,6 +145,52 @@ namespace imageloader
             return static_cast<uint16_t>(scaled);
         }
 
+        // Raw unsigned sample. Palette indices are not colour values, so they must
+        // not be rescaled onto the 16-bit grid the way samples are.
+        uint32_t ComponentUnsigned(const opj_image_comp_t& component, uint32_t cx,
+            uint32_t cy)
+        {
+            if (component.data == nullptr || cx >= component.w || cy >= component.h)
+                return 0;
+            int32_t value = component.data[
+                static_cast<size_t>(cy) * component.w + cx];
+            if (component.sgnd)
+                value += 1 << (component.prec - 1);
+            return value < 0 ? 0u : static_cast<uint32_t>(value);
+        }
+
+        // Sample mapped onto [0, 1] on the component's own scale. Needed by the
+        // colour transforms, which are defined on normalised code values and not
+        // on the 16-bit grid every decoded tile is normalised to.
+        double ComponentToUnit(const opj_image_comp_t& component, uint32_t cx,
+            uint32_t cy)
+        {
+            if (component.data == nullptr || cx >= component.w || cy >= component.h ||
+                component.prec == 0)
+                return 0.0;
+            double value = static_cast<double>(component.data[
+                static_cast<size_t>(cy) * component.w + cx]);
+            if (component.sgnd)
+                value += static_cast<double>(1 << (component.prec - 1));
+            const double maximum = static_cast<double>((1u << component.prec) - 1);
+            if (value < 0.0)
+                value = 0.0;
+            if (value > maximum)
+                value = maximum;
+            return value / maximum;
+        }
+
+        uint16_t UnitToSixteen(double value)
+        {
+            if (value <= 0.0)
+                return 0;
+            if (value >= 1.0)
+                return 0xffffu;
+            // Round rather than truncate: the sYCC matrix already costs a rounding
+            // step, and truncating twice biases every channel downwards.
+            return static_cast<uint16_t>(value * 65535.0 + 0.5);
+        }
+
         IvpStatus DecodeTile(const DecodeBlockRequest& request, DecodedTile& out,
             std::string& error)
         {
@@ -206,12 +253,33 @@ namespace imageloader
                         request.resolution_reduction))
                     return Failure("resolution factor rejected", error);
             }
+            // A viewport window is expressed in the codestream's own reference
+            // grid, the same coordinates SIZ declares, so the decoder can stop
+            // before it produces the parts nobody asked for.
+            if (request.area_width != 0 && request.area_height != 0)
+            {
+                if (!opj_set_decode_area(codec.raw, image.raw,
+                        static_cast<OPJ_INT32>(request.area_x),
+                        static_cast<OPJ_INT32>(request.area_y),
+                        static_cast<OPJ_INT32>(request.area_x + request.area_width),
+                        static_cast<OPJ_INT32>(request.area_y + request.area_height)))
+                    return Failure("decode area rejected", error);
+            }
             // opj_decode would rebuild the whole image grid and leave every other
             // tile blank; the block is one tile, so ask for that tile explicitly.
-            if (!opj_get_decoded_tile(codec.raw, stream.raw, image.raw,
+            // The coarsest levels have tiles smaller than one sample, and there
+            // the decoder can only be asked for the whole reduced image.
+            if (request.tile_index == kWholeImageTile)
+            {
+                if (!opj_decode(codec.raw, stream.raw, image.raw))
+                    return Failure("whole-image decode failed", error);
+            }
+            else if (!opj_get_decoded_tile(codec.raw, stream.raw, image.raw,
                     request.tile_index))
+            {
                 return Failure("tile " + std::to_string(request.tile_index) +
                         " failed to decode", error);
+            }
             (void)opj_end_decompress(codec.raw, stream.raw);
 
             const opj_image_t& decoded = *image.raw;
@@ -240,12 +308,38 @@ namespace imageloader
             out.stride = out_w * bytes_per_pixel;
             out.pixels.assign(static_cast<size_t>(out.stride) * out_h, 0);
 
-            // 1 = gray, 2 = gray + alpha, 3 = RGB, 4 = RGBA. Anything else was
-            // rejected above, so the alpha component is always the last one.
-            const bool alpha_from_component =
-                decoded.numcomps == 2 || decoded.numcomps == 4;
+            // The container decides which component is opacity (JP2 `cdef`) and
+            // what the channels mean (`colr`); "the last component" is only the
+            // default for files that declare nothing.
+            uint32_t alpha_index = kNoAlphaComponent;
+            if (request.alpha_component != kNoAlphaComponent)
+            {
+                if (request.alpha_component >= decoded.numcomps)
+                    return Failure("declared alpha component " +
+                            std::to_string(request.alpha_component) +
+                            " is outside the codestream", error);
+                alpha_index = request.alpha_component;
+            }
+            else if (decoded.numcomps == 2 || decoded.numcomps == 4)
+            {
+                alpha_index = decoded.numcomps - 1;
+            }
+            const bool sycc = request.colour_space == kDecodeColourSycc;
+            if (sycc && decoded.numcomps < 3)
+                return Failure("sYCC codestream has fewer than three components",
+                    error);
+            // A paletted JP2 carries one component of indices; the colour only
+            // exists in the `pclr` table, so the samples alone are meaningless.
+            const Jpeg2000Palette* palette = request.palette;
+            if (palette != nullptr && !palette->Present())
+                palette = nullptr;
+            if (palette != nullptr && decoded.numcomps != 1)
+                return Failure("paletted codestream has " +
+                        std::to_string(decoded.numcomps) +
+                        " components, expected one index component", error);
+            const bool alpha_from_component = alpha_index != kNoAlphaComponent;
             const opj_image_comp_t& alpha_component =
-                decoded.comps[decoded.numcomps - 1];
+                decoded.comps[alpha_from_component ? alpha_index : 0];
             for (uint32_t y = 0; y < out_h; ++y)
             {
                 uint8_t* row = out.pixels.data() +
@@ -256,7 +350,44 @@ namespace imageloader
                 for (uint32_t x = 0; x < out_w; ++x)
                 {
                     Rgba16 pixel;
-                    if (decoded.numcomps <= 2)
+                    if (palette != nullptr)
+                    {
+                        // The index is the sample itself, not a colour value, so it
+                        // is read unsigned and compared against the table size.
+                        const uint32_t index = ComponentUnsigned(reference, x, y);
+                        uint16_t rgba[4] = { 0, 0, 0, 0 };
+                        if (!Jpeg2000PaletteLookup(*palette, index, rgba))
+                            return Failure("palette index " +
+                                    std::to_string(index) + " is outside a table of " +
+                                    std::to_string(palette->entries) + " entries",
+                                error);
+                        pixel.r = rgba[0];
+                        pixel.g = rgba[1];
+                        pixel.b = rgba[2];
+                        pixel.a = 0xffffu;
+                    }
+                    else if (sycc)
+                    {
+                        // sYCC (ITU-T T.800 annex E) is JPEG's YCbCr applied to the
+                        // component values: luma as is, chroma centred on mid-scale
+                        // and subsampled, which MapIndex upsamples by nearest.
+                        const opj_image_comp_t& cb_component = decoded.comps[1];
+                        const opj_image_comp_t& cr_component = decoded.comps[2];
+                        const double luma = ComponentToUnit(reference, x, y);
+                        const double cb = ComponentToUnit(cb_component,
+                                              MapIndex(x, cb_component.w, out_w),
+                                              MapIndex(y, cb_component.h, out_h)) -
+                            0.5;
+                        const double cr = ComponentToUnit(cr_component,
+                                              MapIndex(x, cr_component.w, out_w),
+                                              MapIndex(y, cr_component.h, out_h)) -
+                            0.5;
+                        pixel.r = UnitToSixteen(luma + 1.402 * cr);
+                        pixel.g = UnitToSixteen(
+                            luma - 0.344136 * cb - 0.714136 * cr);
+                        pixel.b = UnitToSixteen(luma + 1.772 * cb);
+                    }
+                    else if (decoded.numcomps <= 2)
                     {
                         const uint16_t gray = ComponentToSixteen(reference, x, y);
                         pixel.r = gray;

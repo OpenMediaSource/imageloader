@@ -193,9 +193,383 @@ namespace imageloader
             return true;
         }
 
-        // JP2 is a box tree; only the top level matters here (jp2c carries the
-        // codestream) plus the ftyp brand, which tells a Part 15 file apart even
-        // when SIZ is beyond the probe budget.
+        // `colr`: one byte of method, one of precedence, one of approximation, then
+        // either a four-byte enumerated colour space (method 1) or an ICC profile
+        // (method 2). Only the enumerated form can be acted on here: an ICC
+        // profile would need a colour management module, so those files keep the
+        // historical "assume RGB" reading instead of being refused.
+        bool ParseColourBox(const std::shared_ptr<FileReader>& file,
+            uint64_t payload, uint64_t size, Jpeg2000Header& out, std::string& error)
+        {
+            if (size < 3)
+            {
+                error = "JP2 colr box is truncated";
+                return false;
+            }
+            uint8_t head[7] = {};
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(size, 7));
+            if (!ReadAt(file, payload, head, want, error))
+                return false;
+            const uint8_t method = head[0];
+            if (method == 2)
+                return true; // ICC: no CMS, so leave the declaration unspecified.
+            if (method != 1)
+            {
+                error = "JP2 colr box declares an unknown colour method";
+                return false;
+            }
+            if (size < 7)
+            {
+                error = "JP2 colr box has no enumerated colour space";
+                return false;
+            }
+            switch (Be32(head + 3))
+            {
+            case 16: // sRGB
+                out.colour_space = kDecodeColourSrgb;
+                break;
+            case 17: // greyscale
+                out.colour_space = kDecodeColourGrey;
+                break;
+            case 18: // sYCC
+                out.colour_space = kDecodeColourSycc;
+                break;
+            default:
+                // Applying a transform we do not know would be a silent colour
+                // shift, which is exactly what this field exists to prevent.
+                error = "JP2 colr box declares an unsupported colour space " +
+                    std::to_string(Be32(head + 3));
+                return false;
+            }
+            return true;
+        }
+
+        // `cdef`: one entry per channel, six bytes each (Cn, Typ, Asoc). Typ 1 is
+        // opacity and Typ 2 is premultiplied opacity; the latter is refused
+        // because undoing it needs a linear alpha this path does not produce.
+        bool ParseChannelDefinitionBox(const std::shared_ptr<FileReader>& file,
+            uint64_t payload, uint64_t size, Jpeg2000Header& out, std::string& error)
+        {
+            if (size < 2)
+            {
+                error = "JP2 cdef box is truncated";
+                return false;
+            }
+            uint8_t count_bytes[2] = {};
+            if (!ReadAt(file, payload, count_bytes, 2, error))
+                return false;
+            const uint32_t entries = Be16(count_bytes);
+            if (entries > kMaxComponents * 2 ||
+                size < 2 + static_cast<uint64_t>(entries) * 6)
+            {
+                error = "JP2 cdef box declares more channels than the codestream";
+                return false;
+            }
+            if (entries == 0)
+                return true;
+            std::vector<uint8_t> table(static_cast<size_t>(entries) * 6, 0);
+            if (!ReadAt(file, payload + 2, table.data(), table.size(), error))
+                return false;
+            for (uint32_t i = 0; i < entries; ++i)
+            {
+                const uint8_t* entry = table.data() + static_cast<size_t>(i) * 6;
+                const uint32_t component = Be16(entry);
+                const uint32_t type = Be16(entry + 2);
+                if (component >= kMaxComponents)
+                {
+                    error = "JP2 cdef box references a component the codestream "
+                        "does not have";
+                    return false;
+                }
+                if (type == 2)
+                {
+                    error = "JP2 premultiplied alpha (cdef type 2) is not supported";
+                    return false;
+                }
+                if (type == 1 && out.alpha_component == kNoAlphaComponent)
+                    out.alpha_component = component;
+            }
+            return true;
+        }
+
+        // `pclr`: the colour table. NE entries of NPC channels, each channel with
+        // its own declared bit depth, stored sample after sample as big-endian
+        // values of that depth.
+        bool ParsePaletteBox(const std::shared_ptr<FileReader>& file,
+            uint64_t payload, uint64_t size, Jpeg2000Header& out, std::string& error)
+        {
+            if (size < 3)
+            {
+                error = "JP2 pclr box is truncated";
+                return false;
+            }
+            uint8_t head[3] = {};
+            if (!ReadAt(file, payload, head, 3, error))
+                return false;
+            const uint32_t entries = Be16(head);
+            const uint32_t channels = head[2];
+            if (entries == 0 || channels == 0 || channels > 3)
+            {
+                error = "JP2 pclr box declares an unsupported palette shape";
+                return false;
+            }
+            const uint64_t table_end = 3 + channels;
+            if (size < table_end)
+            {
+                error = "JP2 pclr box has no channel depths";
+                return false;
+            }
+            uint8_t depths[3] = { 8, 8, 8 };
+            if (!ReadAt(file, payload + 3, depths, channels, error))
+                return false;
+            uint64_t sample_bytes = 0;
+            for (uint32_t c = 0; c < channels; ++c)
+            {
+                if (depths[c] == 0 || depths[c] > 16)
+                {
+                    error = "JP2 pclr box declares an unsupported channel depth";
+                    return false;
+                }
+                sample_bytes += depths[c] > 8 ? 2u : 1u;
+            }
+            const uint64_t needed = entries * sample_bytes;
+            if (size < table_end + needed)
+            {
+                error = "JP2 pclr box is shorter than the table it declares";
+                return false;
+            }
+            std::vector<uint8_t> raw(static_cast<size_t>(needed), 0);
+            if (!ReadAt(file, payload + table_end, raw.data(), raw.size(), error))
+                return false;
+
+            Jpeg2000Palette palette;
+            palette.entries = entries;
+            palette.channels = channels;
+            for (uint32_t c = 0; c < channels; ++c)
+                palette.depths[c] = depths[c];
+            palette.values.reserve(static_cast<size_t>(entries) * channels);
+            size_t cursor = 0;
+            for (uint32_t entry = 0; entry < entries; ++entry)
+            {
+                for (uint32_t c = 0; c < channels; ++c)
+                {
+                    if (depths[c] > 8)
+                    {
+                        palette.values.push_back(static_cast<uint16_t>(
+                            (raw[cursor] << 8) | raw[cursor + 1]));
+                        cursor += 2;
+                    }
+                    else
+                    {
+                        palette.values.push_back(static_cast<uint16_t>(raw[cursor]));
+                        ++cursor;
+                    }
+                }
+            }
+            out.palette = std::move(palette);
+            return true;
+        }
+
+        // `cmap`: five bytes per channel (CMP, MTYP, PCOL, PIND). Only the
+        // single-index form is acted on; a table fed by several components is
+        // recorded as "no palette" so the samples stay as they are.
+        bool ParseComponentMappingBox(const std::shared_ptr<FileReader>& file,
+            uint64_t payload, uint64_t size, Jpeg2000Header& out, std::string& error)
+        {
+            const uint32_t entries = static_cast<uint32_t>(size / 5);
+            if (entries == 0)
+                return true;
+            if (entries > kMaxComponents * 2)
+            {
+                error = "JP2 cmap box declares more channels than the codestream";
+                return false;
+            }
+            std::vector<uint8_t> table(static_cast<size_t>(entries) * 5, 0);
+            if (!ReadAt(file, payload, table.data(), table.size(), error))
+                return false;
+            bool first = true;
+            uint32_t index_component = 0;
+            for (uint32_t i = 0; i < entries; ++i)
+            {
+                const uint8_t* entry = table.data() + static_cast<size_t>(i) * 5;
+                const uint32_t component = Be16(entry);
+                const uint32_t mapping_type = entry[2];
+                if (mapping_type != 1)
+                    continue; // direct use of the component, not palette-driven
+                if (!out.palette.Present())
+                    return true; // no table to index; nothing to decide
+                if (first)
+                {
+                    index_component = component;
+                    first = false;
+                }
+                else if (component != index_component)
+                {
+                    return true; // spread over components: leave the samples alone
+                }
+            }
+            if (!first)
+            {
+                out.palette_indexed = true;
+                out.palette_index_component = index_component;
+            }
+            return true;
+        }
+
+        // The JP2 header boxes that matter live inside `jp2h`, so the top-level
+        // walk descends one level. `colr` may also appear at the top level in
+        // files written by tools that skip `jp2h`, which the same helper covers.
+        bool ParseJp2HeaderBoxes(const std::shared_ptr<FileReader>& file,
+            uint64_t begin, uint64_t end, Jpeg2000Header& out, std::string& error);
+
+        bool ParseJp2ChildBoxes(const std::shared_ptr<FileReader>& file,
+            uint64_t begin, uint64_t end, Jpeg2000Header& out, std::string& error)
+        {
+            uint64_t offset = begin;
+            uint32_t boxes = 0;
+            while (offset + 8 <= end)
+            {
+                if (++boxes > kMaxBoxes)
+                {
+                    error = "JP2 header has too many boxes";
+                    return false;
+                }
+                uint8_t head[8] = {};
+                if (!ReadAt(file, offset, head, 8, error))
+                    return false;
+                uint64_t length = Be32(head);
+                uint64_t header_bytes = 8;
+                if (length == 1)
+                {
+                    uint8_t extended[8] = {};
+                    if (offset + 16 > end ||
+                        !ReadAt(file, offset + 8, extended, 8, error))
+                    {
+                        error = "JP2 box declares an extended length outside its "
+                            "container";
+                        return false;
+                    }
+                    const uint64_t high = Be32(extended);
+                    const uint64_t low = Be32(extended + 4);
+                    if (high != 0 || low < 16)
+                    {
+                        error = "JP2 box declares an unsupported extended length";
+                        return false;
+                    }
+                    length = low;
+                    header_bytes = 16;
+                }
+                else if (length == 0)
+                {
+                    length = end - offset;
+                }
+                if (length < header_bytes || offset + length > end)
+                {
+                    error = "JP2 box length runs past the end of its container";
+                    return false;
+                }
+                if (std::memcmp(head + 4, "jp2h", 4) == 0)
+                {
+                    if (!ParseJp2ChildBoxes(file, offset + header_bytes,
+                            offset + length, out, error))
+                        return false;
+                }
+                else if (std::memcmp(head + 4, "colr", 4) == 0)
+                {
+                    if (!ParseColourBox(file, offset + header_bytes,
+                            length - header_bytes, out, error))
+                        return false;
+                }
+                else if (std::memcmp(head + 4, "cdef", 4) == 0)
+                {
+                    if (!ParseChannelDefinitionBox(file, offset + header_bytes,
+                            length - header_bytes, out, error))
+                        return false;
+                }
+                else if (std::memcmp(head + 4, "pclr", 4) == 0)
+                {
+                    if (!ParsePaletteBox(file, offset + header_bytes,
+                            length - header_bytes, out, error))
+                        return false;
+                }
+                else if (std::memcmp(head + 4, "cmap", 4) == 0)
+                {
+                    if (!ParseComponentMappingBox(file, offset + header_bytes,
+                            length - header_bytes, out, error))
+                        return false;
+                }
+                offset += length;
+            }
+            return true;
+        }
+
+        bool ParseJp2HeaderBoxes(const std::shared_ptr<FileReader>& file,
+            uint64_t begin, uint64_t end, Jpeg2000Header& out, std::string& error)
+        {
+            return ParseJp2ChildBoxes(file, begin, end, out, error);
+        }
+
+        // The same `colr` walk for a payload already in memory (a TIFF tile):
+        // box lengths are validated, an ICC profile is ignored, and an
+        // unrecognised enumerated space leaves the default in place because the
+        // caller still has its own compression tag to fall back on.
+        void ScanPayloadColour(const uint8_t* data, uint64_t begin, uint64_t end,
+            uint32_t& colour_space)
+        {
+            uint64_t pos = begin;
+            uint32_t boxes = 0;
+            while (pos + 8 <= end && ++boxes <= kMaxBoxes)
+            {
+                const uint64_t lbox = Be32(data + pos);
+                const uint8_t* type = data + pos + 4;
+                uint64_t header = 8;
+                uint64_t box_size = lbox;
+                if (lbox == 1)
+                {
+                    if (pos + 16 > end)
+                        return;
+                    box_size = 0;
+                    for (size_t i = 0; i < 8; ++i)
+                        box_size = (box_size << 8) | data[pos + 8 + i];
+                    header = 16;
+                }
+                else if (lbox == 0)
+                {
+                    box_size = end - pos;
+                }
+                if (box_size < header || box_size > end - pos)
+                    return;
+                if (std::memcmp(type, "jp2h", 4) == 0)
+                {
+                    ScanPayloadColour(data, pos + header, pos + box_size,
+                        colour_space);
+                }
+                else if (std::memcmp(type, "colr", 4) == 0 &&
+                    box_size - header >= 7 && data[pos + header] == 1)
+                {
+                    switch (Be32(data + pos + header + 3))
+                    {
+                    case 16:
+                        colour_space = kDecodeColourSrgb;
+                        break;
+                    case 17:
+                        colour_space = kDecodeColourGrey;
+                        break;
+                    case 18:
+                        colour_space = kDecodeColourSycc;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                pos += box_size;
+            }
+        }
+
+        // JP2 is a box tree: the top level carries `jp2c` (the codestream) and the
+        // `jp2h` header, whose children declare the colour space and channel
+        // meaning. Only those two levels matter here, and neither has its payload
+        // read beyond a handful of header bytes.
         IvpStatus ParseJp2Boxes(const std::shared_ptr<FileReader>& file,
             Jpeg2000Header& out, std::string& error)
         {
@@ -255,6 +629,26 @@ namespace imageloader
                         return IVP_STATUS_IO_ERROR;
                     if (std::memcmp(brand, "jph ", 4) == 0)
                         out.ht = true;
+                }
+                else if (std::memcmp(type, "jp2h", 4) == 0)
+                {
+                    if (!ParseJp2HeaderBoxes(file, offset + header_bytes,
+                            offset + length, out, error))
+                        return IVP_STATUS_PLUGIN_ERROR;
+                }
+                else if (std::memcmp(type, "colr", 4) == 0)
+                {
+                    // Some writers put the colour box at the top level instead of
+                    // inside jp2h; the same parser reads either placement.
+                    if (!ParseColourBox(file, offset + header_bytes,
+                            length - header_bytes, out, error))
+                        return IVP_STATUS_PLUGIN_ERROR;
+                }
+                else if (std::memcmp(type, "cdef", 4) == 0)
+                {
+                    if (!ParseChannelDefinitionBox(file, offset + header_bytes,
+                            length - header_bytes, out, error))
+                        return IVP_STATUS_PLUGIN_ERROR;
                 }
                 offset += length;
             }
@@ -585,10 +979,14 @@ namespace imageloader
             IvpStatus DecodeTile(uint32_t level, uint32_t tx, uint32_t ty,
                 uint32_t format, uint64_t max_pixels, DecodedTile& out,
                 std::string& error) override;
+            IvpStatus DecodeRegion(uint32_t level, uint32_t tx, uint32_t ty,
+                uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                uint32_t format, uint64_t max_pixels, DecodedTile& out,
+                std::string& error) override;
             uint64_t FileSize() const override { return file_->Size(); }
 
         private:
-            // Whole reduced image kept for the last HTJ2K level that was decoded.
+            // Whole reduced image kept for the last level that was decoded whole.
             // OpenJPH cannot decode a single tile, so one decode serves every tile
             // of that level and a level change replaces it (§13.3).
             struct HtLevelImage
@@ -603,9 +1001,21 @@ namespace imageloader
                 uint64_t decode_us = 0;
             };
 
-            IvpStatus DecodeHtLevelImage(uint32_t level, uint32_t target,
+            IvpStatus DecodeLevelImage(uint32_t level, uint32_t target,
                 uint64_t max_pixels, std::shared_ptr<const HtLevelImage>& out,
                 std::string& error);
+
+            // One tile, optionally cropped to a window inside it. `area_width` or
+            // `area_height` of zero means the whole tile.
+            IvpStatus DecodeWindow(uint32_t level, uint32_t tx, uint32_t ty,
+                uint32_t area_x, uint32_t area_y, uint32_t area_width,
+                uint32_t area_height, uint32_t format, uint64_t max_pixels,
+                DecodedTile& out, std::string& error);
+
+            // Declared extent of one tile at a level, clamped by the right and
+            // bottom edges of the image.
+            bool TileExtent(uint32_t level, uint32_t tx, uint32_t ty,
+                uint32_t& width, uint32_t& height, std::string& error) const;
 
             uint32_t TileIndex(uint32_t level, uint32_t tx, uint32_t ty) const
             {
@@ -696,7 +1106,7 @@ namespace imageloader
             return true;
         }
 
-        IvpStatus Jpeg2000Adapter::DecodeHtLevelImage(uint32_t level,
+        IvpStatus Jpeg2000Adapter::DecodeLevelImage(uint32_t level,
             uint32_t target, uint64_t max_pixels,
             std::shared_ptr<const HtLevelImage>& out, std::string& error)
         {
@@ -708,7 +1118,7 @@ namespace imageloader
             // level (or a pretiled source) instead of getting a silent full decode.
             if (static_cast<uint64_t>(info.width) * info.height > limit)
             {
-                error = "HTJ2K can only decode a whole resolution level (" +
+                error = "this level has to be decoded whole (" +
                     std::to_string(info.width) + "x" +
                     std::to_string(info.height) + ") but that exceeds the pixel "
                     "budget; request a coarser level or a pretiled source";
@@ -729,7 +1139,7 @@ namespace imageloader
             if (header_.codestream_size == 0 ||
                 header_.codestream_size > kMaxSingleImageBytes)
             {
-                error = "HTJ2K codestream exceeds the single-image byte budget";
+                error = "codestream exceeds the single-image byte budget";
                 return IVP_STATUS_OUT_OF_MEMORY;
             }
             std::vector<uint8_t> bytes;
@@ -745,6 +1155,15 @@ namespace imageloader
             request.height = info.height;
             request.target_format = target;
             request.resolution_reduction = level;
+            request.colour_space = header_.colour_space;
+            request.alpha_component = header_.alpha_component;
+            if (info.compression != IVP_LOAD_CODEC_HTJ2K)
+            {
+                // OpenJPH always decodes the whole codestream; OpenJPEG is asked
+                // for every tile for the same reason: at this point a single tile
+                // can be smaller than one sample.
+                request.tile_index = kWholeImageTile;
+            }
             DecodedTile decoded;
             const IvpStatus status =
                 backends_->DecodePixels(request, decoded, error);
@@ -752,7 +1171,7 @@ namespace imageloader
                 return status;
             if (decoded.width != info.width || decoded.height != info.height)
             {
-                error = "HTJ2K level " + std::to_string(level) +
+                error = "level " + std::to_string(level) +
                     " decoded to " + std::to_string(decoded.width) + "x" +
                     std::to_string(decoded.height) + ", declared " +
                     std::to_string(info.width) + "x" +
@@ -761,7 +1180,7 @@ namespace imageloader
             }
             if (decoded.format != target)
             {
-                error = "HTJ2K backend returned an unexpected pixel format";
+                error = "backend returned an unexpected pixel format for the level";
                 return IVP_STATUS_PLUGIN_ERROR;
             }
 
@@ -782,9 +1201,64 @@ namespace imageloader
             return IVP_STATUS_OK;
         }
 
+        bool Jpeg2000Adapter::TileExtent(uint32_t level, uint32_t tx, uint32_t ty,
+            uint32_t& width, uint32_t& height, std::string& error) const
+        {
+            if (level >= levels_.size())
+            {
+                error = "level index out of range";
+                return false;
+            }
+            const LevelInfo& info = levels_[level];
+            if (tx >= info.tiles_x || ty >= info.tiles_y)
+            {
+                error = "tile coordinates are outside the JPEG 2000 tile grid";
+                return false;
+            }
+            // Edge tiles are narrower than the nominal tile; everything else must
+            // come back at exactly the declared size, or the packet index and the
+            // codestream disagree.
+            const bool edge_x =
+                static_cast<uint64_t>(tx + 1) * info.tile_width > info.width;
+            const bool edge_y =
+                static_cast<uint64_t>(ty + 1) * info.tile_height > info.height;
+            width = edge_x ? info.width - tx * info.tile_width : info.tile_width;
+            height = edge_y ? info.height - ty * info.tile_height
+                            : info.tile_height;
+            return true;
+        }
+
+        IvpStatus Jpeg2000Adapter::DecodeRegion(uint32_t level, uint32_t tx,
+            uint32_t ty, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+            uint32_t format, uint64_t max_pixels, DecodedTile& out,
+            std::string& error)
+        {
+            uint32_t tile_w = 0;
+            uint32_t tile_h = 0;
+            if (!TileExtent(level, tx, ty, tile_w, tile_h, error))
+                return IVP_STATUS_INVALID_ARGUMENT;
+            if (width == 0 || height == 0 || x + width > tile_w ||
+                y + height > tile_h)
+            {
+                error = "JPEG 2000 region is outside the tile it names";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            return DecodeWindow(level, tx, ty, x, y, width, height, format,
+                max_pixels, out, error);
+        }
+
         IvpStatus Jpeg2000Adapter::DecodeTile(uint32_t level, uint32_t tx,
             uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error)
+        {
+            return DecodeWindow(level, tx, ty, 0, 0, 0, 0, format, max_pixels, out,
+                error);
+        }
+
+        IvpStatus Jpeg2000Adapter::DecodeWindow(uint32_t level, uint32_t tx,
+            uint32_t ty, uint32_t area_x, uint32_t area_y, uint32_t area_width,
+            uint32_t area_height, uint32_t format, uint64_t max_pixels,
+            DecodedTile& out, std::string& error)
         {
             if (level >= levels_.size())
             {
@@ -792,11 +1266,10 @@ namespace imageloader
                 return IVP_STATUS_INVALID_ARGUMENT;
             }
             const LevelInfo& info = levels_[level];
-            if (tx >= info.tiles_x || ty >= info.tiles_y)
-            {
-                error = "tile coordinates are outside the JPEG 2000 tile grid";
+            uint32_t want_w = 0;
+            uint32_t want_h = 0;
+            if (!TileExtent(level, tx, ty, want_w, want_h, error))
                 return IVP_STATUS_INVALID_ARGUMENT;
-            }
             const uint64_t limit = max_pixels != 0 ? max_pixels
                                                    : kDefaultMaxTilePixels;
             if (static_cast<uint64_t>(info.tile_width) * info.tile_height > limit)
@@ -819,43 +1292,44 @@ namespace imageloader
                 return IVP_STATUS_UNSUPPORTED;
             }
 
-            // Edge tiles are narrower than the nominal tile; everything else must
-            // come back at exactly the declared size, or the packet index and the
-            // codestream disagree.
-            const bool edge_x =
-                static_cast<uint64_t>(tx + 1) * info.tile_width > info.width;
-            const bool edge_y =
-                static_cast<uint64_t>(ty + 1) * info.tile_height > info.height;
-            const uint32_t want_w = edge_x ? info.width - tx * info.tile_width
-                                           : info.tile_width;
-            const uint32_t want_h = edge_y ? info.height - ty * info.tile_height
-                                           : info.tile_height;
+            // The window this call has to deliver: the whole tile, or the crop.
+            const uint32_t out_x = area_width != 0 && area_height != 0 ? area_x : 0;
+            const uint32_t out_y = area_width != 0 && area_height != 0 ? area_y : 0;
+            const uint32_t out_w = area_width != 0 && area_height != 0 ? area_width
+                                                                      : want_w;
+            const uint32_t out_h = area_height != 0 && area_height != 0 ? area_height
+                                                                       : want_h;
 
-            if (info.compression == IVP_LOAD_CODEC_HTJ2K)
+            if (info.compression == IVP_LOAD_CODEC_HTJ2K || want_w < 2 ||
+                want_h < 2)
             {
                 // OpenJPH decodes a whole codestream and cannot be told which tile
                 // to produce, so the adapter decodes the reduced image of this
-                // level once (cached) and crops the tile out of it (§13.3).
+                // level once (cached) and crops the tile out of it (§13.3). The
+                // coarsest levels of a tiled codestream need the same treatment:
+                // there a tile shrinks below one sample and cannot be isolated.
                 std::shared_ptr<const HtLevelImage> image;
                 const IvpStatus status =
-                    DecodeHtLevelImage(level, target, limit, image, error);
+                    DecodeLevelImage(level, target, limit, image, error);
                 if (status != IVP_STATUS_OK)
                     return status;
-                const uint64_t x0 = static_cast<uint64_t>(tx) * info.tile_width;
-                const uint64_t y0 = static_cast<uint64_t>(ty) * info.tile_height;
-                if (x0 + want_w > image->width || y0 + want_h > image->height)
+                const uint64_t x0 = static_cast<uint64_t>(tx) * info.tile_width +
+                    out_x;
+                const uint64_t y0 = static_cast<uint64_t>(ty) * info.tile_height +
+                    out_y;
+                if (x0 + out_w > image->width || y0 + out_h > image->height)
                 {
-                    error = "HTJ2K level image is smaller than the declared tile "
+                    error = "level image is smaller than the declared tile "
                         "grid";
                     return IVP_STATUS_PLUGIN_ERROR;
                 }
                 const uint32_t bytes_per_pixel = FormatBytesPerPixel(target);
-                out.width = want_w;
-                out.height = want_h;
+                out.width = out_w;
+                out.height = out_h;
                 out.format = target;
-                out.stride = want_w * bytes_per_pixel;
-                out.pixels.assign(static_cast<size_t>(out.stride) * want_h, 0);
-                for (uint32_t row = 0; row < want_h; ++row)
+                out.stride = out_w * bytes_per_pixel;
+                out.pixels.assign(static_cast<size_t>(out.stride) * out_h, 0);
+                for (uint32_t row = 0; row < out_h; ++row)
                 {
                     const uint8_t* source = image->pixels.data() +
                         static_cast<size_t>(y0 + row) * image->stride +
@@ -907,31 +1381,100 @@ namespace imageloader
             request.target_format = target;
             request.resolution_reduction = level;
             request.tile_index = tile;
+            request.colour_space = header_.colour_space;
+            request.alpha_component = header_.alpha_component;
+            request.area_x = static_cast<uint32_t>(
+                static_cast<uint64_t>(tx) * header_.tile_width) + out_x;
+            request.area_y = static_cast<uint32_t>(
+                static_cast<uint64_t>(ty) * header_.tile_height) + out_y;
+            request.area_width = out_w == want_w && out_h == want_h ? 0 : out_w;
+            request.area_height = out_w == want_w && out_h == want_h ? 0 : out_h;
+            request.palette = header_.palette_indexed && header_.palette.Present()
+                ? &header_.palette
+                : nullptr;
             DecodedTile decoded;
             const IvpStatus status =
                 backends_->DecodePixels(request, decoded, error);
             if (status != IVP_STATUS_OK)
                 return status;
-
-            // Edge tiles: nothing else may differ from the declared size.
-            if (decoded.width != want_w || decoded.height != want_h)
-            {
-                error = "JPEG 2000 tile decoded to " +
-                    std::to_string(decoded.width) + "x" +
-                    std::to_string(decoded.height) + ", declared " +
-                    std::to_string(want_w) + "x" + std::to_string(want_h);
-                return IVP_STATUS_PLUGIN_ERROR;
-            }
             if (decoded.format != target)
             {
                 error = "JPEG 2000 backend returned an unexpected pixel format";
                 return IVP_STATUS_PLUGIN_ERROR;
             }
-            out = std::move(decoded);
-            out.source_bytes = bytes.size();
-            return IVP_STATUS_OK;
+
+            if (decoded.width == out_w && decoded.height == out_h)
+            {
+                out = std::move(decoded);
+                out.source_bytes = bytes.size();
+                return IVP_STATUS_OK;
+            }
+
+            // The backend may return the whole tile even when a window was asked
+            // for: cropping it here keeps the result right, at the cost of the
+            // work the window was meant to save.
+            if (decoded.width == want_w && decoded.height == want_h)
+            {
+                const uint32_t bytes_per_pixel = FormatBytesPerPixel(target);
+                DecodedTile cropped;
+                cropped.width = out_w;
+                cropped.height = out_h;
+                cropped.format = target;
+                cropped.stride = out_w * bytes_per_pixel;
+                cropped.pixels.assign(static_cast<size_t>(cropped.stride) * out_h,
+                    0);
+                for (uint32_t row = 0; row < out_h; ++row)
+                {
+                    const uint8_t* source = decoded.pixels.data() +
+                        static_cast<size_t>(out_y + row) * decoded.stride +
+                        static_cast<size_t>(out_x) * bytes_per_pixel;
+                    std::memcpy(cropped.pixels.data() +
+                            static_cast<size_t>(row) * cropped.stride,
+                        source, static_cast<size_t>(cropped.stride));
+                }
+                cropped.source_bytes = bytes.size();
+                cropped.decode_us = decoded.decode_us;
+                out = std::move(cropped);
+                return IVP_STATUS_OK;
+            }
+
+            error = "JPEG 2000 tile decoded to " +
+                std::to_string(decoded.width) + "x" +
+                std::to_string(decoded.height) + ", declared " +
+                std::to_string(want_w) + "x" + std::to_string(want_h);
+            return IVP_STATUS_PLUGIN_ERROR;
         }
     } // namespace
+
+    bool Jpeg2000PaletteLookup(const Jpeg2000Palette& palette, uint32_t index,
+        uint16_t rgba[4])
+    {
+        if (!palette.Present() || index >= palette.entries)
+            return false;
+        const size_t base = static_cast<size_t>(index) * palette.channels;
+        for (uint32_t channel = 0; channel < 4; ++channel)
+            rgba[channel] = 0xffffu;
+        for (uint32_t channel = 0; channel < palette.channels; ++channel)
+        {
+            const uint32_t depth = palette.depths[channel];
+            const uint32_t value = palette.values[base + channel];
+            if (depth >= 16)
+            {
+                rgba[channel] = static_cast<uint16_t>(value);
+                continue;
+            }
+            const uint64_t maximum = (1ull << depth) - 1ull;
+            rgba[channel] = static_cast<uint16_t>(
+                static_cast<uint64_t>(value) * 0xffffull / maximum);
+        }
+        if (palette.channels == 1)
+        {
+            // A one-channel table describes greys, not a red ramp.
+            rgba[1] = rgba[0];
+            rgba[2] = rgba[0];
+        }
+        return true;
+    }
 
     IvpStatus LocateJpeg2000Payload(const uint8_t* data, size_t size,
         Jpeg2000Payload& out, std::string& error)
@@ -955,6 +1498,7 @@ namespace imageloader
             // Boxed payload: skip every box by its own length and stop at jp2c.
             // Only the lengths are trusted, and each one is checked against what
             // is left, so a corrupt box cannot steer the walk past the payload.
+            ScanPayloadColour(data, 0, size, out.colour_space);
             uint64_t pos = 0;
             uint32_t boxes = 0;
             bool found = false;

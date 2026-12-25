@@ -81,7 +81,7 @@ HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.
 | JPEG progressive | CPU libjpeg-turbo | BigTIFF tile | v0.2 |
 | JPEG 2000 | CPU OpenJPEG（已接） | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
 | HTJ2K | CPU OpenJPH（已接，整层解码 + 裁剪） | OpenJPH 无 tile/ROI 选择，按分辨率层整层解码后裁剪 tile；层超预算返回 `NEEDS_PRETILE` | v0.3 |
-| TIFF 内嵌 J2K/HTJ2K（33004/33005/34712） | CPU OpenJPEG / OpenJPH（已接） | 每个 TIFF tile 是一份完整 JP2/JPH，`LocateJpeg2000Payload` 定位 `jp2c` 后按 `Rsiz` 选后端；`33003`（Aperio sYCC）明确拒绝 | v0.3 |
+| TIFF 内嵌 J2K/HTJ2K（33003/33004/33005/34712） | CPU OpenJPEG / OpenJPH（已接） | 每个 TIFF tile 是一份完整 JP2/JPH，`LocateJpeg2000Payload` 定位 `jp2c` 后按 `Rsiz` 选后端；`33003`（Aperio sYCC）在压缩标签与 `PhotometricInterpretation = 6` 同时成立时按 sYCC 逆变换 | v0.3 |
 | JPEG XL | 容器与 SizeHeader 探测已接（`src/format_jpegxl.*`，`PROBE` 不解 group）；像素待 libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
 | AVIF/HEIF grid | dav1d（AV1，已接）/ HEVC CPU libde265（已接）+ 可选 D3D 硬件（默认不声称） | 每个 grid cell 是独立帧，按 cell 解码与合成；alpha 经 `auxl` 合并 | v0.4 |
 | AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存；超预算返回 `NEEDS_PRETILE`（`thmb` 暂未用于预览） | v0.4 |
@@ -111,9 +111,9 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - 裸 HEVC（`.265/.hevc`，Annex B）单图：`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS、报告单块/无随机访问，`READ_TILE`/`READ_VIEW` 整块经 `BackendSet::DecodePixels(HEVC)` 解码；SPS/PPS 解析在无 DXVA 依赖的 `src/parser/hevc_headers.*`（始终编译），`src/parser/hevc_parser.*` 仅随 D3D11 构建；畸形 SPS 拒绝，无切片前缀可探测/打开但解码报错。
 - AVIF/HEIF：`format_isobmff.*` 解析 `ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`，支持 grid 与非 grid 静图、`hvcC`/`av1C`、`auxl` alpha 合并；AV1 走 dav1d CPU 后端，HEVC 走 libde265 CPU 后端；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图和非 alpha 辅助项明确返回不支持；所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。
 - JPEG 2000：`format_jpeg2000.*` 识别 JP2 容器（`jP  ` 签名 + `jp2c` 定位，`ftyp` brand 含 `jph ` 即 HTJ2K）与裸 codestream（`SOC`/`SIZ`），解析 `SIZ`/`COD`（参考网格、tile 尺寸、分量位深与子采样、分解级数、progression、5/3 与 9/7）并建 SOT tile-part 索引（`Psot`，为 0 时按 bit-stuffing 规则前扫 `FF90`/`FFD9`）；每个 tile-part 只读 12 字节，`PROBE`/`OPEN` 从不触碰 packet 数据。DWT 分辨率层直接映射为契约层（第 r 层尺寸与 tile 按 `2^r` 同比减半、`footprint = 2^r`、`RESOLUTION_LEVELS`，`NATIVE_PYRAMID | PREVIEW_AVAILABLE`）。
-- JPEG 2000 像素由 `src/decode/decoder_openjpeg.*` 解（子模块 `third_party/openjpeg`，钉 `v2.5.3`，构建选项 `IMAGELOADER_WITH_OPENJPEG` 默认 ON）：适配器把“主头 + 该 tile 的 tile-part + `EOC`”拼成迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 会按整幅 grid 返回，不能用于单 tile），并按层设 `opj_set_decoded_resolution_factor` 直接解出缩小图；分量 1/2/3/4 映射灰度/灰度+alpha/RGB/RGBA，子采样按比例上采样，>8 位输出 `RGBA16`。子模块缺失或无后端时 `DecodeTile` 明确返回 `UNSUPPORTED`，不返回假数据。HTJ2K（`jph `）像素路径已接入 OpenJPH。
+- JPEG 2000 像素由 `src/decode/decoder_openjpeg.*` 解（子模块 `third_party/openjpeg`，钉 `v2.5.3`，构建选项 `IMAGELOADER_WITH_OPENJPEG` 默认 ON）：适配器把“主头 + 该 tile 的 tile-part + `EOC`”拼成迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 会按整幅 grid 返回，不能用于单 tile），并按层设 `opj_set_decoded_resolution_factor` 直接解出缩小图；分量 1/2/3/4 映射灰度/灰度+alpha/RGB/RGBA，子采样按比例上采样，>8 位输出 `RGBA16`。色彩按 `colr` 处理（enumCS 16/17/18 → sRGB/灰度/sYCC，sYCC 走 T.800 附录 E 逆矩阵），`cdef` 指定 alpha 分量，`pclr`/`cmap` 展开索引调色板；`DecodeRegion` 把视口窗口交给 `opj_set_decode_area`，最粗层 tile 不足 2 像素时改走整层解码后裁剪。子模块缺失或无后端时 `DecodeTile` 明确返回 `UNSUPPORTED`，不返回假数据。HTJ2K（`jph `）像素路径已接入 OpenJPH。
 - HTJ2K 像素由 `src/decode/decoder_openjph.*` 解（子模块 `third_party/openjph`，钉 `0.33.0`，构建选项 `IMAGELOADER_WITH_OPENJPH` 默认 ON）：OpenJPH 的公共 API 只能整条码流解码并按 `restrict_input_resolution` 降分辨率，**没有 tile/ROI 选择**（单 tile 迷你码流会被它判为码流不完整），所以适配器按 `(level, format)` 缓存“该分辨率层的整幅缩小图”，同层各 tile 直接从缓存裁剪；层像素数超 `max_pixels`（默认 64 M）或码流超 512 MiB 时返回 `OUT_OF_MEMORY`，会话层映射成 `NEEDS_PRETILE`。分量 1/2/3/4、位深 ≤16、4:4:4 有明确支持面，非 4:4:4 明确报不支持。
-- TIFF 内嵌 J2K/HTJ2K（`Compression` 33004/33005/34712）由同一对后端解：WSI 风格 TIFF 的每个 tile 存的是一份**完整 JP2 文件**，`LocateJpeg2000Payload` 在内存里按 box 长度跳过 `ftyp`/`jp2h` 等、定位 `jp2c` 负载，再从 `SIZ Rsiz` 判断是否 HT，交给对应后端（`tile_index = 0`、无层降采样，因为每块就是一条单 tile 码流）；码流声明的宽高必须与 TIFF 的 tile 尺寸一致。Aperio `33003`（YCbCr/sYCC）在实现 `colr` 色彩处理前明确返回 `UNSUPPORTED`，不按 RGB 硬解。
+- TIFF 内嵌 J2K/HTJ2K（`Compression` 33003/33004/33005/34712）由同一对后端解：WSI 风格 TIFF 的每个 tile 存的是一份**完整 JP2 文件**，`LocateJpeg2000Payload` 在内存里按 box 长度跳过 `ftyp`/`jp2h` 等、定位 `jp2c` 负载，再从 `SIZ Rsiz` 判断是否 HT，交给对应后端（`tile_index = 0`、无层降采样，因为每块就是一条单 tile 码流）；码流声明的宽高必须与 TIFF 的 tile 尺寸一致。Aperio `33003` 的 tile 存 sYCC，只有压缩标签与 `PhotometricInterpretation = 6` 同时成立才做 sYCC→RGB，否则按 RGB 解。
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
 - `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 CPU 预算的 1/4（下限 8 MiB）估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
@@ -127,7 +127,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 - JPEG XL 只做到容器与头部：`format_jpegxl.*` 认签名 box（`JXL ` + `0D 0A 87 0A`）与裸 codestream（`FF 0A`），box 遍历按各自长度推进并校验（`lbox==1` 读 64 位 XLBox、`lbox==0` 到文件尾），`jxlc` 与 `jxlp`（按序号拼接、要求最后一段标记唯一）取出 codestream，`jxll` 只接受 5/10；SizeHeader 按 18181-1 位序解析（`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 非 0 时按固定比例表导出宽度）。`PROBE`/`OPEN` 不解任何 group，源按单层单块无随机访问建模，超预算返回 `NEEDS_PRETILE`；**像素解码要等 libjxl 后端**，在此之前 `READ_TILE`/`READ_VIEW` 明确返回不支持。
 
-尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的像素解码（容器与 SizeHeader 已接，缺 libjxl 后端）、J2K 的 `decode area` 视口级裁剪与 `colr`/ICC/sYCC 色彩处理（含 Aperio `33003`）、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的像素解码（容器与 SizeHeader 已接，缺 libjxl 后端）、J2K 的 ICC（`colr` method 2）色彩管理、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
@@ -213,7 +213,7 @@ src/decode/                   解码后端注册与各后端（CPU / libde265 / 
   decoder_stb.cpp             JPEG/PNG 字节解码
   decoder_hevc_cpu.h/.cpp     libde265 HEVC 软件解码后端
   decoder_dav1d.h/.cpp        dav1d AV1 软件解码后端
-  decoder_openjpeg.h/.cpp     OpenJPEG JPEG 2000 软件解码后端（单 tile + DWT 层）
+  decoder_openjpeg.h/.cpp     OpenJPEG JPEG 2000 软件解码后端（单 tile / 整层 + DWT 层 + 色彩与 decode area）
   decoder_openjph.h/.cpp      OpenJPH HTJ2K 软件解码后端（整层解码，tile 由适配器裁剪）
   decoder_d3d11.h/.cpp        D3D11 硬件后端（默认不声称能力）
   decoder_d3d12.h/.cpp        D3D12 Video 接缝：设备、profile 枚举与逐块能力判定（不声称解码）

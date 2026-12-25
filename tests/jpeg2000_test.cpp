@@ -782,7 +782,10 @@ namespace
         CheckEqual(max_difference, 0,
             "tiff j2k: reversible tiles reproduce the source");
 
-        // 33003 stores sYCC; decoding it as RGB would silently shift colours.
+        // 33003 nominally means Aperio sYCC, but the tag and the photometric tag
+        // have to agree before a transform is applied: this fixture declares RGB,
+        // so its samples are RGB and decoding must reproduce the source exactly.
+        // The sYCC transform itself is pinned by TestJp2Colour below.
         const std::string ycbcr = (DataDir() / "tiff_j2k_ycbcr.tif").string();
         std::shared_ptr<Source> ycbcr_source;
         error.clear();
@@ -796,12 +799,184 @@ namespace
             bool cache_hit = false;
             uint64_t bytes_read = 0;
             const IvpStatus status = ycbcr_source->GetTile(0, 0, 0,
-                IVP_FORMAT_RGBA8, kDefaultMaxTilePixels, true, tile, cache_hit,
+                IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, true, tile, cache_hit,
                 bytes_read, error, never);
-            CheckStatus(status, IVP_STATUS_UNSUPPORTED,
-                "tiff ycbcr: 33003 is refused until sYCC exists", error);
-            Check(!error.empty(), "tiff ycbcr: refusal carries a message");
+            CheckStatus(status, IVP_STATUS_OK, "tiff ycbcr: 33003 tile decodes",
+                error);
+            if (status == IVP_STATUS_OK)
+            {
+                uint32_t worst = 0;
+                for (uint32_t y = 0; y < tile->height; ++y)
+                {
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(
+                        tile->pixels.data() + static_cast<size_t>(y) * tile->stride);
+                    for (uint32_t x = 0; x < tile->width; ++x)
+                    {
+                        const size_t base = (static_cast<size_t>(y) * 256 + x) * 3;
+                        for (uint32_t channel = 0; channel < 3; ++channel)
+                        {
+                            const uint16_t want = static_cast<uint16_t>(
+                                reference[base + channel] * 257u);
+                            const uint16_t got = row[x * 4 + channel];
+                            const uint32_t difference = want > got
+                                ? static_cast<uint32_t>(want - got)
+                                : static_cast<uint32_t>(got - want);
+                            worst = std::max(worst, difference);
+                        }
+                    }
+                }
+                CheckEqual(worst, 0,
+                    "tiff ycbcr: RGB-labelled 33003 stays RGB (no sYCC shift)");
+            }
         }
+    }
+
+    // `colr` decides what the three components mean. A colour space this build
+    // cannot apply is rejected rather than guessed; sYCC is applied, and the
+    // result has to be exactly what the inverse matrix says it should be.
+    void TestJp2Colour()
+    {
+        // The 16-bit fixture is a plain sRGB JP2 whose samples are pinned to
+        // `j2k_rgb16_rgb48.raw` by TestDecode16Bit, which makes it the reliable
+        // reference here: relabelling its colour space must change the pixels in
+        // exactly the way the inverse sYCC matrix says.
+        const std::vector<uint8_t> still = ReadData(DataDir() / "j2k_rgb16.jp2");
+        if (still.empty())
+        {
+            Check(false, "colour: j2k_rgb16.jp2 is present");
+            return;
+        }
+        BackendSet backends;
+        if (!backends.CanDecodePixels(IVP_LOAD_CODEC_JPEG2000))
+        {
+            std::printf("skip colour: no JPEG 2000 backend in this build\n");
+            return;
+        }
+
+        Jpeg2000Header header;
+        std::string error;
+        if (!ParseBytes(still, header, error, "j2k_colour_srgb.jp2"))
+            return;
+        CheckEqual(header.colour_space, kDecodeColourSrgb,
+            "colour: colr box inside jp2h reports sRGB");
+
+        // Locate the enumerated colour space so a single four-byte field can be
+        // rewritten: method 1 (enumerated), payload = meth, precedence, approx, CS.
+        size_t colour_box = FindMarker(still, 'c', 'o', 0);
+        while (colour_box != std::string::npos &&
+            (colour_box + 4 > still.size() || still[colour_box + 2] != 'l' ||
+                still[colour_box + 3] != 'r'))
+        {
+            colour_box = FindMarker(still, 'c', 'o', colour_box + 1);
+        }
+        Check(colour_box != std::string::npos, "colour: colr box found");
+        if (colour_box == std::string::npos)
+            return;
+        const size_t cs_field = colour_box + 4 + 3;
+        Check(cs_field + 4 <= still.size(), "colour: colr payload is long enough");
+        if (cs_field + 4 > still.size())
+            return;
+
+        // The pixel reference: the same codestream decoded as RGB. Its components
+        // are then reinterpreted as Y/Cb/Cr, which is what an sYCC file means.
+        std::unique_ptr<FormatAdapter> srgb_adapter;
+        {
+            const std::string path = TempPath("j2k_colour_srgb.jp2");
+            WriteFile(path, still);
+            uint64_t file_size = 0;
+            std::unique_ptr<FileReader> reader;
+            if (!FileReader::Open(path, file_size, reader, error))
+            {
+                Check(false, "colour: sRGB copy could not be opened");
+                return;
+            }
+            const IvpStatus status = CreateJpeg2000Adapter(
+                std::shared_ptr<FileReader>(std::move(reader)), &backends,
+                srgb_adapter, error);
+            CheckStatus(status, IVP_STATUS_OK, "colour: sRGB adapter", error);
+            if (status != IVP_STATUS_OK)
+                return;
+        }
+        DecodedTile rgb;
+        CheckStatus(srgb_adapter->DecodeTile(0, 0, 0, IVP_FORMAT_RGBA16,
+                        kDefaultMaxTilePixels, rgb, error),
+            IVP_STATUS_OK, "colour: sRGB tile decodes", error);
+
+        std::vector<uint8_t> sycc = still;
+        PutU32BEAt(sycc, cs_field, 18);
+        Jpeg2000Header sycc_header;
+        if (!ParseBytes(sycc, sycc_header, error, "j2k_colour_sycc.jp2"))
+            return;
+        CheckEqual(sycc_header.colour_space, kDecodeColourSycc,
+            "colour: colr box can declare sYCC");
+
+        std::unique_ptr<FormatAdapter> sycc_adapter;
+        {
+            const std::string path = TempPath("j2k_colour_sycc.jp2");
+            WriteFile(path, sycc);
+            uint64_t file_size = 0;
+            std::unique_ptr<FileReader> reader;
+            if (!FileReader::Open(path, file_size, reader, error))
+            {
+                Check(false, "colour: sYCC copy could not be opened");
+                return;
+            }
+            const IvpStatus status = CreateJpeg2000Adapter(
+                std::shared_ptr<FileReader>(std::move(reader)), &backends,
+                sycc_adapter, error);
+            CheckStatus(status, IVP_STATUS_OK, "colour: sYCC adapter", error);
+            if (status != IVP_STATUS_OK)
+                return;
+        }
+        DecodedTile converted;
+        CheckStatus(sycc_adapter->DecodeTile(0, 0, 0, IVP_FORMAT_RGBA16,
+                        kDefaultMaxTilePixels, converted, error),
+            IVP_STATUS_OK, "colour: sYCC tile decodes", error);
+        CheckEqual(converted.width, rgb.width, "colour: sYCC keeps the geometry");
+        CheckEqual(converted.height, rgb.height, "colour: sYCC keeps the height");
+
+        // Expected value computed here, independently of the decoder: the same
+        // inverse sYCC matrix ITU-T T.800 annex E defines.
+        uint32_t worst = 0;
+        uint32_t changed = 0;
+        for (uint32_t y = 0; y < rgb.height; ++y)
+        {
+            const uint16_t* rgb_row = reinterpret_cast<const uint16_t*>(
+                rgb.pixels.data() + static_cast<size_t>(y) * rgb.stride);
+            const uint16_t* sycc_row = reinterpret_cast<const uint16_t*>(
+                converted.pixels.data() + static_cast<size_t>(y) * converted.stride);
+            for (uint32_t x = 0; x < rgb.width; ++x)
+            {
+                const double luma = rgb_row[x * 4 + 0] / 65535.0;
+                const double cb = rgb_row[x * 4 + 1] / 65535.0 - 0.5;
+                const double cr = rgb_row[x * 4 + 2] / 65535.0 - 0.5;
+                const double want[3] = { luma + 1.402 * cr,
+                    luma - 0.344136 * cb - 0.714136 * cr, luma + 1.772 * cb };
+                for (uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    const double clamped = want[channel] < 0.0 ? 0.0
+                        : (want[channel] > 1.0 ? 1.0 : want[channel]);
+                    const uint32_t expected = static_cast<uint32_t>(
+                        clamped * 65535.0 + 0.5);
+                    const uint32_t got = sycc_row[x * 4 + channel];
+                    const uint32_t difference = expected > got
+                        ? expected - got
+                        : got - expected;
+                    worst = std::max(worst, difference);
+                    if (got != rgb_row[x * 4 + channel])
+                        ++changed;
+                }
+            }
+        }
+        std::printf("colour: sYCC matrix differs from the reference by %u, "
+                    "%u channels moved\n", worst, changed);
+        Check(worst <= 2, "colour: sYCC matrix matches the inverse transform");
+        Check(changed > 0, "colour: sYCC actually transforms the components");
+
+        // An enumerated space nobody can apply must not be guessed.
+        std::vector<uint8_t> unknown = still;
+        PutU32BEAt(unknown, cs_field, 99);
+        RejectBytes(unknown, "j2k_colour_unknown.jp2", IVP_STATUS_PLUGIN_ERROR);
     }
 
     void TestSourceOpen()
@@ -876,6 +1051,225 @@ namespace
             RejectBytes(not_j2k, "j2k_not_a_codestream.bin", IVP_STATUS_UNSUPPORTED);
         }
     }
+    // A viewport window has to return the same pixels as cropping a whole-tile
+    // decode, at every level: the area is a different path through the decoder,
+    // not a different answer.
+    void TestDecodeRegion()
+    {
+        BackendSet backends;
+        if (!backends.CanDecodePixels(IVP_LOAD_CODEC_JPEG2000))
+        {
+            std::printf("skip region: no JPEG 2000 backend in this build\n");
+            return;
+        }
+        const std::string path = TempPath("j2k_region.jp2");
+        WriteFile(path, ReadData(DataDir() / "j2k_still.jp2"));
+        std::string error;
+        uint64_t file_size = 0;
+        std::unique_ptr<FileReader> reader;
+        if (!FileReader::Open(path, file_size, reader, error))
+        {
+            Check(false, "region: fixture could not be opened");
+            return;
+        }
+        std::unique_ptr<FormatAdapter> adapter;
+        const IvpStatus created = CreateJpeg2000Adapter(
+            std::shared_ptr<FileReader>(std::move(reader)), &backends, adapter,
+            error);
+        CheckStatus(created, IVP_STATUS_OK, "region: adapter", error);
+        if (created != IVP_STATUS_OK)
+            return;
+
+        for (uint32_t level = 0; level < adapter->LevelCount(); ++level)
+        {
+            DecodedTile tile;
+            const IvpStatus tiled = adapter->DecodeTile(level, 1, 1,
+                IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, tile, error);
+            CheckStatus(tiled, IVP_STATUS_OK, "region: whole tile decodes", error);
+            if (tiled != IVP_STATUS_OK)
+                return;
+            const uint32_t x = tile.width / 4;
+            const uint32_t y = tile.height / 4;
+            const uint32_t width = std::min(tile.width - x,
+                std::max(1u, tile.width / 2));
+            const uint32_t height = std::min(tile.height - y,
+                std::max(1u, tile.height / 2));
+            DecodedTile window;
+            const IvpStatus cropped = adapter->DecodeRegion(level, 1, 1, x, y,
+                width, height, IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, window,
+                error);
+            CheckStatus(cropped, IVP_STATUS_OK, "region: window decodes", error);
+            if (cropped != IVP_STATUS_OK)
+                return;
+            CheckEqual(window.width, width, "region: window keeps the width");
+            CheckEqual(window.height, height, "region: window keeps the height");
+            uint32_t worst = 0;
+            const uint32_t bytes_per_pixel = 8;
+            for (uint32_t row = 0; row < height; ++row)
+            {
+                const uint8_t* source = tile.pixels.data() +
+                    static_cast<size_t>(y + row) * tile.stride +
+                    static_cast<size_t>(x) * bytes_per_pixel;
+                const uint8_t* got = window.pixels.data() +
+                    static_cast<size_t>(row) * window.stride;
+                for (uint32_t byte = 0; byte < width * bytes_per_pixel; ++byte)
+                {
+                    const uint32_t difference = source[byte] > got[byte]
+                        ? static_cast<uint32_t>(source[byte] - got[byte])
+                        : static_cast<uint32_t>(got[byte] - source[byte]);
+                    worst = std::max(worst, difference);
+                }
+            }
+            if (worst != 0)
+                std::printf("region: level %u window differs by %u\n", level,
+                    worst);
+            CheckEqual(worst, 0, "region: window equals the crop of the tile");
+        }
+
+        // A window that runs past the tile is a caller bug, not something to clip.
+        DecodedTile outside;
+        error.clear();
+        CheckStatus(adapter->DecodeRegion(0, 0, 0, 48, 0, 32, 8, IVP_FORMAT_RGBA16,
+                        kDefaultMaxTilePixels, outside, error),
+            IVP_STATUS_INVALID_ARGUMENT, "region: window past the tile is refused",
+            error);
+    }
+
+    // `pclr` + `cmap`: the table and the mapping decide whether the codestream's
+    // samples are colours or indices, so both are parsed before any pixel is
+    // touched.
+    void TestPalette()
+    {
+        const std::vector<uint8_t> codestream =
+            ReadData(DataDir() / "j2k_raw.j2k");
+        if (codestream.empty())
+        {
+            Check(false, "palette: j2k_raw.j2k is present");
+            return;
+        }
+
+        const auto be16 = [](std::vector<uint8_t>& out, uint16_t value) {
+            out.push_back(static_cast<uint8_t>(value >> 8));
+            out.push_back(static_cast<uint8_t>(value & 0xffu));
+        };
+        const auto be32 = [](std::vector<uint8_t>& out, uint32_t value) {
+            out.push_back(static_cast<uint8_t>(value >> 24));
+            out.push_back(static_cast<uint8_t>((value >> 16) & 0xffu));
+            out.push_back(static_cast<uint8_t>((value >> 8) & 0xffu));
+            out.push_back(static_cast<uint8_t>(value & 0xffu));
+        };
+        const auto box = [](const char type[5], const std::vector<uint8_t>& payload) {
+            std::vector<uint8_t> out;
+            out.push_back(static_cast<uint8_t>((payload.size() + 8) >> 24));
+            out.push_back(static_cast<uint8_t>(((payload.size() + 8) >> 16) & 0xffu));
+            out.push_back(static_cast<uint8_t>(((payload.size() + 8) >> 8) & 0xffu));
+            out.push_back(static_cast<uint8_t>((payload.size() + 8) & 0xffu));
+            for (size_t i = 0; i < 4; ++i)
+                out.push_back(static_cast<uint8_t>(type[i]));
+            out.insert(out.end(), payload.begin(), payload.end());
+            return out;
+        };
+
+        std::vector<uint8_t> pclr;
+        be16(pclr, 4); // four entries
+        pclr.push_back(3); // one sample per channel: R, G, B
+        pclr.push_back(8);
+        pclr.push_back(8);
+        pclr.push_back(8);
+        const uint8_t entries[4][3] = { { 0, 0, 0 }, { 255, 0, 0 }, { 0, 128, 0 },
+            { 16, 32, 240 } };
+        for (uint32_t entry = 0; entry < 4; ++entry)
+            for (uint32_t channel = 0; channel < 3; ++channel)
+                pclr.push_back(entries[entry][channel]);
+
+        std::vector<uint8_t> cmap;
+        be16(cmap, 0); // CMP: component zero
+        cmap.push_back(1); // MTYP: palette
+        cmap.push_back(0); // PCOL
+        cmap.push_back(1); // PIND
+
+        std::vector<uint8_t> colour;
+        colour.push_back(1); // enumerated
+        colour.push_back(0);
+        colour.push_back(0);
+        be32(colour, 16); // sRGB
+
+        std::vector<uint8_t> header = box("colr", colour);
+        const std::vector<uint8_t> palette_box = box("pclr", pclr);
+        const std::vector<uint8_t> mapping_box = box("cmap", cmap);
+        header.insert(header.end(), palette_box.begin(), palette_box.end());
+        header.insert(header.end(), mapping_box.begin(), mapping_box.end());
+
+        std::vector<uint8_t> jp2 = { 0x00, 0x00, 0x00, 0x0c, 'j', 'P', ' ', ' ',
+            0x0d, 0x0a, 0x87, 0x0a };
+        const std::vector<uint8_t> jp2h = box("jp2h", header);
+        jp2.insert(jp2.end(), jp2h.begin(), jp2h.end());
+        const std::vector<uint8_t> jp2c = box("jp2c", codestream);
+        jp2.insert(jp2.end(), jp2c.begin(), jp2c.end());
+
+        Jpeg2000Header parsed;
+        std::string error;
+        if (!ParseBytes(jp2, parsed, error, "j2k_palette.jp2"))
+            return;
+        CheckEqual(parsed.palette.entries, 4, "palette: entry count is parsed");
+        CheckEqual(parsed.palette.channels, 3, "palette: channel count is parsed");
+        Check(parsed.palette_indexed, "palette: cmap marks the component as an index");
+        CheckEqual(parsed.palette_index_component, 0,
+            "palette: the index component is recorded");
+
+        uint16_t rgba[4] = { 0, 0, 0, 0 };
+        Check(Jpeg2000PaletteLookup(parsed.palette, 1, rgba),
+            "palette: a valid index looks up");
+        CheckEqual(rgba[0], 0xffffu, "palette: entry one is red");
+        CheckEqual(rgba[1], 0x0000u, "palette: entry one has no green");
+        Check(!Jpeg2000PaletteLookup(parsed.palette, 4, rgba),
+            "palette: an index past the table is refused");
+
+        // A mapping that spreads the table over several components cannot say
+        // which component indexes it, so the samples stay as they are.
+        std::vector<uint8_t> split;
+        be16(split, 0);
+        split.push_back(1);
+        split.push_back(0);
+        split.push_back(1);
+        be16(split, 1);
+        split.push_back(1);
+        split.push_back(0);
+        split.push_back(1);
+        std::vector<uint8_t> header2 = box("colr", colour);
+        const std::vector<uint8_t> mapping2 = box("cmap", split);
+        header2.insert(header2.end(), palette_box.begin(), palette_box.end());
+        header2.insert(header2.end(), mapping2.begin(), mapping2.end());
+        std::vector<uint8_t> jp2_split = jp2;
+        jp2_split.resize(12);
+        const std::vector<uint8_t> jp2h2 = box("jp2h", header2);
+        jp2_split.insert(jp2_split.end(), jp2h2.begin(), jp2h2.end());
+        jp2_split.insert(jp2_split.end(), jp2c.begin(), jp2c.end());
+        Jpeg2000Header split_header;
+        if (!ParseBytes(jp2_split, split_header, error, "j2k_palette_split.jp2"))
+            return;
+        Check(!split_header.palette_indexed,
+            "palette: a table spread over components is left alone");
+
+        // A table that claims more samples than it carries is a broken file.
+        std::vector<uint8_t> short_pclr;
+        be16(short_pclr, 4);
+        short_pclr.push_back(3);
+        short_pclr.push_back(8);
+        short_pclr.push_back(8);
+        short_pclr.push_back(8);
+        for (size_t i = 0; i < 6; ++i)
+            short_pclr.push_back(static_cast<uint8_t>(i));
+        std::vector<uint8_t> header3 = box("colr", colour);
+        const std::vector<uint8_t> short_box = box("pclr", short_pclr);
+        header3.insert(header3.end(), short_box.begin(), short_box.end());
+        std::vector<uint8_t> jp2_short = jp2;
+        jp2_short.resize(12);
+        const std::vector<uint8_t> jp2h3 = box("jp2h", header3);
+        jp2_short.insert(jp2_short.end(), jp2h3.begin(), jp2h3.end());
+        jp2_short.insert(jp2_short.end(), jp2c.begin(), jp2c.end());
+        RejectBytes(jp2_short, "j2k_palette_short.jp2", IVP_STATUS_PLUGIN_ERROR);
+    }
 } // namespace
 
 int main()
@@ -888,6 +1282,9 @@ int main()
     TestDecodeLevels();
     TestHtJ2k();
     TestTiffEmbeddedJ2k();
+    TestJp2Colour();
+    TestDecodeRegion();
+    TestPalette();
     TestSourceOpen();
     TestRejections();
 
