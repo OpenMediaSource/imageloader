@@ -413,6 +413,13 @@ if(IMAGELOADER_BUILD_TESTS)
     target_compile_definitions(imageloader_jpeg2000_test PRIVATE
         IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME imageloader_jpeg2000_test COMMAND imageloader_jpeg2000_test)
+
+    add_executable(imageloader_jpegxl_test tests/jpegxl_test.cpp)
+    target_include_directories(imageloader_jpegxl_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_jpegxl_test PRIVATE imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_jpegxl_test COMMAND imageloader_jpegxl_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

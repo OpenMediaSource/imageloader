@@ -1,0 +1,441 @@
+// JPEG XL container path (design §13.8, step 5a): the signature box, the box
+// walk that finds `jxlc`/`jxlp`, and the codestream SizeHeader are the whole of
+// this step, so the test pins geometry and codestream ranges on synthetic
+// headers and pins the rejection of malformed boxes. It never asks for pixels:
+// with no libjxl backend compiled in, DecodeTile must answer UNSUPPORTED (not
+// crash, not fake data), exactly like the JPEG 2000 adapter before step 2.
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "backend_select.h"
+#include "file_reader.h"
+#include "format_jpegxl.h"
+#include "imageloader/loader_contract.h"
+
+namespace
+{
+    using namespace imageloader;
+
+    int g_failures = 0;
+
+    void Check(bool condition, const char* what)
+    {
+        if (condition)
+            return;
+        std::printf("FAIL %s\n", what);
+        std::fflush(stdout);
+        ++g_failures;
+    }
+
+    void CheckEqual(uint32_t actual, uint32_t expected, const char* what)
+    {
+        if (actual == expected)
+            return;
+        std::printf("FAIL %s (got %u, expected %u)\n", what,
+            static_cast<unsigned>(actual), static_cast<unsigned>(expected));
+        std::fflush(stdout);
+        ++g_failures;
+    }
+
+    void CheckStatus(IvpStatus status, IvpStatus expected, const char* what,
+        const std::string& error)
+    {
+        if (status == expected)
+            return;
+        std::printf("FAIL %s (status %u, expected %u, error: %s)\n", what,
+            static_cast<unsigned>(status), static_cast<unsigned>(expected),
+            error.c_str());
+        std::fflush(stdout);
+        ++g_failures;
+    }
+
+    std::string TempPath(const char* name)
+    {
+        return (std::filesystem::temp_directory_path() / name).string();
+    }
+
+    void WriteFile(const std::string& path, const std::vector<uint8_t>& bytes)
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    }
+
+    std::unique_ptr<FileReader> OpenReader(const std::string& path,
+        std::vector<uint8_t>& bytes)
+    {
+        WriteFile(path, bytes);
+        uint64_t size = 0;
+        std::string error;
+        std::unique_ptr<FileReader> reader;
+        if (!FileReader::Open(path, size, reader, error))
+        {
+            std::printf("FAIL could not open temp file %s: %s\n", path.c_str(),
+                error.c_str());
+            ++g_failures;
+            return nullptr;
+        }
+        return reader;
+    }
+
+    // JPEG XL writes its header MSB-first, like every other bit-packed format in
+    // this plugin, so the fixtures are assembled with the same reader semantics.
+    struct BitWriter
+    {
+        std::vector<uint8_t> bytes;
+        uint32_t acc = 0;
+        int bits = 0;
+
+        void Write(uint32_t value, int count)
+        {
+            for (int i = count - 1; i >= 0; --i)
+            {
+                acc = (acc << 1) | ((value >> i) & 1u);
+                if (++bits == 8)
+                {
+                    bytes.push_back(static_cast<uint8_t>(acc));
+                    acc = 0;
+                    bits = 0;
+                }
+            }
+        }
+
+        void Finish()
+        {
+            if (bits != 0)
+            {
+                bytes.push_back(static_cast<uint8_t>(acc << (8 - bits)));
+                acc = 0;
+                bits = 0;
+            }
+        }
+    };
+
+    // 18181-1 SizeHeader, `small` form: the field is a size divided by eight and
+    // biased by one, so 15/24 decode to 128x200.
+    constexpr uint32_t kWidthDiv8 = 24;
+    constexpr uint32_t kHeightDiv8 = 15;
+    constexpr uint32_t kExpectedWidth = (kWidthDiv8 + 1) * 8;
+    constexpr uint32_t kExpectedHeight = (kHeightDiv8 + 1) * 8;
+
+    // small = 1, height u(5), ratio = 0, width u(5), then opaque trailing bytes
+    // standing in for the metadata and groups the probe never reads.
+    std::vector<uint8_t> MakeCodestream(uint32_t ratio = 0)
+    {
+        std::vector<uint8_t> out = {0xFF, 0x0A};
+        BitWriter writer;
+        writer.Write(1, 1);
+        writer.Write(kHeightDiv8, 5);
+        writer.Write(ratio, 3);
+        if (ratio == 0)
+            writer.Write(kWidthDiv8, 5);
+        writer.Finish();
+        out.insert(out.end(), writer.bytes.begin(), writer.bytes.end());
+        for (int i = 0; i < 6; ++i)
+            out.push_back(static_cast<uint8_t>(0xA0 + i));
+        return out;
+    }
+
+    // General (non-small) form: a two-bit selector picks the bit width of each
+    // biased dimension, which is the only way to describe images above 2048.
+    std::vector<uint8_t> MakeBigCodestream(uint32_t height, uint32_t width)
+    {
+        std::vector<uint8_t> out = {0xFF, 0x0A};
+        BitWriter writer;
+        writer.Write(0, 1);
+        writer.Write(1, 2); // selector 1: 13 bits
+        writer.Write(height - 1, 13);
+        writer.Write(0, 3);
+        writer.Write(1, 2);
+        writer.Write(width - 1, 13);
+        writer.Finish();
+        out.insert(out.end(), writer.bytes.begin(), writer.bytes.end());
+        for (int i = 0; i < 6; ++i)
+            out.push_back(static_cast<uint8_t>(0xA0 + i));
+        return out;
+    }
+
+    const std::vector<uint8_t> kSignatureBox = {
+        0x00, 0x00, 0x00, 0x0C, 'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A};
+
+    std::vector<uint8_t> MakeBox(const char* type,
+        const std::vector<uint8_t>& payload)
+    {
+        std::vector<uint8_t> out;
+        const uint32_t size = static_cast<uint32_t>(8 + payload.size());
+        out.push_back(static_cast<uint8_t>((size >> 24) & 0xFF));
+        out.push_back(static_cast<uint8_t>((size >> 16) & 0xFF));
+        out.push_back(static_cast<uint8_t>((size >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(size & 0xFF));
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<uint8_t>(type[i]));
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    }
+
+    std::vector<uint8_t> MakeFtyp()
+    {
+        std::vector<uint8_t> payload = {'j', 'x', 'l', ' ', 0, 0, 0, 0,
+            'j', 'x', 'l', ' '};
+        return MakeBox("ftyp", payload);
+    }
+
+    void Append(std::vector<uint8_t>& dst, const std::vector<uint8_t>& src)
+    {
+        dst.insert(dst.end(), src.begin(), src.end());
+    }
+
+    std::vector<uint8_t> MakeContainer(const std::vector<uint8_t>& codestream,
+        uint32_t level = 5)
+    {
+        std::vector<uint8_t> file = kSignatureBox;
+        Append(file, MakeFtyp());
+        Append(file, MakeBox("jxll", {static_cast<uint8_t>(level)}));
+        Append(file, MakeBox("jxlc", codestream));
+        return file;
+    }
+
+    void Probe(const std::vector<uint8_t>& bytes, const char* name,
+        IvpStatus& status, JpegXlInfo& info, std::string& error)
+    {
+        std::vector<uint8_t> copy = bytes;
+        std::unique_ptr<FileReader> reader = OpenReader(TempPath(name), copy);
+        info = JpegXlInfo();
+        status = IVP_STATUS_IO_ERROR;
+        if (reader == nullptr)
+            return;
+        const uint64_t head_size =
+            std::min<uint64_t>(reader->Size(), 64);
+        std::vector<uint8_t> head;
+        if (!reader->ReadVector(0, head_size, head, error))
+            return;
+        status = ProbeJpegXl(*reader, head.data(), static_cast<size_t>(head.size()),
+            info, error);
+    }
+
+    void TestBareCodestream()
+    {
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+        Probe(MakeCodestream(), "jxl_bare.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "bare codestream probe", error);
+        Check(!info.container, "bare codestream is not a container");
+        CheckEqual(static_cast<uint32_t>(info.codestream.size()), 1,
+            "bare codestream range count");
+        CheckEqual(info.width, kExpectedWidth, "bare codestream width");
+        CheckEqual(info.height, kExpectedHeight, "bare codestream height");
+        if (!info.codestream.empty())
+        {
+            CheckEqual(static_cast<uint32_t>(info.codestream[0].offset), 0,
+                "bare codestream offset");
+        }
+        const uint64_t size = 2 + 2 + 6; // marker + header bits + opaque tail
+        Check(info.codestream_bytes == size, "bare codestream byte count");
+    }
+
+    void TestGeneralForm()
+    {
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+        Probe(MakeBigCodestream(4096, 5120), "jxl_big.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "general SizeHeader probe", error);
+        CheckEqual(info.width, 5120, "general form width");
+        CheckEqual(info.height, 4096, "general form height");
+    }
+
+    void TestAspectRatio()
+    {
+        // ratio 5 is 16:9 (1=1:1, 2=12:10, 3=4:3, 4=3:2, 5=16:9, 6=5:4, 7=2:1),
+        // and the width is floor(height * 16 / 9).
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+        Probe(MakeCodestream(5), "jxl_ratio.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "aspect-ratio probe", error);
+        CheckEqual(info.height, kExpectedHeight, "aspect-ratio height");
+        CheckEqual(info.width, kExpectedHeight * 16 / 9, "aspect-ratio width");
+    }
+
+    void TestContainer()
+    {
+        const std::vector<uint8_t> codestream = MakeCodestream();
+        const std::vector<uint8_t> file = MakeContainer(codestream);
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+        Probe(file, "jxl_container.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "container probe", error);
+        Check(info.container, "container flag");
+        CheckEqual(info.level, 5, "container level box");
+        CheckEqual(static_cast<uint32_t>(info.codestream.size()), 1,
+            "container codestream range count");
+        CheckEqual(info.width, kExpectedWidth, "container width");
+        CheckEqual(info.height, kExpectedHeight, "container height");
+        Check(info.codestream_bytes == codestream.size(),
+            "container codestream byte count");
+        if (!info.codestream.empty())
+        {
+            const uint64_t expected_offset =
+                kSignatureBox.size() + 8 + 12 + 8 + 1 + 8;
+            Check(info.codestream[0].offset == expected_offset,
+                "jxlc payload offset");
+        }
+    }
+
+    void TestPartialCodestreams()
+    {
+        const std::vector<uint8_t> codestream = MakeCodestream();
+        Check(codestream.size() > 3, "split fixture is long enough");
+        std::vector<uint8_t> file = kSignatureBox;
+        Append(file, MakeFtyp());
+        // Index 0 carries the first byte, the final box (index 1, MSB set) the
+        // rest: the SizeHeader therefore straddles two boxes, which is exactly
+        // the case a container-only reader gets wrong.
+        std::vector<uint8_t> first = {0, 0, 0, 0};
+        first.push_back(codestream[0]);
+        std::vector<uint8_t> second = {0x80, 0, 0, 1};
+        second.insert(second.end(), codestream.begin() + 1, codestream.end());
+        Append(file, MakeBox("jxlp", first));
+        Append(file, MakeBox("jxlp", second));
+
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+        Probe(file, "jxl_partial.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "partial codestream probe", error);
+        CheckEqual(static_cast<uint32_t>(info.codestream.size()), 2,
+            "partial codestream range count");
+        CheckEqual(info.width, kExpectedWidth, "partial codestream width");
+        CheckEqual(info.height, kExpectedHeight, "partial codestream height");
+        Check(info.codestream_bytes == codestream.size(),
+            "partial codestream byte count");
+    }
+
+    void TestRejections()
+    {
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+
+        // A box shorter than its own header cannot be walked.
+        {
+            std::vector<uint8_t> file = kSignatureBox;
+            Append(file, MakeFtyp());
+            Append(file, {0x00, 0x00, 0x00, 0x04, 'j', 'x', 'l', 'c'});
+            Probe(file, "jxl_short_box.jxl", status, info, error);
+            CheckStatus(status, IVP_STATUS_PLUGIN_ERROR, "box shorter than header",
+                error);
+        }
+        // A box that claims more bytes than the file holds.
+        {
+            std::vector<uint8_t> file = kSignatureBox;
+            Append(file, MakeFtyp());
+            Append(file, {0x00, 0x00, 0x10, 0x00, 'j', 'x', 'l', 'c', 0xFF, 0x0A});
+            Probe(file, "jxl_lying_box.jxl", status, info, error);
+            CheckStatus(status, IVP_STATUS_PLUGIN_ERROR, "box past end of file",
+                error);
+        }
+        // Nothing but signature and ftyp: there is no codestream to point at.
+        {
+            std::vector<uint8_t> file = kSignatureBox;
+            Append(file, MakeFtyp());
+            Probe(file, "jxl_no_codestream.jxl", status, info, error);
+            CheckStatus(status, IVP_STATUS_UNSUPPORTED, "container without jxlc",
+                error);
+        }
+        // Only the two marker bytes: the SizeHeader is truncated.
+        {
+            const std::vector<uint8_t> file = {0xFF, 0x0A};
+            Probe(file, "jxl_truncated_header.jxl", status, info, error);
+            CheckStatus(status, IVP_STATUS_PLUGIN_ERROR, "truncated SizeHeader",
+                error);
+        }
+        // A declared aspect ratio would imply the width; that form is derived
+        // (see TestAspectRatio), so it must not be rejected here.
+        // An unknown `jxll` level is not a level this build can honour.
+        {
+            const std::vector<uint8_t> file = MakeContainer(MakeCodestream(), 7);
+            Probe(file, "jxl_level.jxl", status, info, error);
+            CheckStatus(status, IVP_STATUS_UNSUPPORTED, "unknown level box",
+                error);
+        }
+    }
+
+    void TestAdapterWithoutBackend()
+    {
+        const std::vector<uint8_t> file = MakeContainer(MakeCodestream());
+        std::vector<uint8_t> copy = file;
+        std::unique_ptr<FileReader> reader = OpenReader(TempPath("jxl_adapter.jxl"),
+            copy);
+        if (reader == nullptr)
+            return;
+
+        BackendSet backends;
+        std::unique_ptr<FormatAdapter> adapter;
+        std::string error;
+        const IvpStatus status = CreateJpegXlAdapter(std::move(reader), &backends,
+            adapter, error);
+        CheckStatus(status, IVP_STATUS_OK, "adapter creation without a backend",
+            error);
+        if (adapter == nullptr)
+            return;
+        CheckEqual(adapter->Container(), IVP_LOAD_CONTAINER_JPEGXL,
+            "adapter container id");
+        CheckEqual(adapter->LevelCount(), 1, "adapter level count");
+        Check(adapter->IsSingleBlock(), "adapter is single block");
+        Check((adapter->SourceFlags() & IVP_LOAD_SOURCE_NO_RANDOM_ACCESS) != 0,
+            "adapter reports no random access");
+        CheckEqual(adapter->Level(0).compression, IVP_LOAD_CODEC_JPEG_XL,
+            "level codec");
+        CheckEqual(adapter->Level(0).width, kExpectedWidth, "level width");
+        CheckEqual(adapter->Level(0).height, kExpectedHeight, "level height");
+        Check((adapter->Level(0).flags & IVP_LOAD_LEVEL_NO_RANDOM_ACCESS) != 0,
+            "level flags");
+
+        // Over-budget sources surface as OUT_OF_MEMORY, which the session maps to
+        // NEEDS_PRETILE: JPEG XL has no tiles to fall back on.
+        DecodedTile tile;
+        const IvpStatus budget = adapter->DecodeTile(0, 0, 0, IVP_FORMAT_UNKNOWN,
+            16, tile, error);
+        CheckStatus(budget, IVP_STATUS_OUT_OF_MEMORY, "over-budget decode", error);
+
+        // Without libjxl compiled in the pixel path must say so, not return data.
+        error.clear();
+        const IvpStatus decode = adapter->DecodeTile(0, 0, 0, IVP_FORMAT_UNKNOWN,
+            0, tile, error);
+        CheckStatus(decode, IVP_STATUS_UNSUPPORTED, "decode without a backend",
+            error);
+        Check(error.find("decoder is not built") != std::string::npos,
+            "missing backend diagnostic");
+    }
+} // namespace
+
+int main()
+{
+    TestBareCodestream();
+    TestGeneralForm();
+    TestAspectRatio();
+    TestContainer();
+    TestPartialCodestreams();
+    TestRejections();
+    TestAdapterWithoutBackend();
+
+    if (g_failures != 0)
+    {
+        std::printf("imageloader jpegxl test: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("imageloader jpegxl test: OK\n");
+    return 0;
+}

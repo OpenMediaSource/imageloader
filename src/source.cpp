@@ -8,6 +8,7 @@
 #include "format_hevc.h"
 #include "format_isobmff.h"
 #include "format_jpeg2000.h"
+#include "format_jpegxl.h"
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
@@ -122,8 +123,13 @@ namespace imageloader
                 reinterpret_cast<const uint8_t*>(
                     "\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"), 12))
         {
-            error = "JPEG XL container detected but its decoder is not built";
-            return IVP_STATUS_UNSUPPORTED;
+            // JPEG XL container or bare codestream: the adapter walks the boxes
+            // and parses the SizeHeader only, so PROBE reports geometry without
+            // decoding a group. Without a libjxl backend the tile path answers
+            // UNSUPPORTED rather than pretending.
+            status = CreateJpegXlAdapter(shared, backends.get(), adapter, error);
+            if (status == IVP_STATUS_OK)
+                container = IVP_LOAD_CONTAINER_JPEGXL;
         }
         else if (head_size >= 12 && std::memcmp(head + 4, "ftyp", 4) == 0)
         {
