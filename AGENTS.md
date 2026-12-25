@@ -23,7 +23,7 @@ ImageViewer 宿主
 
 ## 当前状态（重要）
 
-**v0.1 CPU 加载与视口路径、HEIF/AVIF 容器与 HEVC/AV1 软件解码已实现，硬件后端与高级格式待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_hevc_test` 与 `imageloader_isobmff_test`（libde265 与 dav1d 可用时）。
+**v0.1 CPU 加载与视口路径、HEIF/AVIF 容器与 HEVC/AV1 软件解码已实现，JPEG 2000 容器与 DWT 分级探测已接入，硬件后端与高级格式像素解码待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_hevc_test`、`imageloader_isobmff_test` 与 `imageloader_jpeg2000_test`（libde265 与 dav1d 可用时）。
 
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录与内存瓦片缓存到 `Session`；不要把 opcode 分支加回入口文件。
 - 每个 `Session` 持一个工作池（`src/thread_pool.*`，线程数 `clamp(hw-1,1,8)`）：`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（行带互不重叠、每带只写自己那段 `dst`），像素与线程数无关；`PREFETCH` 只排队不阻塞 `invoke`（按 `max(8 MiB, 预算/4)` 估算截断、超出预算的前缀静默丢弃），其后端 job 由 `JobTracker` 跟踪，`CLOSE` 会等该句柄的在途 job 释放文件后才删句柄。
@@ -37,7 +37,8 @@ ImageViewer 宿主
 - 解码已抽出后端接缝（`IDecodeBackend` + `BackendSet`，见下「格式与后端要点」）：`FormatAdapter` 只做块定位与 predictor/planar 交织，熵解码与像素产出都在后端；新增硬件后端只注册、不改 `format_tiff`。
 - 内存预算由宿主下发（`IvpLoadOpenRequest` / `IVP_LOAD_SET_BUDGET`，能力位 `IVP_LOAD_CAP_HOST_BUDGET`）：下限 32 MiB、过小抬到下限而不报错，预取预算为 `max(8 MiB, 预算/4)`。
 - 相邻层混合：`PlanView` 在选定层 `footprint > 1` 且更细层存在时给出 `blend_level` 与 `log2(footprint)` 权重，`RenderView` 为两层各取一次瓦片（槽位带层号）后逐像素在预乘空间混合；只有真正混合时才置 `IVP_LOAD_INFO_LOD_BLEND`，`NEAREST`（含 DRAFT）不混合。启用混合时 `tiles_hit/tiles_decoded/tiles_missing` 统计的是两层合计。
-- GPU/D3D11/D3D12、JPEG 2000/JPEG XL/WebP 解码、持久化预瓦片与真实 GPU 纹理缓存尚未实现，对应格式应明确返回不支持；`preferred_backend` 目前是会话级提示，`HARDWARE`/`GPU_COMPUTE` 会落到 CPU 且**不**计回退（那是“没有能力”，不是“硬件失败”）。AVIF/HEIF 与 HEVC/AV1 软件解码已接入（见下）。
+- GPU/D3D11/D3D12、JPEG 2000/HTJ2K 与 JPEG XL 的**像素**解码、WebP 解码、持久化预瓦片与真实 GPU 纹理缓存尚未实现，对应格式应明确返回不支持；`preferred_backend` 目前是会话级提示，`HARDWARE`/`GPU_COMPUTE` 会落到 CPU 且**不**计回退（那是“没有能力”，不是“硬件失败”）。AVIF/HEIF 与 HEVC/AV1 软件解码已接入，JPEG 2000 的容器与分级探测已接入（见下）。
+- JPEG 2000 容器在 `src/format_jpeg2000.*`：`PROBE`/`OPEN` 只读 JP2 box（`ftyp` brand 判 `jph `、`jp2c` 偏移）或裸 codestream 的 `SIZ`/`COD`/SOT，每个 tile-part 只读 12 字节，从不解析 packet 数据；DWT 分辨率层映射成契约层（尺寸与 tile 按 `2^r` 同比减半、`footprint = 2^r`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS`，`SourceFlags` 置 `NATIVE_PYRAMID | PREVIEW_AVAILABLE`），单 tile 码流置 `SINGLE_BLOCK | NO_RANDOM_ACCESS`。**`DecodeTile` 在无 J2K 后端时返回 `UNSUPPORTED`**——接入 OpenJPEG/OpenJPH 前不要让它返回像素或伪造成功。上限：分量 ≤ 4、分辨率层 ≤ 33、tile ≤ 2^20、tile-part ≤ 65536、单 tile-part ≤ 256 MiB、边长 ≤ 2^30。测试 fixture 为 `tests/data/j2k_still.jp2`、`j2k_raw.j2k`、`j2k_rgb16.jp2`，断言在 `tests/jpeg2000_test.cpp`。
 - D3D11 后端（`IMAGELOADER_WITH_D3D11=ON`）默认**不对任何 codec 声称支持**：D3D11/D3D12/DXVA 都没有 JPEG decoder profile（JPEG 恒走 CPU）。HEVC 的位流解析与解码管线已经写好（`src/parser/bit_reader.*`、`src/parser/hevc_parser.*`），但 `SupportsPixels(HEVC)` 只在定义 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 时才为真，**默认关**：本机 Intel HD 530 上驱动对 `SubmitDecoderBuffers`/`DecoderEndFrame` 全返 `S_OK` 却输出全 0（ffmpeg 的 d3d11va 在同机也初始化失败），见 design §7.2.2。不要把这条口子默认打开，也不要把 `SupportsBytes/SupportsPixels` 提前改成 true——静默黑图和每块 `hardware_fallbacks` 都是假成功。
 - AV1：本机没有支持 AV1 解码的适配器，没写 `av1_parser`，D3D11 的 `SupportsPixels(AV1)` 恒 false。硬件 AV1 先有可测硬件（RTX 30 系 / Intel Xe 及以上）再接；AV1 的 CPU 解码已由 `src/decode/decoder_dav1d.*` 提供（见下）。
 - HEVC 的软件兜底是 `src/decode/decoder_hevc_cpu.*`（libde265 子模块，`Kind()=CPU`，只声称 HEVC）：它是 HEVC 唯一可用的解码路径，任何改动都要让 `imageloader_hevc_test` 继续与 ffmpeg 的重建一致（当前通道平均偏差 0.18、最大 1）。裸 `.265/.hevc`（Annex B）单图由 `src/format_hevc.*` 接入（`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS，像素经 `BackendSet::DecodePixels(HEVC)`）；SPS/PPS 解析在无 DXVA 依赖、始终编译的 `src/parser/hevc_headers.*`，不要让不依赖硬件的代码重新包含 `hevc_parser.h`。`third_party/libde265` 是上游代码，只钉版本、不改进子模块；它的告警在 CMake 目标上用 `/w` 关掉。libde265 为 LGPL-3.0 静态链入，发布需按 LGPL 给出可替换途径（P3 的 LICENSE 汇总）。
@@ -65,6 +66,7 @@ src/format_tiff.h/.cpp           TIFF/BigTIFF IFD/SubIFD 与块定位（不含�
 src/format_single.h/.cpp         单块 JPEG/PNG 头解析
 src/format_hevc.h/.cpp           裸 HEVC（Annex B）单图适配与有界头 SPS 探测
 src/format_isobmff.h/.cpp        AVIF/HEIF ISOBMFF、grid 与 alpha item 解析
+src/format_jpeg2000.h/.cpp       JP2/J2K/JPH box、SIZ/COD 与 SOT tile-part 索引（像素路径待接）
 src/gpu_context.h/.cpp           D3D11 无界面设备、adapter/profile 探测、驱动 decoder config、GPU 字节计账（仅 IMAGELOADER_WITH_D3D11=ON 编译）
 src/view_renderer.h/.cpp         选层、覆盖计算、采样/缩放、视口输出
 src/tile_cache.h/.cpp            CPU 瓦片 LRU 与统计
@@ -87,6 +89,10 @@ tests/contract_test.cpp           opcode 编号与契约版本一致性（headle
 tests/decode_test.cpp            TIFF/PNG/JPEG/HEVC/视口/采样 fixture
 tests/hevc_test.cpp              HEVC 软解与 ffmpeg 重建基准的逐通道比对（仅 libde265 构建）
 tests/isobmff_test.cpp           AVIF/HEIF probe/open/解码、alpha 与畸形输入测试
+tests/jpeg2000_test.cpp          JP2/J2K 头部、DWT 层映射与畸形码流测试
+tests/data/j2k_still.jp2         256x192 / tile 64 JP2 fixture（ffmpeg jpeg2000 编码）
+tests/data/j2k_raw.j2k           同一画面的裸 codestream fixture
+tests/data/j2k_rgb16.jp2         128x96 / tile 32 / 16bit JP2 fixture
 tests/data/hevc_still.265         128x72 HEVC 静帧 fixture（libx265 编码）
 tests/data/hevc_still_yuv420.raw  同一静帧的 ffmpeg 解码结果（planar 4:2:0，作为基准）
 tests/data/avif_still.avif        ffmpeg/libaom 生成的 64x48 AVIF 静图 fixture
@@ -162,7 +168,7 @@ D3D11 的设备与接缝已经落地（`src/gpu_context.*`、`src/decode/decoder
 - `TiffAdapter` 非拥有式借用 `BackendSet*`（由 `Source` 持有并保证更长生命周期）；`Source::Stats().hardware_fallbacks` 取自 `BackendSet::Fallbacks()`，只有「非 CPU 后端声称支持却失败」才计数。
 - Windows 首版：D3D11 Video 为基线、D3D12 Video 为增强、可选 NVDEC/NVJPEG；JPEG baseline 是主硬件路径。
 - BigTIFF：解析 IFD/SubIFD、tile 偏移/长度、Predictor、PlanarConfiguration、JPEGTables；tile 是原生随机访问单位。
-- JPEG 2000 / HTJ2K：JP2/J2K/JPH 解析 + codestream tile/resolution level；CPU 用 OpenJPEG / OpenJPH，按 decode area + resolution factor 局部解码。
+- JPEG 2000 / HTJ2K：JP2/J2K/JPH 解析 + codestream tile/resolution level；CPU 用 OpenJPEG / OpenJPH，按 decode area + resolution factor 局部解码。容器与分级探测已接入（见上），像素路径未接。
 - JPEG XL：libjxl 公共 API 是顺序解码，无通用精确 ROI；用 preview/DC/渐进出图，预算内整帧缓存/内存金字塔，超预算需预处理；group-selective 列为 v0.5 评估。
 - AVIF/HEIF：ISOBMFF 解析 `meta`/`iloc`/`iref`/`iprp`；只有 grid 的 cell 是独立可随机访问帧；非 grid 整帧受预算限制。`src/format_isobmff.*` 已接入 `source.cpp`（`PROBE`/`OPEN` 不解像素），grid cell 映射到 level tile，支持 `auxl` alpha；AV1 走 dav1d、HEVC 走 libde265。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha 辅助项首版明确拒绝；`thmb` 只解析不用于降级。HEVC 专利策略仍需在发布前确认。
 - 第三方解码库按阶段用 CMake 选项启用；未启用格式要明确回报不支持，不留半链接状态。

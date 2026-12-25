@@ -79,7 +79,7 @@ HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.
 | 未压缩 / Deflate / LZW / PackBits | 直接视图、libdeflate/zlib、libtiff | BigTIFF 按 tile 直接访问 | v0.1 / v0.2 |
 | JPEG baseline | CPU（stb/libjpeg-turbo）；D3D 无 JPEG profile，硬件路线只剩 oneVPL 直连或自研 compute shader（未立项） | BigTIFF tile；受 surface/profile 上限约束 | v0.2 |
 | JPEG progressive | CPU libjpeg-turbo | BigTIFF tile | v0.2 |
-| JPEG 2000 / HTJ2K | CPU OpenJPEG / OpenJPH | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
+| JPEG 2000 / HTJ2K | CPU OpenJPEG / OpenJPH（待接）；容器与 DWT 分级探测已接 | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
 | JPEG XL | CPU libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
 | AVIF/HEIF grid | dav1d（AV1，已接）/ HEVC CPU libde265（已接）+ 可选 D3D 硬件（默认不声称） | 每个 grid cell 是独立帧，按 cell 解码与合成；alpha 经 `auxl` 合并 | v0.4 |
 | AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存；超预算返回 `NEEDS_PRETILE`（`thmb` 暂未用于预览） | v0.4 |
@@ -108,6 +108,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - TIFF/BigTIFF 支持 tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、水平预测器、Planar 1/2、调色板与 JPEG-compressed tile（含 `JPEGTables`）；JPEG/PNG 单块 `PROBE`/`OPEN` 只解析头部（PNG `tRNS` 正确报告 alpha），解码延迟到 `READ_TILE`/`READ_VIEW`。
 - 裸 HEVC（`.265/.hevc`，Annex B）单图：`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS、报告单块/无随机访问，`READ_TILE`/`READ_VIEW` 整块经 `BackendSet::DecodePixels(HEVC)` 解码；SPS/PPS 解析在无 DXVA 依赖的 `src/parser/hevc_headers.*`（始终编译），`src/parser/hevc_parser.*` 仅随 D3D11 构建；畸形 SPS 拒绝，无切片前缀可探测/打开但解码报错。
 - AVIF/HEIF：`format_isobmff.*` 解析 `ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`，支持 grid 与非 grid 静图、`hvcC`/`av1C`、`auxl` alpha 合并；AV1 走 dav1d CPU 后端，HEVC 走 libde265 CPU 后端；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图和非 alpha 辅助项明确返回不支持；所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。
+- JPEG 2000：`format_jpeg2000.*` 识别 JP2 容器（`jP  ` 签名 + `jp2c` 定位，`ftyp` brand 含 `jph ` 即 HTJ2K）与裸 codestream（`SOC`/`SIZ`），解析 `SIZ`/`COD`（参考网格、tile 尺寸、分量位深与子采样、分解级数、progression、5/3 与 9/7）并建 SOT tile-part 索引（`Psot`，为 0 时按 bit-stuffing 规则前扫 `FF90`/`FFD9`）；每个 tile-part 只读 12 字节，`PROBE`/`OPEN` 从不触碰 packet 数据。DWT 分辨率层直接映射为契约层（第 r 层尺寸与 tile 按 `2^r` 同比减半、`footprint = 2^r`、`RESOLUTION_LEVELS`，`NATIVE_PYRAMID | PREVIEW_AVAILABLE`）。**像素路径尚未接入**：无 J2K 后端时 `DecodeTile` 明确返回 `UNSUPPORTED`，不返回假数据。
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
 - `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 CPU 预算的 1/4（下限 8 MiB）估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
@@ -119,7 +120,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `INFO` 如实描述后端：`backend_active` 是最近一次成功解码实际用的后端，`hardware_fallbacks` 只统计“非 CPU 后端尝试后失败”，`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导——当前是 CPU-only 构建，故该位为 0。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 
-尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile）、JPEG 2000/JPEG XL/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile）、JPEG 2000/HTJ2K 与 JPEG XL 的像素解码（J2K 容器与 DWT 分级探测已接，JXL 容器仍缺）、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
@@ -166,7 +167,7 @@ scripts\build_dav1d.cmd
 
 构建开关：
 
-- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF 解码、瓦片访问与 `READ_VIEW`。
+- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2 解码与探测、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
 - `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D`（默认 `ON`）：控制 HEVC / AV1 CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec，而不是半链接。
 - 源码用 `src/*.cpp` 的 `CONFIGURE_DEPENDS` glob 收集，新增解码/格式/视口阶段的文件不需要改 `CMakeLists.txt`。
@@ -188,6 +189,7 @@ src/                          插件入口、容器探测、解码与视口管�
   format_single.h/.cpp        JPEG/PNG 单块容器适配
   format_hevc.h/.cpp          裸 HEVC（Annex B）单块容器适配
   format_isobmff.h/.cpp       AVIF/HEIF ISOBMFF、grid 与 alpha item 解析
+  format_jpeg2000.h/.cpp      JP2/J2K/JPH box、codestream 头与 SOT tile-part 索引
   gpu_context.h/.cpp          D3D11 无界面设备与 GPU 字节计账（仅 D3D11 构建）
   file_reader.h/.cpp          有界文件读取
   image_types.h               层与瓦片内部类型
@@ -211,6 +213,7 @@ tests/contract_test.cpp       契约编号与版本一致性校验（headless）
 tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG/HEVC 与 READ_VIEW 测试
 tests/hevc_test.cpp           HEVC 软解与 ffmpeg 重建基准比对
 tests/isobmff_test.cpp        AVIF/HEIF probe/open/解码、alpha 与畸形输入测试
+tests/jpeg2000_test.cpp       JP2/J2K 头部、DWT 层映射与畸形码流测试
 tests/bench_view.cpp          合成大图生成 + 首屏/命中/传输量基准（可选）
 cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
 scripts/build_windows.cmd     Visual Studio 2022 本地构建

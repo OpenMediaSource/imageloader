@@ -7,6 +7,7 @@
 #include "decoder_backend.h"
 #include "format_hevc.h"
 #include "format_isobmff.h"
+#include "format_jpeg2000.h"
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
@@ -108,8 +109,12 @@ namespace imageloader
             StartsWith(head, head_size,
                 reinterpret_cast<const uint8_t*>("\xff\x4f\xff\x51"), 4))
         {
-            error = "JPEG 2000 container detected but its decoder is not built";
-            return IVP_STATUS_UNSUPPORTED;
+            // JP2 container or bare codestream: the adapter reads SIZ/COD and the
+            // SOT index only, so PROBE reports the DWT resolution levels without
+            // decoding a single code-block.
+            status = CreateJpeg2000Adapter(shared, backends.get(), adapter, error);
+            if (status == IVP_STATUS_OK)
+                container = IVP_LOAD_CONTAINER_JPEG2000;
         }
         else if (StartsWith(head, head_size,
                      reinterpret_cast<const uint8_t*>("\xff\x0a"), 2) ||

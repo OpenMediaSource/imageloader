@@ -299,6 +299,16 @@ if(IMAGELOADER_BUILD_TESTS)
     target_compile_definitions(imageloader_isobmff_test PRIVATE
         IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME imageloader_isobmff_test COMMAND imageloader_isobmff_test)
+
+    # JPEG 2000 header and tile index; needs no decoder library, so it always runs.
+    add_executable(imageloader_jpeg2000_test tests/jpeg2000_test.cpp)
+    target_include_directories(imageloader_jpeg2000_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_jpeg2000_test PRIVATE imageloader_core ImagePluginSdk)
+    target_compile_definitions(imageloader_jpeg2000_test PRIVATE
+        IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME imageloader_jpeg2000_test COMMAND imageloader_jpeg2000_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

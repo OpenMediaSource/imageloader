@@ -1,0 +1,456 @@
+// JPEG 2000 container path (design §13.6): the SIZ/COD header and the SOT index
+// are the whole of step 1, so this test pins the geometry, the DWT resolution
+// level table and the tile-part map on three real codestreams, and pins the
+// rejection of malformed headers. It never asks for pixels: tile decoding is a
+// later step, and DecodeTile must answer UNSUPPORTED (not crash, not fake data)
+// while no JPEG 2000 backend is compiled in.
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "backend_select.h"
+#include "file_reader.h"
+#include "format_jpeg2000.h"
+#include "imageloader/loader_contract.h"
+#include "source.h"
+
+#ifndef IMAGELOADER_TEST_DATA_DIR
+#define IMAGELOADER_TEST_DATA_DIR "tests/data"
+#endif
+
+namespace
+{
+    using namespace imageloader;
+
+    int g_failures = 0;
+
+    void Check(bool condition, const char* what)
+    {
+        if (condition)
+            return;
+        std::printf("FAIL %s\n", what);
+        std::fflush(stdout);
+        ++g_failures;
+    }
+
+    void CheckEqual(uint32_t actual, uint32_t expected, const char* what)
+    {
+        if (actual == expected)
+            return;
+        std::printf("FAIL %s (got %u, expected %u)\n", what,
+            static_cast<unsigned>(actual), static_cast<unsigned>(expected));
+        std::fflush(stdout);
+        ++g_failures;
+    }
+
+    void CheckStatus(IvpStatus status, IvpStatus expected, const char* what,
+        const std::string& error)
+    {
+        if (status == expected)
+            return;
+        std::printf("FAIL %s (status %u, expected %u, error: %s)\n", what,
+            static_cast<unsigned>(status), static_cast<unsigned>(expected),
+            error.c_str());
+        std::fflush(stdout);
+        ++g_failures;
+    }
+
+    std::filesystem::path DataDir()
+    {
+        return std::filesystem::path(IMAGELOADER_TEST_DATA_DIR);
+    }
+
+    std::vector<uint8_t> ReadData(const std::filesystem::path& path)
+    {
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+            return {};
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(file),
+            std::istreambuf_iterator<char>());
+    }
+
+    std::string TempPath(const char* name)
+    {
+        return (std::filesystem::temp_directory_path() / name).string();
+    }
+
+    void WriteFile(const std::string& path, const std::vector<uint8_t>& bytes)
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    }
+
+    // Offset of the first `pattern` occurrence, or npos.
+    size_t FindMarker(const std::vector<uint8_t>& bytes, uint8_t a, uint8_t b,
+        size_t from = 0)
+    {
+        for (size_t i = from; i + 1 < bytes.size(); ++i)
+        {
+            if (bytes[i] == a && bytes[i + 1] == b)
+                return i;
+        }
+        return std::string::npos;
+    }
+
+    void PutU16BEAt(std::vector<uint8_t>& bytes, size_t offset, uint16_t value)
+    {
+        if (offset + 2 > bytes.size())
+            return;
+        bytes[offset] = static_cast<uint8_t>(value >> 8);
+        bytes[offset + 1] = static_cast<uint8_t>(value & 0xffu);
+    }
+
+    void PutU32BEAt(std::vector<uint8_t>& bytes, size_t offset, uint32_t value)
+    {
+        if (offset + 4 > bytes.size())
+            return;
+        bytes[offset] = static_cast<uint8_t>(value >> 24);
+        bytes[offset + 1] = static_cast<uint8_t>((value >> 16) & 0xffu);
+        bytes[offset + 2] = static_cast<uint8_t>((value >> 8) & 0xffu);
+        bytes[offset + 3] = static_cast<uint8_t>(value & 0xffu);
+    }
+
+    // Offset of a SIZ field, measured from the marker itself: Ff51, Lsiz, payload.
+    size_t SizField(const std::vector<uint8_t>& bytes, size_t payload_offset)
+    {
+        const size_t marker = FindMarker(bytes, 0xff, 0x51);
+        if (marker == std::string::npos)
+            return std::string::npos;
+        return marker + 4 + payload_offset;
+    }
+
+    bool ParseBytes(const std::vector<uint8_t>& bytes, Jpeg2000Header& header,
+        std::string& error, const char* name)
+    {
+        const std::string path = TempPath(name);
+        WriteFile(path, bytes);
+        uint64_t file_size = 0;
+        std::unique_ptr<FileReader> reader;
+        if (!FileReader::Open(path, file_size, reader, error))
+            return false;
+        const IvpStatus status = ParseJpeg2000Header(
+            std::shared_ptr<FileReader>(std::move(reader)), header, error);
+        CheckStatus(status, IVP_STATUS_OK, name, error);
+        return status == IVP_STATUS_OK;
+    }
+
+    IvpStatus RejectBytes(const std::vector<uint8_t>& bytes, const char* name,
+        IvpStatus expected)
+    {
+        const std::string path = TempPath(name);
+        WriteFile(path, bytes);
+        uint64_t file_size = 0;
+        std::unique_ptr<FileReader> reader;
+        std::string error;
+        if (!FileReader::Open(path, file_size, reader, error))
+        {
+            Check(false, "malformed fixture could not be opened");
+            return IVP_STATUS_IO_ERROR;
+        }
+        Jpeg2000Header header;
+        const IvpStatus status = ParseJpeg2000Header(
+            std::shared_ptr<FileReader>(std::move(reader)), header, error);
+        if (status == IVP_STATUS_OK)
+        {
+            Check(false, name);
+            return status;
+        }
+        Check(!error.empty(), "rejection carries an error message");
+        if (expected != IVP_STATUS_OK)
+            CheckStatus(status, expected, name, error);
+        return status;
+    }
+
+    void TestHeaderOfStill()
+    {
+        const std::vector<uint8_t> bytes = ReadData(DataDir() / "j2k_still.jp2");
+        Check(!bytes.empty(), "j2k_still.jp2 is present");
+        Jpeg2000Header header;
+        std::string error;
+        if (!ParseBytes(bytes, header, error, "j2k_still.jp2"))
+            return;
+
+        Check(header.boxed, "still: JP2 box container");
+        Check(!header.ht, "still: not an HTJ2K codestream");
+        CheckEqual(static_cast<uint32_t>(header.codestream_offset), 85,
+            "still: codestream starts after the box header");
+        CheckEqual(static_cast<uint32_t>(header.rsiz), 0, "still: Rsiz profile 0");
+        CheckEqual(header.width, 256, "still: width");
+        CheckEqual(header.height, 192, "still: height");
+        CheckEqual(header.tile_width, 64, "still: tile width");
+        CheckEqual(header.tile_height, 64, "still: tile height");
+        CheckEqual(header.tiles_x, 4, "still: tiles across");
+        CheckEqual(header.tiles_y, 3, "still: tiles down");
+        CheckEqual(header.resolution_count, 7, "still: 6 decomposition levels");
+        CheckEqual(header.transform, 1, "still: 5/3 reversible transform");
+        CheckEqual(header.progression, 0, "still: LRCP progression");
+        CheckEqual(header.maximum_bit_depth, 8, "still: 8 bit");
+        CheckEqual(static_cast<uint32_t>(header.components.size()), 3,
+            "still: three components");
+        if (header.components.size() == 3)
+        {
+            CheckEqual(header.components[0].bit_depth, 8, "still: comp0 depth");
+            CheckEqual(header.components[0].x_subsampling, 1,
+                "still: comp0 horizontal sampling");
+            CheckEqual(header.components[1].x_subsampling, 2,
+                "still: comp1 horizontal sampling");
+            CheckEqual(header.components[1].y_subsampling, 2,
+                "still: comp1 vertical sampling");
+        }
+        CheckEqual(static_cast<uint32_t>(header.tile_parts.size()), 12,
+            "still: one tile-part per tile");
+        if (!header.tile_parts.empty())
+        {
+            CheckEqual(header.tile_parts[0].tile, 0, "still: first tile is 0");
+            uint64_t coded = 0;
+            for (const Jpeg2000TilePart& part : header.tile_parts)
+                coded += part.size;
+            // Main header + tile-parts + EOC must exactly fill the codestream: a
+            // one-byte accounting error is a parsing bug, not a fixture quirk.
+            Check(coded + (header.tile_parts[0].offset - header.codestream_offset) +
+                    2 == header.codestream_size,
+                "still: tile-parts tile the whole codestream");
+            for (size_t i = 0; i < header.tile_parts.size(); ++i)
+            {
+                const Jpeg2000TilePart& part = header.tile_parts[i];
+                CheckEqual(part.tile, static_cast<uint32_t>(i),
+                    "still: tile-parts are in tile order");
+                Check(part.offset + part.size <=
+                        header.codestream_offset + header.codestream_size,
+                    "still: tile-part stays inside the codestream");
+                if (i > 0)
+                {
+                    Check(part.offset == header.tile_parts[i - 1].offset +
+                            header.tile_parts[i - 1].size,
+                        "still: tile-parts are contiguous");
+                }
+            }
+        }
+    }
+
+    void TestRawCodestream()
+    {
+        const std::vector<uint8_t> bytes = ReadData(DataDir() / "j2k_raw.j2k");
+        Check(!bytes.empty(), "j2k_raw.j2k is present");
+        Jpeg2000Header header;
+        std::string error;
+        if (!ParseBytes(bytes, header, error, "j2k_raw.j2k"))
+            return;
+
+        Check(!header.boxed, "raw: not boxed");
+        CheckEqual(static_cast<uint32_t>(header.codestream_offset), 0,
+            "raw: codestream at offset 0");
+        CheckEqual(static_cast<uint32_t>(header.codestream_size),
+            static_cast<uint32_t>(bytes.size()), "raw: whole file is the codestream");
+        CheckEqual(header.width, 256, "raw: width");
+        CheckEqual(header.height, 192, "raw: height");
+        CheckEqual(header.resolution_count, 7, "raw: resolution levels");
+        CheckEqual(static_cast<uint32_t>(header.tile_parts.size()), 12,
+            "raw: tile-part count");
+    }
+
+    void TestRgb16()
+    {
+        const std::vector<uint8_t> bytes = ReadData(DataDir() / "j2k_rgb16.jp2");
+        Check(!bytes.empty(), "j2k_rgb16.jp2 is present");
+        Jpeg2000Header header;
+        std::string error;
+        if (!ParseBytes(bytes, header, error, "j2k_rgb16.jp2"))
+            return;
+
+        Check(header.boxed, "rgb16: JP2 box container");
+        CheckEqual(header.width, 128, "rgb16: width");
+        CheckEqual(header.height, 96, "rgb16: height");
+        CheckEqual(header.tile_width, 32, "rgb16: tile width");
+        CheckEqual(header.tiles_x, 4, "rgb16: tiles across");
+        CheckEqual(header.tiles_y, 3, "rgb16: tiles down");
+        CheckEqual(header.maximum_bit_depth, 16, "rgb16: 16 bit");
+        CheckEqual(static_cast<uint32_t>(header.components.size()), 3,
+            "rgb16: three components");
+        for (const Jpeg2000Component& component : header.components)
+        {
+            CheckEqual(component.bit_depth, 16, "rgb16: component depth");
+            CheckEqual(component.x_subsampling, 1,
+                "rgb16: component horizontal sampling");
+            CheckEqual(component.y_subsampling, 1,
+                "rgb16: component vertical sampling");
+        }
+        CheckEqual(static_cast<uint32_t>(header.tile_parts.size()), 12,
+            "rgb16: tile-part count");
+    }
+
+    void TestLevelMapping()
+    {
+        const std::string path = (DataDir() / "j2k_still.jp2").string();
+        uint64_t file_size = 0;
+        std::unique_ptr<FileReader> reader;
+        std::string error;
+        if (!FileReader::Open(path, file_size, reader, error))
+        {
+            Check(false, "j2k_still.jp2 could not be opened");
+            return;
+        }
+        BackendSet backends;
+        std::unique_ptr<FormatAdapter> adapter;
+        const IvpStatus status = CreateJpeg2000Adapter(
+            std::shared_ptr<FileReader>(std::move(reader)), &backends, adapter,
+            error);
+        CheckStatus(status, IVP_STATUS_OK, "still: adapter", error);
+        if (status != IVP_STATUS_OK || !adapter)
+            return;
+
+        CheckEqual(adapter->Container(), IVP_LOAD_CONTAINER_JPEG2000,
+            "adapter: container");
+        Check(adapter->SourceFlags() & IVP_LOAD_SOURCE_NATIVE_PYRAMID,
+            "adapter: reports a native pyramid");
+        Check(!adapter->IsSingleBlock(), "adapter: tiled source");
+        CheckEqual(adapter->LevelCount(), 7, "adapter: one level per resolution");
+
+        const LevelInfo& full = adapter->Level(0);
+        CheckEqual(full.width, 256, "level0: width");
+        CheckEqual(full.height, 192, "level0: height");
+        CheckEqual(full.tile_width, 64, "level0: tile width");
+        CheckEqual(full.tiles_x, 4, "level0: tiles across");
+        CheckEqual(full.tiles_y, 3, "level0: tiles down");
+        CheckEqual(full.format, IVP_FORMAT_RGBA8, "level0: RGBA8 for 8-bit source");
+        CheckEqual(full.compression, IVP_LOAD_CODEC_JPEG2000,
+            "level0: J2K codec");
+        Check(full.flags & IVP_LOAD_LEVEL_RESOLUTION_LEVELS,
+            "level0: level is a DWT resolution level");
+
+        // Each level halves both axes and halves its tile extent with them.
+        const uint32_t expected_width[7] = { 256, 128, 64, 32, 16, 8, 4 };
+        const uint32_t expected_height[7] = { 192, 96, 48, 24, 12, 6, 3 };
+        for (uint32_t level = 0; level < adapter->LevelCount(); ++level)
+        {
+            const LevelInfo& info = adapter->Level(level);
+            CheckEqual(info.width, expected_width[level], "level: width");
+            CheckEqual(info.height, expected_height[level], "level: height");
+            CheckEqual(info.tile_width, 64u >> level, "level: tile width");
+            CheckEqual(info.tiles_x, 4, "level: tiles across");
+            CheckEqual(info.tiles_y, 3, "level: tiles down");
+        }
+
+        // Tile locations resolve to the codestream spans of step 1, and the
+        // index rejects coordinates outside the grid instead of clamping.
+        TileLocation location;
+        Check(adapter->EnsureTileIndex(0, error), "adapter: tile index is available");
+        Check(adapter->GetTileLocation(0, 0, 0, 0, location, error),
+            "adapter: tile (0,0) location");
+        Check(location.size > 14, "adapter: tile (0,0) has a payload");
+        Check(adapter->GetTileLocation(0, 0, 3, 2, location, error),
+            "adapter: last tile location");
+        Check(!adapter->GetTileLocation(0, 0, 4, 0, location, error),
+            "adapter: tile beyond the grid is rejected");
+
+        // Step 1 ships no pixel path: the answer must be a clean UNSUPPORTED.
+        if (!backends.CanDecodePixels(IVP_LOAD_CODEC_JPEG2000))
+        {
+            DecodedTile tile;
+            const IvpStatus decode = adapter->DecodeTile(0, 0, 0,
+                IVP_FORMAT_RGBA8, kDefaultMaxTilePixels, tile, error);
+            CheckStatus(decode, IVP_STATUS_UNSUPPORTED, "adapter: decode without backend",
+                error);
+            Check(!error.empty(), "adapter: decode failure carries a message");
+            Check(tile.pixels.empty(), "adapter: no pixels fabricated");
+        }
+    }
+
+    void TestSourceOpen()
+    {
+        const std::string path = (DataDir() / "j2k_raw.j2k").string();
+        std::shared_ptr<Source> source;
+        std::string error;
+        const IvpStatus status =
+            Source::Open(path, kDefaultCacheBytes, source, error);
+        CheckStatus(status, IVP_STATUS_OK, "source: open raw codestream", error);
+        if (status != IVP_STATUS_OK || !source)
+            return;
+        CheckEqual(source->Container(), IVP_LOAD_CONTAINER_JPEG2000,
+            "source: container is JPEG 2000");
+        CheckEqual(source->LevelCount(), 7, "source: resolution level count");
+    }
+
+    void TestRejections()
+    {
+        const std::vector<uint8_t> still = ReadData(DataDir() / "j2k_still.jp2");
+        if (still.empty())
+        {
+            Check(false, "rejection fixtures need j2k_still.jp2");
+            return;
+        }
+
+        {
+            std::vector<uint8_t> bytes = still;
+            const size_t field = SizField(bytes, 34);
+            Check(field != std::string::npos, "reject: SIZ marker found");
+            PutU16BEAt(bytes, field, 0);
+            RejectBytes(bytes, "j2k_bad_components.jp2", IVP_STATUS_PLUGIN_ERROR);
+        }
+        {
+            std::vector<uint8_t> bytes = still;
+            const size_t field = SizField(bytes, 18);
+            Check(field != std::string::npos, "reject: SIZ marker found");
+            PutU32BEAt(bytes, field, 0);
+            RejectBytes(bytes, "j2k_zero_tile.jp2", IVP_STATUS_PLUGIN_ERROR);
+        }
+        {
+            std::vector<uint8_t> bytes = still;
+            const size_t field = SizField(bytes, 2);
+            Check(field != std::string::npos, "reject: SIZ marker found");
+            PutU32BEAt(bytes, field, 1u << 30);
+            RejectBytes(bytes, "j2k_huge_image.jp2", IVP_STATUS_PLUGIN_ERROR);
+        }
+        {
+            // Tile index beyond the declared grid must be refused, not wrapped.
+            std::vector<uint8_t> bytes = still;
+            const size_t sot = FindMarker(bytes, 0xff, 0x90);
+            Check(sot != std::string::npos, "reject: SOT marker found");
+            PutU16BEAt(bytes, sot + 4, 0x00ff);
+            RejectBytes(bytes, "j2k_bad_tile_index.jp2", IVP_STATUS_PLUGIN_ERROR);
+        }
+        {
+            // A tile-part whose Psot runs past the codestream must be refused.
+            std::vector<uint8_t> bytes = still;
+            const size_t sot = FindMarker(bytes, 0xff, 0x90);
+            Check(sot != std::string::npos, "reject: SOT marker found");
+            PutU32BEAt(bytes, sot + 6, 0x7fffffffu);
+            RejectBytes(bytes, "j2k_bad_psot.jp2", IVP_STATUS_PLUGIN_ERROR);
+        }
+        {
+            const std::vector<uint8_t> garbage = { 0x00, 0x00, 0x00, 0x0c, 'j',
+                'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a, 0x00, 0x00 };
+            RejectBytes(garbage, "j2k_no_codestream.jp2", IVP_STATUS_UNSUPPORTED);
+        }
+        {
+            const std::vector<uint8_t> not_j2k = { 0x89, 'P', 'N', 'G', 0x0d,
+                0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d };
+            RejectBytes(not_j2k, "j2k_not_a_codestream.bin", IVP_STATUS_UNSUPPORTED);
+        }
+    }
+} // namespace
+
+int main()
+{
+    TestHeaderOfStill();
+    TestRawCodestream();
+    TestRgb16();
+    TestLevelMapping();
+    TestSourceOpen();
+    TestRejections();
+
+    if (g_failures != 0)
+    {
+        std::printf("imageloader jpeg2000 test: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("imageloader jpeg2000 test: OK\n");
+    return 0;
+}

@@ -1,0 +1,770 @@
+#include "format_jpeg2000.h"
+
+#include <algorithm>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#include "imageloader/loader_contract.h"
+#include "pixel_format.h"
+
+namespace imageloader
+{
+    namespace
+    {
+        // Delimiter markers carry no segment length; every other marker does.
+        constexpr uint8_t kMarkerSoc = 0x4f;
+        constexpr uint8_t kMarkerSiz = 0x51;
+        constexpr uint8_t kMarkerCod = 0x52;
+        constexpr uint8_t kMarkerSot = 0x90;
+        constexpr uint8_t kMarkerSod = 0x93;
+        constexpr uint8_t kMarkerEoc = 0xd9;
+        constexpr uint8_t kMarkerEph = 0x92;
+
+        // Bounds. Every one of them is checked before an allocation or a read, so
+        // a malformed codestream is rejected instead of steering the parser.
+        constexpr uint64_t kMaxTilePartBytes = 256ull * 1024ull * 1024ull;
+        constexpr uint32_t kMaxTileParts = 1u << 16;
+        constexpr uint32_t kMaxTiles = 1u << 20;
+        constexpr uint32_t kMaxComponents = 4;
+        constexpr uint32_t kMaxResolutions = 33;
+        constexpr uint32_t kMaxBoxes = 4096;
+        constexpr uint32_t kMaxDimension = 1u << 30;
+        constexpr uint32_t kMaxMarkerSegments = 4096;
+        constexpr uint64_t kScanChunkBytes = 64ull * 1024ull;
+
+        uint32_t Be16(const uint8_t* p)
+        {
+            return (static_cast<uint32_t>(p[0]) << 8) | p[1];
+        }
+
+        uint32_t Be32(const uint8_t* p)
+        {
+            return (static_cast<uint32_t>(p[0]) << 24) |
+                (static_cast<uint32_t>(p[1]) << 16) |
+                (static_cast<uint32_t>(p[2]) << 8) | p[3];
+        }
+
+        uint32_t CeilDiv32(uint64_t value, uint32_t divisor)
+        {
+            if (divisor == 0)
+                return 0;
+            const uint64_t result = (value + divisor - 1) / divisor;
+            return result > 0xffffffffull ? 0xffffffffu
+                                          : static_cast<uint32_t>(result);
+        }
+
+        bool MarkerCarriesLength(uint8_t marker)
+        {
+            return marker != kMarkerSoc && marker != kMarkerSod &&
+                marker != kMarkerEoc && marker != kMarkerEph;
+        }
+
+        bool ReadAt(const std::shared_ptr<FileReader>& file, uint64_t offset,
+            void* dst, size_t bytes, std::string& error)
+        {
+            if (offset > file->Size() || bytes > file->Size() - offset)
+            {
+                error = "JPEG 2000 marker extends past the end of the file";
+                return false;
+            }
+            return file->ReadAt(offset, dst, bytes, error);
+        }
+
+        // Advanced template for the SIZ field layout. Kept separate from the
+        // marker walk so the test can patch a single field and expect a specific
+        // rejection instead of a generic "desync".
+        bool ParseSiz(const std::vector<uint8_t>& payload, Jpeg2000Header& out,
+            std::string& error)
+        {
+            // Payload after Lsiz: Rsiz(2), eight 4-byte grid fields (Xsiz..YTOsiz),
+            // Csiz(2), then three bytes per component.
+            if (payload.size() < 36)
+            {
+                error = "JPEG 2000 SIZ segment is truncated";
+                return false;
+            }
+            out.rsiz = Be16(payload.data());
+            out.ht = (out.rsiz & 0x4000u) != 0;
+            out.reference_x = Be32(payload.data() + 2);
+            out.reference_y = Be32(payload.data() + 6);
+            out.origin_x = Be32(payload.data() + 10);
+            out.origin_y = Be32(payload.data() + 14);
+            out.tile_width = Be32(payload.data() + 18);
+            out.tile_height = Be32(payload.data() + 22);
+            out.tile_origin_x = Be32(payload.data() + 26);
+            out.tile_origin_y = Be32(payload.data() + 30);
+            const uint32_t components = Be16(payload.data() + 34);
+            if (payload.size() < 36ull + 3ull * components)
+            {
+                error = "JPEG 2000 SIZ component table is truncated";
+                return false;
+            }
+            if (components == 0 || components > kMaxComponents)
+            {
+                error = "JPEG 2000 image has an unsupported component count " +
+                    std::to_string(components);
+                return false;
+            }
+            if (out.tile_width == 0 || out.tile_height == 0)
+            {
+                error = "JPEG 2000 SIZ declares a zero-sized tile";
+                return false;
+            }
+            if (out.reference_x <= out.origin_x || out.reference_y <= out.origin_y)
+            {
+                error = "JPEG 2000 SIZ reference grid is empty";
+                return false;
+            }
+            if (out.tile_origin_x > out.reference_x ||
+                out.tile_origin_y > out.reference_y)
+            {
+                error = "JPEG 2000 SIZ tile origin lies outside the reference grid";
+                return false;
+            }
+            out.width = out.reference_x - out.origin_x;
+            out.height = out.reference_y - out.origin_y;
+            if (out.width > kMaxDimension || out.height > kMaxDimension)
+            {
+                error = "JPEG 2000 image dimensions exceed the supported limit";
+                return false;
+            }
+            out.tiles_x = CeilDiv32(
+                static_cast<uint64_t>(out.reference_x) - out.tile_origin_x,
+                out.tile_width);
+            out.tiles_y = CeilDiv32(
+                static_cast<uint64_t>(out.reference_y) - out.tile_origin_y,
+                out.tile_height);
+            if (out.tiles_x == 0 || out.tiles_y == 0 ||
+                out.tiles_x > kMaxTiles || out.tiles_y > kMaxTiles ||
+                static_cast<uint64_t>(out.tiles_x) * out.tiles_y > kMaxTiles)
+            {
+                error = "JPEG 2000 tile grid exceeds the supported limit";
+                return false;
+            }
+
+            out.components.clear();
+            out.maximum_bit_depth = 1;
+            for (uint32_t i = 0; i < components; ++i)
+            {
+                const uint8_t* entry = payload.data() + 36 + 3 * i;
+                Jpeg2000Component component;
+                component.is_signed = (entry[0] & 0x80u) != 0;
+                component.bit_depth = static_cast<uint8_t>((entry[0] & 0x7fu) + 1);
+                component.x_subsampling = entry[1];
+                component.y_subsampling = entry[2];
+                if (component.x_subsampling == 0 || component.y_subsampling == 0)
+                {
+                    error = "JPEG 2000 SIZ declares a zero component subsampling";
+                    return false;
+                }
+                out.maximum_bit_depth =
+                    std::max(out.maximum_bit_depth, component.bit_depth);
+                out.components.push_back(component);
+            }
+            return true;
+        }
+
+        bool ParseCod(const std::vector<uint8_t>& payload, Jpeg2000Header& out,
+            std::string& error)
+        {
+            if (payload.size() < 10)
+            {
+                error = "JPEG 2000 COD segment is truncated";
+                return false;
+            }
+            out.progression = payload[1];
+            const uint32_t decomposition = payload[5];
+            if (decomposition + 1 > kMaxResolutions)
+            {
+                error = "JPEG 2000 COD declares too many resolution levels";
+                return false;
+            }
+            out.resolution_count = decomposition + 1;
+            out.transform = payload[9];
+            if (out.transform > 1)
+            {
+                error = "JPEG 2000 COD declares an unknown wavelet transform";
+                return false;
+            }
+            return true;
+        }
+
+        // JP2 is a box tree; only the top level matters here (jp2c carries the
+        // codestream) plus the ftyp brand, which tells a Part 15 file apart even
+        // when SIZ is beyond the probe budget.
+        IvpStatus ParseJp2Boxes(const std::shared_ptr<FileReader>& file,
+            Jpeg2000Header& out, std::string& error)
+        {
+            const uint64_t file_size = file->Size();
+            uint64_t offset = 0;
+            bool have_codestream = false;
+            for (uint32_t boxes = 0; boxes < kMaxBoxes; ++boxes)
+            {
+                if (offset + 8 > file_size)
+                    break;
+                uint8_t head[16] = {};
+                if (!ReadAt(file, offset, head, 8, error))
+                    return IVP_STATUS_IO_ERROR;
+                uint64_t length = Be32(head);
+                const char* type = reinterpret_cast<const char*>(head + 4);
+                uint64_t header_bytes = 8;
+                if (length == 1)
+                {
+                    if (!ReadAt(file, offset + 8, head, 8, error))
+                        return IVP_STATUS_IO_ERROR;
+                    const uint64_t high = Be32(head);
+                    const uint64_t low = Be32(head + 4);
+                    if (high != 0 || low < 16)
+                    {
+                        error = "JP2 box declares an unsupported extended length";
+                        return IVP_STATUS_PLUGIN_ERROR;
+                    }
+                    length = low;
+                    header_bytes = 16;
+                }
+                else if (length == 0)
+                {
+                    length = file_size - offset;
+                }
+                if (length < 8 || offset + length > file_size)
+                {
+                    error = "JP2 box length runs past the end of the file";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+
+                if (std::memcmp(type, "jp2c", 4) == 0)
+                {
+                    if (have_codestream)
+                    {
+                        error = "JP2 container has more than one codestream box";
+                        return IVP_STATUS_UNSUPPORTED;
+                    }
+                    have_codestream = true;
+                    out.codestream_offset = offset + header_bytes;
+                    out.codestream_size = length - header_bytes;
+                }
+                else if (std::memcmp(type, "ftyp", 4) == 0 && length >= 12)
+                {
+                    // Brand list: major brand first, then compatible brands.
+                    uint8_t brand[4] = {};
+                    if (!ReadAt(file, offset + header_bytes, brand, 4, error))
+                        return IVP_STATUS_IO_ERROR;
+                    if (std::memcmp(brand, "jph ", 4) == 0)
+                        out.ht = true;
+                }
+                offset += length;
+            }
+            if (!have_codestream || out.codestream_size < 4)
+            {
+                error = "JP2 container has no codestream box";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            return IVP_STATUS_OK;
+        }
+
+        // Walks the main header up to the first SOT. Marker segments are skipped
+        // by their declared length, so no packet data is ever parsed.
+        IvpStatus ParseCodestreamHeader(const std::shared_ptr<FileReader>& file,
+            Jpeg2000Header& out, uint64_t& first_sot, std::string& error)
+        {
+            const uint64_t end = out.codestream_offset + out.codestream_size;
+            uint8_t head[2] = {};
+            if (out.codestream_size < 4 ||
+                !ReadAt(file, out.codestream_offset, head, 2, error))
+                return IVP_STATUS_IO_ERROR;
+            if (head[0] != 0xff || head[1] != kMarkerSoc)
+            {
+                error = "JPEG 2000 codestream does not start with SOC";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+
+            bool have_siz = false;
+            uint64_t offset = out.codestream_offset + 2;
+            for (uint32_t segments = 0; segments < kMaxMarkerSegments; ++segments)
+            {
+                if (offset + 2 > end)
+                {
+                    error = "JPEG 2000 codestream ended before its first tile-part";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (!ReadAt(file, offset, head, 2, error))
+                    return IVP_STATUS_IO_ERROR;
+                if (head[0] != 0xff)
+                {
+                    error = "JPEG 2000 codestream desynchronised in the main header";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                const uint8_t marker = head[1];
+                if (marker == kMarkerSot)
+                {
+                    if (!have_siz)
+                    {
+                        error = "JPEG 2000 codestream has no SIZ before the first SOT";
+                        return IVP_STATUS_PLUGIN_ERROR;
+                    }
+                    // The marker walk stops here, so handing the offset back keeps
+                    // the tile index from having to re-scan the main header (whose
+                    // segment payloads could contain FF90 by coincidence).
+                    first_sot = offset;
+                    return IVP_STATUS_OK;
+                }
+                if (marker == kMarkerEoc || marker == kMarkerSod)
+                {
+                    error = "JPEG 2000 codestream has no tile-part after its headers";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (!MarkerCarriesLength(marker))
+                {
+                    error = "unexpected delimiter marker in the JPEG 2000 main header";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                uint8_t length_bytes[2] = {};
+                if (!ReadAt(file, offset + 2, length_bytes, 2, error))
+                    return IVP_STATUS_IO_ERROR;
+                const uint32_t segment = Be16(length_bytes);
+                if (segment < 2 || offset + 2 + segment > end)
+                {
+                    error = "JPEG 2000 marker segment length runs past its codestream";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (marker == kMarkerSiz || marker == kMarkerCod)
+                {
+                    std::vector<uint8_t> payload;
+                    if (!file->ReadVector(offset + 4, segment - 2, payload, error))
+                        return IVP_STATUS_IO_ERROR;
+                    if (marker == kMarkerSiz)
+                    {
+                        if (!ParseSiz(payload, out, error))
+                            return IVP_STATUS_PLUGIN_ERROR;
+                        have_siz = true;
+                    }
+                    else if (!ParseCod(payload, out, error))
+                    {
+                        return IVP_STATUS_PLUGIN_ERROR;
+                    }
+                }
+                offset += 2 + segment;
+            }
+            error = "JPEG 2000 main header has too many marker segments";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+
+        // Finds the next SOT or EOC at or after `from`, for tile-parts whose Psot
+        // is 0 (open length). Packet data cannot contain FF90/FFD9 because packet
+        // headers are bit-stuffed after every 0xFF, so this scan is safe.
+        bool ScanForTileBoundary(const std::shared_ptr<FileReader>& file,
+            uint64_t from, uint64_t end, uint64_t& found, uint8_t& marker,
+            std::string& error)
+        {
+            std::vector<uint8_t> chunk;
+            uint64_t offset = from;
+            while (offset + 1 < end)
+            {
+                const uint64_t want =
+                    std::min<uint64_t>(kScanChunkBytes, end - offset);
+                if (!file->ReadVector(offset, want, chunk, error))
+                    return false;
+                for (size_t i = 0; i + 1 < chunk.size(); ++i)
+                {
+                    if (chunk[i] != 0xff)
+                        continue;
+                    if (chunk[i + 1] != kMarkerSot &&
+                        chunk[i + 1] != kMarkerEoc)
+                        continue;
+                    found = offset + i;
+                    marker = chunk[i + 1];
+                    return true;
+                }
+                // Step back one byte so a marker split across chunks is found.
+                offset += want - 1;
+            }
+            return false;
+        }
+
+        IvpStatus BuildTileIndex(const std::shared_ptr<FileReader>& file,
+            Jpeg2000Header& out, uint64_t first_sot, std::string& error)
+        {
+            const uint64_t end = out.codestream_offset + out.codestream_size;
+            const uint64_t tiles =
+                static_cast<uint64_t>(out.tiles_x) * out.tiles_y;
+            uint64_t offset = first_sot;
+
+            out.tile_parts.clear();
+            while (out.tile_parts.size() < kMaxTileParts)
+            {
+                uint8_t sot[12] = {};
+                if (offset + sizeof(sot) > end)
+                {
+                    error = "JPEG 2000 SOT header runs past the codestream";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (!ReadAt(file, offset, sot, sizeof(sot), error))
+                    return IVP_STATUS_IO_ERROR;
+                if (sot[0] != 0xff || sot[1] != kMarkerSot)
+                {
+                    error = "JPEG 2000 tile-part index desynchronised";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                const uint32_t lsot = Be16(sot + 2);
+                if (lsot != 10)
+                {
+                    error = "JPEG 2000 SOT segment has an unexpected length";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                Jpeg2000TilePart part;
+                part.offset = offset;
+                part.tile = Be16(sot + 4);
+                part.part = sot[10];
+                const uint32_t psot = Be32(sot + 6);
+                if (part.tile >= tiles)
+                {
+                    error = "JPEG 2000 SOT names a tile outside the grid";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (psot == 0)
+                {
+                    uint64_t boundary = 0;
+                    uint8_t marker = 0;
+                    if (!ScanForTileBoundary(file, offset + 2, end, boundary,
+                            marker, error))
+                    {
+                        error = "JPEG 2000 tile-part has no terminating marker";
+                        return IVP_STATUS_PLUGIN_ERROR;
+                    }
+                    part.size = boundary - offset;
+                }
+                else
+                {
+                    part.size = psot;
+                }
+                if (part.size < 14 || part.size > kMaxTilePartBytes ||
+                    offset + part.size > end)
+                {
+                    error = "JPEG 2000 tile-part length runs past the codestream";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                out.tile_parts.push_back(part);
+                offset += part.size;
+
+                if (offset + 2 > end)
+                {
+                    error = "JPEG 2000 codestream ended without EOC";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (!ReadAt(file, offset, sot, 2, error))
+                    return IVP_STATUS_IO_ERROR;
+                if (sot[1] == kMarkerEoc)
+                    return IVP_STATUS_OK;
+                if (sot[1] != kMarkerSot)
+                {
+                    error = "JPEG 2000 codestream has trailing data after a tile-part";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+            }
+            error = "JPEG 2000 codestream has too many tile-parts";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+
+        // Maps one DWT resolution level to a contract level. Level r is the image
+        // sampled at 1/2^r in both axes, which is exactly the subset of packets
+        // whose resolution index is <= r, so decoding it never needs full-res data.
+        bool BuildLevel(const Jpeg2000Header& header, uint32_t level_index,
+            LevelInfo& out)
+        {
+            const uint32_t scale =
+                level_index < 31 ? (1u << level_index) : (1u << 31);
+            const uint32_t x0 = CeilDiv32(header.origin_x, scale);
+            const uint32_t x1 = CeilDiv32(header.reference_x, scale);
+            const uint32_t y0 = CeilDiv32(header.origin_y, scale);
+            const uint32_t y1 = CeilDiv32(header.reference_y, scale);
+            if (x1 <= x0 || y1 <= y0)
+                return false;
+            const uint32_t width = x1 - x0;
+            const uint32_t height = y1 - y0;
+
+            const uint64_t tile_end_x =
+                static_cast<uint64_t>(header.tile_origin_x) + header.tile_width;
+            const uint64_t tile_end_y =
+                static_cast<uint64_t>(header.tile_origin_y) + header.tile_height;
+            const uint32_t tx0 = CeilDiv32(header.tile_origin_x, scale);
+            const uint32_t tx1 = CeilDiv32(tile_end_x, scale);
+            const uint32_t ty0 = CeilDiv32(header.tile_origin_y, scale);
+            const uint32_t ty1 = CeilDiv32(tile_end_y, scale);
+            uint32_t tile_width = tx1 > tx0 ? tx1 - tx0 : 1;
+            uint32_t tile_height = ty1 > ty0 ? ty1 - ty0 : 1;
+            tile_width = std::min(tile_width, width);
+            tile_height = std::min(tile_height, height);
+
+            out = LevelInfo{};
+            out.width = width;
+            out.height = height;
+            out.tile_width = tile_width;
+            out.tile_height = tile_height;
+            out.tiles_x = CeilDiv32(width, tile_width);
+            out.tiles_y = CeilDiv32(height, tile_height);
+            out.format = header.maximum_bit_depth > 8 ? IVP_FORMAT_RGBA16
+                                                      : IVP_FORMAT_RGBA8;
+            out.compression =
+                header.ht ? IVP_LOAD_CODEC_HTJ2K : IVP_LOAD_CODEC_JPEG2000;
+            out.codec_profile = header.rsiz;
+            out.flags = 0;
+            if (header.resolution_count > 1)
+                out.flags |= IVP_LOAD_LEVEL_RESOLUTION_LEVELS;
+            if (static_cast<uint64_t>(header.tiles_x) * header.tiles_y == 1)
+                out.flags |= IVP_LOAD_LEVEL_NO_RANDOM_ACCESS;
+            return true;
+        }
+
+        class Jpeg2000Adapter : public FormatAdapter
+        {
+        public:
+            Jpeg2000Adapter(std::shared_ptr<FileReader> file, BackendSet* backends,
+                Jpeg2000Header header, std::vector<LevelInfo> levels)
+                : file_(std::move(file)), backends_(backends),
+                  header_(std::move(header)), levels_(std::move(levels))
+            {
+            }
+
+            uint32_t Container() const override
+            {
+                return IVP_LOAD_CONTAINER_JPEG2000;
+            }
+            uint32_t SourceFlags() const override
+            {
+                uint32_t flags = 0;
+                if (levels_.size() > 1)
+                    flags |= IVP_LOAD_SOURCE_NATIVE_PYRAMID |
+                        IVP_LOAD_SOURCE_PREVIEW_AVAILABLE;
+                if (static_cast<uint64_t>(header_.tiles_x) * header_.tiles_y == 1)
+                    flags |= IVP_LOAD_SOURCE_SINGLE_BLOCK |
+                        IVP_LOAD_SOURCE_NO_RANDOM_ACCESS;
+                return flags;
+            }
+            const char* FormatName() const override
+            {
+                return header_.ht ? "HTJ2K" : "JPEG2000";
+            }
+            uint32_t LevelCount() const override
+            {
+                return static_cast<uint32_t>(levels_.size());
+            }
+            const LevelInfo& Level(uint32_t index) const override
+            {
+                return levels_[index];
+            }
+            bool IsSingleBlock() const override
+            {
+                return static_cast<uint64_t>(header_.tiles_x) * header_.tiles_y == 1;
+            }
+            uint32_t PlaneCount(uint32_t level) const override
+            {
+                (void)level;
+                return 1;
+            }
+            bool EnsureTileIndex(uint32_t level, std::string& error) override
+            {
+                if (level >= levels_.size())
+                {
+                    error = "level index out of range";
+                    return false;
+                }
+                // The SOT index is codestream-global and built once at OPEN.
+                if (header_.tile_parts.empty())
+                {
+                    error = "JPEG 2000 codestream has no tile-part index";
+                    return false;
+                }
+                return true;
+            }
+            bool GetTileLocation(uint32_t level, uint32_t plane, uint32_t tx,
+                uint32_t ty, TileLocation& out, std::string& error) override;
+            IvpStatus DecodeTile(uint32_t level, uint32_t tx, uint32_t ty,
+                uint32_t format, uint64_t max_pixels, DecodedTile& out,
+                std::string& error) override;
+            uint64_t FileSize() const override { return file_->Size(); }
+
+        private:
+            uint32_t TileIndex(uint32_t level, uint32_t tx, uint32_t ty) const
+            {
+                (void)level;
+                // Isot is defined on the level 0 tile grid. Coarse resolution
+                // levels only shrink the per-level tile extent, so tile (tx,ty)
+                // still names the same tile of the codestream.
+                return ty * header_.tiles_x + tx;
+            }
+
+            std::shared_ptr<FileReader> file_;
+            BackendSet* backends_ = nullptr;
+            Jpeg2000Header header_;
+            std::vector<LevelInfo> levels_;
+        };
+
+        bool Jpeg2000Adapter::GetTileLocation(uint32_t level, uint32_t plane,
+            uint32_t tx, uint32_t ty, TileLocation& out, std::string& error)
+        {
+            (void)plane;
+            if (level >= levels_.size())
+            {
+                error = "level index out of range";
+                return false;
+            }
+            const LevelInfo& info = levels_[level];
+            if (tx >= info.tiles_x || ty >= info.tiles_y)
+            {
+                error = "tile coordinates are outside the JPEG 2000 tile grid";
+                return false;
+            }
+            if (tx >= header_.tiles_x || ty >= header_.tiles_y)
+            {
+                error = "tile coordinates are outside the codestream tile grid";
+                return false;
+            }
+            const uint32_t tile = TileIndex(level, tx, ty);
+            uint64_t begin = 0;
+            uint64_t end = 0;
+            uint32_t parts = 0;
+            for (const Jpeg2000TilePart& part : header_.tile_parts)
+            {
+                if (part.tile != tile)
+                    continue;
+                if (parts == 0)
+                {
+                    begin = part.offset;
+                    end = part.offset + part.size;
+                }
+                else if (part.offset == end)
+                {
+                    // Contiguous parts are reported as one span; the decoder
+                    // re-reads them in order and stops at the last one.
+                    end += part.size;
+                }
+                else
+                {
+                    error = "JPEG 2000 tile " + std::to_string(tile) +
+                        " has non-contiguous tile-parts";
+                    return false;
+                }
+                ++parts;
+            }
+            if (parts == 0)
+            {
+                error = "JPEG 2000 tile " + std::to_string(tile) +
+                    " has no tile-part in the codestream";
+                return false;
+            }
+            out.offset = begin;
+            out.size = end - begin;
+            return true;
+        }
+
+        IvpStatus Jpeg2000Adapter::DecodeTile(uint32_t level, uint32_t tx,
+            uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
+            std::string& error)
+        {
+            (void)format;
+            (void)max_pixels;
+            (void)out;
+            if (level >= levels_.size())
+            {
+                error = "level index out of range";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            const LevelInfo& info = levels_[level];
+            if (tx >= info.tiles_x || ty >= info.tiles_y)
+            {
+                error = "tile coordinates are outside the JPEG 2000 tile grid";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            if (backends_ == nullptr ||
+                !backends_->CanDecodePixels(info.compression))
+            {
+                error = "JPEG 2000 decoding backend is not built in this "
+                    "configuration";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            error = "JPEG 2000 tile decoding is not implemented yet";
+            return IVP_STATUS_UNSUPPORTED;
+        }
+    } // namespace
+
+    IvpStatus ParseJpeg2000Header(const std::shared_ptr<FileReader>& file,
+        Jpeg2000Header& out, std::string& error)
+    {
+        if (file == nullptr)
+        {
+            error = "JPEG 2000 source is missing a file reader";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        out = Jpeg2000Header{};
+        uint64_t first_sot = 0;
+        if (file->Size() < 12)
+        {
+            error = "JPEG 2000 source is too small to hold a codestream header";
+            return IVP_STATUS_UNSUPPORTED;
+        }
+
+        uint8_t head[12] = {};
+        if (!ReadAt(file, 0, head, sizeof(head), error))
+            return IVP_STATUS_IO_ERROR;
+        static const uint8_t kJp2Signature[12] = { 0x00, 0x00, 0x00, 0x0c, 'j',
+            'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a };
+        if (std::memcmp(head, kJp2Signature, sizeof(kJp2Signature)) == 0)
+        {
+            out.boxed = true;
+            const IvpStatus status = ParseJp2Boxes(file, out, error);
+            if (status != IVP_STATUS_OK)
+                return status;
+        }
+        else if (head[0] == 0xff && head[1] == kMarkerSoc)
+        {
+            out.codestream_offset = 0;
+            out.codestream_size = file->Size();
+        }
+        else
+        {
+            error = "not a JPEG 2000 codestream or JP2 container";
+            return IVP_STATUS_UNSUPPORTED;
+        }
+
+        IvpStatus status = ParseCodestreamHeader(file, out, first_sot, error);
+        if (status != IVP_STATUS_OK)
+            return status;
+        status = BuildTileIndex(file, out, first_sot, error);
+        if (status != IVP_STATUS_OK)
+            return status;
+        return IVP_STATUS_OK;
+    }
+
+    IvpStatus CreateJpeg2000Adapter(std::shared_ptr<FileReader> file,
+        BackendSet* backends, std::unique_ptr<FormatAdapter>& out,
+        std::string& error)
+    {
+        if (file == nullptr)
+        {
+            error = "JPEG 2000 source is missing a file reader";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        Jpeg2000Header header;
+        const IvpStatus status = ParseJpeg2000Header(file, header, error);
+        if (status != IVP_STATUS_OK)
+            return status;
+
+        std::vector<LevelInfo> levels;
+        for (uint32_t index = 0; index < header.resolution_count; ++index)
+        {
+            LevelInfo info;
+            if (!BuildLevel(header, index, info))
+                break; // levels below this one are empty
+            levels.push_back(info);
+        }
+        if (levels.empty())
+        {
+            error = "JPEG 2000 image has no decodable resolution level";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        out = std::make_unique<Jpeg2000Adapter>(std::move(file), backends,
+            std::move(header), std::move(levels));
+        return IVP_STATUS_OK;
+    }
+} // namespace imageloader
