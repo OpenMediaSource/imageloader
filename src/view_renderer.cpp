@@ -21,6 +21,11 @@ namespace imageloader
             IVP_LOAD_VIEW_NATIVE_CROP | IVP_LOAD_VIEW_FLIP_X |
             IVP_LOAD_VIEW_FLIP_Y | IVP_LOAD_VIEW_NO_CACHE;
 
+        // Smallest row count worth its own band. One row costs about a hundred
+        // microseconds at 1080p output, so 16 rows amortises the task hand-off and
+        // keeps a short viewport on a single band instead of spreading noise.
+        constexpr uint32_t kMinRowsPerBand = 16;
+
         bool IsFinite(double v)
         {
             return std::isfinite(v) != 0;
@@ -964,89 +969,144 @@ namespace imageloader
                 static_cast<uint16_t>(alpha + 0.5)};
         };
 
-        uint32_t rows_done = 0;
-        for (uint32_t dy = 0; dy < plan.out_height; ++dy)
+        // Sampling is fanned out over the same pool that decodes the tiles: each
+        // band owns a disjoint range of destination rows, and an output pixel
+        // integrates only source pixels inside its own footprint, so the bytes do
+        // not depend on the worker count. `stopped_at` is the first row a band did
+        // not sample, which is what makes a superseded frame safe to hand back.
+        struct BandState
         {
-            if ((dy & 63u) == 0)
+            uint32_t first_row = 0;
+            uint32_t end_row = 0;
+            uint32_t stopped_at = 0;
+            bool cancelled = false;
+        };
+        uint32_t band_count = 1;
+        if (pool != nullptr && plan.out_height > kMinRowsPerBand)
+        {
+            const uint32_t workers = std::max<uint32_t>(1, pool->WorkerCount());
+            const uint32_t by_rows = plan.out_height / kMinRowsPerBand;
+            band_count = std::min(workers, by_rows);
+        }
+        std::vector<BandState> bands(band_count);
+        {
+            const uint32_t base = plan.out_height / band_count;
+            const uint32_t extra = plan.out_height % band_count;
+            uint32_t next_row = 0;
+            for (uint32_t index = 0; index < band_count; ++index)
             {
-                if (cancelled && cancelled())
-                {
-                    error = "request cancelled";
-                    return IVP_STATUS_CANCELLED;
-                }
-                if (superseded && superseded())
-                {
-                    // The rest of this frame would never be displayed; hand back
-                    // what has been sampled so far and say it is incomplete.
-                    partial = true;
-                    break;
-                }
+                bands[index].first_row = next_row;
+                next_row += base + (index < extra ? 1u : 0u);
+                bands[index].end_row = next_row;
+                bands[index].stopped_at = next_row;
             }
-            uint8_t* row = dst + static_cast<size_t>(dy) * dst_stride;
-            const double v = (static_cast<double>(dy) + 0.5) / d_out_h;
-            for (uint32_t dx = 0; dx < plan.out_width; ++dx)
+        }
+
+        const auto render_band = [&](uint32_t index)
+        {
+            BandState& band = bands[index];
+            band.stopped_at = band.first_row;
+            for (uint32_t dy = band.first_row; dy < band.end_row; ++dy)
             {
-                const double u = (static_cast<double>(dx) + 0.5) / d_out_w;
-                double u0 = u;
-                double v0 = v;
-                switch (plan.rotation)
+                if (((dy - band.first_row) & 63u) == 0)
                 {
-                case 90: u0 = v; v0 = 1.0 - u; break;
-                case 180: u0 = 1.0 - u; v0 = 1.0 - v; break;
-                case 270: u0 = 1.0 - v; v0 = u; break;
-                default: break;
-                }
-                if (plan.flip_x)
-                    u0 = 1.0 - u0;
-                if (plan.flip_y)
-                    v0 = 1.0 - v0;
-                const double sx = plan.lx0 + u0 * plan.lw;
-                const double sy = plan.ly0 + v0 * plan.lh;
-                Rgba16 pixel{0, 0, 0, 0};
-                if (!SampleGrid(coarse_grid, sx, sy, fw_x, fw_y,
-                        plan.effective_filter, pixel))
-                    pixel = {0, 0, 0, 0};
-                if (has_blend)
-                {
-                    const double bx = plan.bx0 + u0 * plan.bw;
-                    const double by = plan.by0 + v0 * plan.bh;
-                    Rgba16 fine{0, 0, 0, 0};
-                    if (SampleGrid(fine_grid, bx, by, bfw_x, bfw_y,
-                            plan.effective_filter, fine))
+                    if (cancelled && cancelled())
                     {
-                        pixel = blend_levels(pixel, coarse_weight, fine,
-                            plan.blend_weight);
+                        band.cancelled = true;
+                        return;
+                    }
+                    if (superseded && superseded())
+                    {
+                        // The rest of this frame would never be displayed; keep
+                        // the rows sampled so far and report it incomplete.
+                        return;
                     }
                 }
-                if (!output_has_alpha && pixel.a < 65535)
+                uint8_t* row = dst + static_cast<size_t>(dy) * dst_stride;
+                const double v = (static_cast<double>(dy) + 0.5) / d_out_h;
+                for (uint32_t dx = 0; dx < plan.out_width; ++dx)
                 {
-                    const double alpha = static_cast<double>(pixel.a) / 65535.0;
-                    pixel.r = static_cast<uint16_t>(pixel.r * alpha + 0.5);
-                    pixel.g = static_cast<uint16_t>(pixel.g * alpha + 0.5);
-                    pixel.b = static_cast<uint16_t>(pixel.b * alpha + 0.5);
-                    pixel.a = 65535;
+                    const double u = (static_cast<double>(dx) + 0.5) / d_out_w;
+                    double u0 = u;
+                    double v0 = v;
+                    switch (plan.rotation)
+                    {
+                    case 90: u0 = v; v0 = 1.0 - u; break;
+                    case 180: u0 = 1.0 - u; v0 = 1.0 - v; break;
+                    case 270: u0 = 1.0 - v; v0 = u; break;
+                    default: break;
+                    }
+                    if (plan.flip_x)
+                        u0 = 1.0 - u0;
+                    if (plan.flip_y)
+                        v0 = 1.0 - v0;
+                    const double sx = plan.lx0 + u0 * plan.lw;
+                    const double sy = plan.ly0 + v0 * plan.lh;
+                    Rgba16 pixel{0, 0, 0, 0};
+                    if (!SampleGrid(coarse_grid, sx, sy, fw_x, fw_y,
+                            plan.effective_filter, pixel))
+                        pixel = {0, 0, 0, 0};
+                    if (has_blend)
+                    {
+                        const double bx = plan.bx0 + u0 * plan.bw;
+                        const double by = plan.by0 + v0 * plan.bh;
+                        Rgba16 fine{0, 0, 0, 0};
+                        if (SampleGrid(fine_grid, bx, by, bfw_x, bfw_y,
+                                plan.effective_filter, fine))
+                        {
+                            pixel = blend_levels(pixel, coarse_weight, fine,
+                                plan.blend_weight);
+                        }
+                    }
+                    if (!output_has_alpha && pixel.a < 65535)
+                    {
+                        const double alpha =
+                            static_cast<double>(pixel.a) / 65535.0;
+                        pixel.r = static_cast<uint16_t>(pixel.r * alpha + 0.5);
+                        pixel.g = static_cast<uint16_t>(pixel.g * alpha + 0.5);
+                        pixel.b = static_cast<uint16_t>(pixel.b * alpha + 0.5);
+                        pixel.a = 65535;
+                    }
+                    if (rgba8_output)
+                    {
+                        uint8_t* px = row + static_cast<size_t>(dx) * 4;
+                        px[0] = static_cast<uint8_t>(pixel.r >> 8);
+                        px[1] = static_cast<uint8_t>(pixel.g >> 8);
+                        px[2] = static_cast<uint8_t>(pixel.b >> 8);
+                        px[3] = static_cast<uint8_t>(pixel.a >> 8);
+                    }
+                    else
+                    {
+                        WriteRgba16(plan.format, row, dx, pixel);
+                    }
                 }
-                if (rgba8_output)
-                {
-                    uint8_t* px = row + static_cast<size_t>(dx) * 4;
-                    px[0] = static_cast<uint8_t>(pixel.r >> 8);
-                    px[1] = static_cast<uint8_t>(pixel.g >> 8);
-                    px[2] = static_cast<uint8_t>(pixel.b >> 8);
-                    px[3] = static_cast<uint8_t>(pixel.a >> 8);
-                }
-                else
-                {
-                    WriteRgba16(plan.format, row, dx, pixel);
-                }
+                band.stopped_at = dy + 1;
             }
-            rows_done = dy + 1;
-        }
-        if (rows_done < plan.out_height)
+        };
+
+        if (band_count > 1)
+            pool->RunParallel(band_count, render_band);
+        else
+            render_band(0);
+
+        for (const BandState& band : bands)
         {
-            // A superseded frame stops mid-loop; the arena already held someone
-            // else's pixels, so clear the rows this call never sampled.
-            std::memset(dst + static_cast<size_t>(rows_done) * dst_stride, 0,
-                static_cast<size_t>(plan.out_height - rows_done) * dst_stride);
+            if (band.cancelled)
+            {
+                error = "request cancelled";
+                return IVP_STATUS_CANCELLED;
+            }
+            if (band.stopped_at < band.end_row)
+            {
+                // A superseded band only owns the rows it sampled; the rest of
+                // its slice is cleared so the arena's previous frame cannot be
+                // mistaken for this one. Bands are disjoint, so no valid row is
+                // dropped.
+                partial = true;
+                std::memset(dst + static_cast<size_t>(band.stopped_at) * dst_stride,
+                    0, static_cast<size_t>(band.end_row - band.stopped_at) *
+                        dst_stride);
+            }
         }
 
         const auto end = std::chrono::steady_clock::now();

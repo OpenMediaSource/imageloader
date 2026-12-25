@@ -2244,6 +2244,93 @@ int main()
     }
 
     {
+        // Sampling runs as disjoint row bands on the same pool that decodes the
+        // tiles. A viewport tall enough to split must therefore come back
+        // byte-identical to the single-threaded render, and a superseded frame
+        // must clear every row its bands never reached.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_banded_view.tif").string();
+        {
+            const std::vector<uint8_t> file = MakeRectTiff();
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(file.data()),
+                static_cast<std::streamsize>(file.size()));
+        }
+        std::shared_ptr<imageloader::Source> source;
+        std::string error;
+        Check(imageloader::Source::Open(path, imageloader::kDefaultCacheBytes,
+                  source, error) == IVP_STATUS_OK,
+            "banded view source opens");
+        IvpLoadViewRequest rv{};
+        rv.struct_size = sizeof(rv);
+        rv.src_width = 4.0;
+        rv.src_height = 2.0;
+        rv.dst_width = 8;
+        rv.dst_height = 128;
+        rv.format = IVP_FORMAT_RGBA8;
+        rv.filter = IVP_LOAD_FILTER_BILINEAR;
+        rv.quality = IVP_LOAD_QUALITY_NORMAL;
+        rv.flags = IVP_LOAD_VIEW_NO_CACHE | IVP_LOAD_VIEW_ALLOW_UPSCALE;
+        imageloader::ViewPlan plan;
+        Check(imageloader::PlanView(*source, rv, plan, error) == IVP_STATUS_OK,
+            "banded view plan succeeds");
+        const std::function<bool()> never;
+
+        std::vector<uint8_t> serial;
+        IvpLoadViewInfo serial_meta{};
+        Check(imageloader::RenderView(*source, plan, nullptr, serial,
+                  serial_meta, never, never, error) == IVP_STATUS_OK,
+            "banded reference renders inline");
+
+        std::vector<uint8_t> banded;
+        IvpLoadViewInfo banded_meta{};
+        {
+            imageloader::ThreadPool pool(4);
+            Check(imageloader::RenderView(*source, plan, &pool, banded,
+                      banded_meta, never, never, error) == IVP_STATUS_OK,
+                "banded viewport renders on the pool");
+        }
+        Check(serial == banded,
+            "banded sampling matches the inline render byte for byte");
+        Check(serial_meta.tiles_decoded == banded_meta.tiles_decoded &&
+                (banded_meta.flags & IVP_LOAD_INFO_PARTIAL) == 0,
+            "banded viewport decodes the same tiles without PARTIAL");
+
+        // Every band stops at its first row, so the whole slice it owns is
+        // unsampled and must be cleared rather than left holding arena content.
+        const size_t stride = static_cast<size_t>(plan.out_width) * 4u;
+        std::vector<uint8_t> stale(static_cast<size_t>(plan.out_height) * stride,
+            0x5a);
+        IvpLoadViewInfo superseded_meta{};
+        const std::function<bool()> always_superseded = []() { return true; };
+        {
+            imageloader::ThreadPool pool(4);
+            Check(imageloader::RenderView(*source, plan, &pool, stale.data(),
+                      stride, superseded_meta, never, always_superseded,
+                      error) == IVP_STATUS_OK,
+                "superseded banded render returns");
+        }
+        Check((superseded_meta.flags & IVP_LOAD_INFO_PARTIAL) != 0,
+            "superseded banded render reports PARTIAL");
+        Check(std::all_of(stale.begin(), stale.end(),
+                  [](uint8_t v) { return v == 0; }),
+            "superseded banded render clears every unsampled row");
+
+        IvpLoadViewInfo cancelled_meta{};
+        const std::function<bool()> always_cancelled = []() { return true; };
+        {
+            imageloader::ThreadPool pool(4);
+            Check(imageloader::RenderView(*source, plan, &pool, stale.data(),
+                      stride, cancelled_meta, always_cancelled, never,
+                      error) == IVP_STATUS_CANCELLED,
+                "cancelled banded render reports CANCELLED");
+        }
+        source.reset();
+        std::error_code banded_remove_error;
+        std::filesystem::remove(path, banded_remove_error);
+    }
+
+    {
         // READ_VIEW renders straight into the host buffer (the shared arena), so
         // a padded stride must be honoured and the padding left untouched.
         const std::string path = (std::filesystem::temp_directory_path() /

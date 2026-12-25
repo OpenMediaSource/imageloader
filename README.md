@@ -111,7 +111,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
 - `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 CPU 预算的 1/4（下限 8 MiB）估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
-- 每个会话持有一个工作池（`clamp(hw-1,1,8)` 个线程）：`READ_VIEW` 的缺块并行解码，主线程按瓦片坐标聚合，输出与线程数无关；同一瓦片被重复请求时可能被解两次，结果一致。
+- 每个会话持有一个工作池（`clamp(hw-1,1,8)` 个线程）：`READ_VIEW` 的缺块并行解码，主线程按瓦片坐标聚合；采样阶段再按目标行带（互不重叠，每带只写自己那段输出）投回同一个池，输出与线程数无关；同一瓦片被重复请求时可能被解两次，结果一致。
 - CPU 缓存预算可由宿主下发：`OPEN` 带 `IvpLoadOpenRequest` 或运行期 `SET_BUDGET`，低于 32 MiB 抬到下限，`INFO` 回真实值与峰值；预取队列按 `预算/4` 派生（下限 8 MiB），缩预算时立即按 LRU 淘汰，未下发时仍是默认 512 MiB。
 - `READ_VIEW` 的 `view_id` 按宿主手势代次比较（单调，0 视为未指定）：新代次一到，旧请求丢块并带 `PARTIAL` 返回，排队中的 `PREFETCH` 也随之提前结束。
 - 解码收在 `IDecodeBackend` 接缝后（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：适配器只定位压缩块，后端解字节流（none/PackBits/LZW/Deflate）或直接出像素（JPEG + `JPEGTables`）；`BackendSet` 按会话首选后端排序、逐候选尝试，非 CPU 后端失败计 `hardware_fallbacks` 后继续下探，CPU 失败才是真错误。

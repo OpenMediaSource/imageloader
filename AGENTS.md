@@ -26,14 +26,14 @@ ImageViewer 宿主
 **v0.1 CPU 加载与视口路径、HEIF/AVIF 容器与 HEVC/AV1 软件解码已实现，硬件后端与高级格式待接入。** 仓库可编译 `imageloader_plugin.dll`，并跑通 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_hevc_test` 与 `imageloader_isobmff_test`（libde265 与 dav1d 可用时）。
 
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录与内存瓦片缓存到 `Session`；不要把 opcode 分支加回入口文件。
-- 每个 `Session` 持一个工作池（`src/thread_pool.*`，线程数 `clamp(hw-1,1,8)`）：`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，像素与线程数无关；`PREFETCH` 只排队不阻塞 `invoke`（按 `max(8 MiB, 预算/4)` 估算截断、超出预算的前缀静默丢弃），其后端 job 由 `JobTracker` 跟踪，`CLOSE` 会等该句柄的在途 job 释放文件后才删句柄。
+- 每个 `Session` 持一个工作池（`src/thread_pool.*`，线程数 `clamp(hw-1,1,8)`）：`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（行带互不重叠、每带只写自己那段 `dst`），像素与线程数无关；`PREFETCH` 只排队不阻塞 `invoke`（按 `max(8 MiB, 预算/4)` 估算截断、超出预算的前缀静默丢弃），其后端 job 由 `JobTracker` 跟踪，`CLOSE` 会等该句柄的在途 job 释放文件后才删句柄。
 - 池内线程再调用池时退化为内联循环（`thread_local` 标记），避免自死锁；解码路径不得重新引入包住整块解码的全局锁——只锁索引表、缓存与 stb 全局失败原因这类真正共享的状态。
 - `IvpLoadViewRequest::view_id` 是宿主手势代次，`ViewGeneration` 单调记录（0 表示未指定、恒为最新）：`READ_VIEW` 开头的 `Begin` 让旧请求在 `decode_one` 与采样循环里被判为过期，丢掉的瓦片计入 `tiles_missing` 并返回 `IVP_LOAD_INFO_PARTIAL`；`PREFETCH` job 记住排队时的代次，新代次到达即提前结束。新增并发路径时沿用这套「代次检查」，不要用时间戳或请求 id 猜新旧。
 - TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、Predictor、Planar、调色板、JPEG tile/JPEGTables）与单块 JPEG/PNG 解码。单块 `PROBE`/`OPEN` 只解析 JPEG SOF / PNG IHDR+tRNS，不整文件解码；PNG `tRNS` 会报告 alpha 格式。
 - `READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现；AREA 对越界采样按透明黑计权，AREA 与双线性混合使用预乘 alpha，无 alpha 输出合成到黑底，`DRAFT` 报告 `APPROXIMATE`。`READ_TILE`/`READ_VIEW` 输出各有默认 256 MiB 预算。
 - `READ_VIEW` 直接写宿主输出缓冲（`RenderView` 收 `dst + stride`，`CAP_SHARED_OUTPUT` 已置位）：不要再引入私有整幅缓冲或逐行 `memcpy`；行尾 padding 不写，被取代而提前退出时未采样的尾部行必须清零，别把 arena 旧内容当本帧返回。
 - INFO 的三个后端字段必须算出来、不能写死：`backend_active` = `SourceStats::last_backend`（`BackendSet::LastBackend()`）、`hardware_fallbacks` = `BackendSet::Fallbacks()`（只在“非 CPU 后端声称支持后失败”时 +1）、`IVP_LOAD_CAP_HARDWARE_DECODE` 由 `HasHardwareBackend()` 推导。宿主首选了未注册的后端按 §7.1 降级 CPU，不计回退。
-- 采样热路径是网格化的（P1-6）：每层已解码瓦片摊成稀疏网格，抽头只做索引；改 `view_renderer` 时不要退回逐抽头 `unordered_map` 查找与逐通道 switch。
+- 采样热路径是网格化的（P1-6）：每层已解码瓦片摊成稀疏网格，抽头只做索引；改 `view_renderer` 时不要退回逐抽头 `unordered_map` 查找与逐通道 switch。采样还按目标行带并行（P1-9）：行带只写自己那段 `dst`、只清自己未采样的行——不要改成共享累加器，也不要在两条带里写同一行。
 - 解码已抽出后端接缝（`IDecodeBackend` + `BackendSet`，见下「格式与后端要点」）：`FormatAdapter` 只做块定位与 predictor/planar 交织，熵解码与像素产出都在后端；新增硬件后端只注册、不改 `format_tiff`。
 - 内存预算由宿主下发（`IvpLoadOpenRequest` / `IVP_LOAD_SET_BUDGET`，能力位 `IVP_LOAD_CAP_HOST_BUDGET`）：下限 32 MiB、过小抬到下限而不报错，预取预算为 `max(8 MiB, 预算/4)`。
 - 相邻层混合：`PlanView` 在选定层 `footprint > 1` 且更细层存在时给出 `blend_level` 与 `log2(footprint)` 权重，`RenderView` 为两层各取一次瓦片（槽位带层号）后逐像素在预乘空间混合；只有真正混合时才置 `IVP_LOAD_INFO_LOD_BLEND`，`NEAREST`（含 DRAFT）不混合。启用混合时 `tiles_hit/tiles_decoded/tiles_missing` 统计的是两层合计。
@@ -250,6 +250,7 @@ git -C imageloader diff --stat
 ## 关键文件索引
 
 - 当前能力与 opcode 总览：`README.md`
+- 性能基准数字与测量口径：`docs/imageloader-performance.md`（性能数据记在这里，不要在别处另起一份）
 - 契约与结构体草案：`docs/design.md` 第 4 节
 - 探测/打开与降级：`docs/design.md` 第 6 节
 - 解码后端与硬件范围：`docs/design.md` 第 7 节

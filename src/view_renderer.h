@@ -52,9 +52,10 @@ namespace imageloader
     IvpStatus PlanView(const Source& source, const IvpLoadViewRequest& request,
         ViewPlan& plan, std::string& error);
 
-    // `pool` may be null (tests, no-GPU builds): tile misses are then decoded
-    // inline. With a pool the misses fan out and the sampling pass stays on the
-    // calling thread, so the returned pixels are independent of the worker count.
+    // `pool` may be null (tests, no-GPU builds): tile misses and the sampling
+    // pass are then run inline. With a pool the misses fan out and the output
+    // rows are split into disjoint bands on that same pool, so the returned
+    // pixels are independent of the worker count.
     //
     // Pixels go straight into the host buffer (`dst`, `dst_stride` bytes per row,
     // at least `out_width * bpp`). That buffer is normally the shared arena, so
