@@ -363,6 +363,185 @@ namespace
         }
     }
 
+    bool OpenAdapter(const char* name, BackendSet& backends,
+        std::unique_ptr<FormatAdapter>& adapter, std::string& error)
+    {
+        const std::string path = (DataDir() / name).string();
+        uint64_t file_size = 0;
+        std::unique_ptr<FileReader> reader;
+        if (!FileReader::Open(path, file_size, reader, error))
+            return false;
+        const IvpStatus status = CreateJpeg2000Adapter(
+            std::shared_ptr<FileReader>(std::move(reader)), &backends, adapter,
+            error);
+        return status == IVP_STATUS_OK;
+    }
+
+    uint16_t Be16At(const std::vector<uint8_t>& bytes, size_t offset)
+    {
+        return static_cast<uint16_t>((bytes[offset] << 8) | bytes[offset + 1]);
+    }
+
+    // The 16-bit fixture is 4:4:4 with the reversible 5/3 transform, so a correct
+    // decoder reproduces ffmpeg's decode of the same codestream: this is the only
+    // test that can catch a tile placed one pixel off or a channel swapped.
+    void TestDecode16Bit()
+    {
+        BackendSet backends;
+        std::unique_ptr<FormatAdapter> adapter;
+        std::string error;
+        if (!OpenAdapter("j2k_rgb16.jp2", backends, adapter, error))
+        {
+            CheckStatus(IVP_STATUS_PLUGIN_ERROR, IVP_STATUS_OK,
+                "rgb16: adapter for decoding", error);
+            return;
+        }
+        if (!backends.CanDecodePixels(IVP_LOAD_CODEC_JPEG2000))
+        {
+            std::printf("skip rgb16 decode: no JPEG 2000 backend in this build\n");
+            return;
+        }
+        const std::vector<uint8_t> reference =
+            ReadData(DataDir() / "j2k_rgb16_rgb48.raw");
+        Check(reference.size() == 128ull * 96ull * 3ull * 2ull,
+            "rgb16: reference raw is present");
+        if (reference.size() != 128ull * 96ull * 3ull * 2ull)
+            return;
+
+        // The decoded tile is asked for RGBA16: the cache holds one format per
+        // source, so this is what the viewport path requests too.
+        const LevelInfo& info = adapter->Level(0);
+        CheckEqual(info.format, IVP_FORMAT_RGBA16, "rgb16: level0 is 16 bit");
+        std::vector<uint16_t> image(
+            static_cast<size_t>(info.width) * info.height * 3, 0);
+        for (uint32_t ty = 0; ty < info.tiles_y; ++ty)
+        {
+            for (uint32_t tx = 0; tx < info.tiles_x; ++tx)
+            {
+                DecodedTile tile;
+                const IvpStatus status = adapter->DecodeTile(0, tx, ty,
+                    IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, tile, error);
+                CheckStatus(status, IVP_STATUS_OK, "rgb16: tile decodes", error);
+                if (status != IVP_STATUS_OK)
+                    return;
+                CheckEqual(tile.width, info.tile_width, "rgb16: tile width");
+                CheckEqual(tile.height, info.tile_height, "rgb16: tile height");
+                CheckEqual(tile.format, IVP_FORMAT_RGBA16, "rgb16: tile format");
+                for (uint32_t y = 0; y < tile.height; ++y)
+                {
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(
+                        tile.pixels.data() + static_cast<size_t>(y) * tile.stride);
+                    for (uint32_t x = 0; x < tile.width; ++x)
+                    {
+                        const uint32_t dx = tx * info.tile_width + x;
+                        const uint32_t dy = ty * info.tile_height + y;
+                        uint16_t* dst = &image[
+                            (static_cast<size_t>(dy) * info.width + dx) * 3];
+                        dst[0] = row[x * 4 + 0];
+                        dst[1] = row[x * 4 + 1];
+                        dst[2] = row[x * 4 + 2];
+                    }
+                }
+            }
+        }
+
+        uint32_t max_difference = 0;
+        uint64_t total_difference = 0;
+        size_t samples = 0;
+        for (uint32_t y = 0; y < info.height; ++y)
+        {
+            for (uint32_t x = 0; x < info.width; ++x)
+            {
+                const size_t base =
+                    (static_cast<size_t>(y) * info.width + x) * 3;
+                for (uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    const uint16_t want =
+                        Be16At(reference, base * 2 + channel * 2);
+                    const uint16_t got = image[base + channel];
+                    const uint32_t difference = want > got
+                        ? static_cast<uint32_t>(want - got)
+                        : static_cast<uint32_t>(got - want);
+                    max_difference = std::max(max_difference, difference);
+                    total_difference += difference;
+                    ++samples;
+                }
+            }
+        }
+        if (max_difference > 2)
+        {
+            std::printf(
+                "rgb16: decode differs from the reference (max %u, mean %.3f)\n",
+                max_difference,
+                static_cast<double>(total_difference) /
+                    static_cast<double>(samples == 0 ? 1 : samples));
+        }
+        Check(max_difference <= 2,
+            "rgb16: decode matches the reference within 2 LSB");
+    }
+
+    // Coarse levels must decode straight from the reduced-resolution data: the
+    // tile comes back at the level's own size, and repeating a decode is stable
+    // (the cache relies on that).
+    void TestDecodeLevels()
+    {
+        BackendSet backends;
+        std::unique_ptr<FormatAdapter> adapter;
+        std::string error;
+        if (!OpenAdapter("j2k_still.jp2", backends, adapter, error))
+        {
+            CheckStatus(IVP_STATUS_PLUGIN_ERROR, IVP_STATUS_OK,
+                "levels: adapter", error);
+            return;
+        }
+        if (!backends.CanDecodePixels(IVP_LOAD_CODEC_JPEG2000))
+        {
+            std::printf("skip level decode: no JPEG 2000 backend in this build\n");
+            return;
+        }
+
+        const LevelInfo& finest = adapter->Level(0);
+        DecodedTile full;
+        CheckStatus(adapter->DecodeTile(0, 0, 0, IVP_FORMAT_RGBA8,
+                        kDefaultMaxTilePixels, full, error),
+            IVP_STATUS_OK, "levels: level0 tile decodes", error);
+        CheckEqual(full.width, finest.tile_width, "levels: level0 tile width");
+        CheckEqual(full.height, finest.tile_height, "levels: level0 tile height");
+        Check(full.pixels.size() >=
+                static_cast<size_t>(full.stride) * full.height,
+            "levels: level0 tile has a full payload");
+
+        DecodedTile repeat;
+        CheckStatus(adapter->DecodeTile(0, 0, 0, IVP_FORMAT_RGBA8,
+                        kDefaultMaxTilePixels, repeat, error),
+            IVP_STATUS_OK, "levels: level0 tile decodes again", error);
+        Check(repeat.pixels == full.pixels, "levels: repeated decode is identical");
+
+        const LevelInfo& coarse = adapter->Level(3);
+        DecodedTile reduced;
+        CheckStatus(adapter->DecodeTile(3, 1, 1, IVP_FORMAT_RGBA8,
+                        kDefaultMaxTilePixels, reduced, error),
+            IVP_STATUS_OK, "levels: level3 tile decodes", error);
+        CheckEqual(reduced.width, coarse.tile_width, "levels: level3 tile width");
+        CheckEqual(reduced.height, coarse.tile_height, "levels: level3 tile height");
+        Check(reduced.source_bytes < full.source_bytes,
+            "levels: a coarse tile reads less data than a full one");
+
+        // The coarsest level is a handful of pixels; each tile shrinks to a single
+        // sample there (64 >> 6), so it must still decode rather than be stubbed.
+        const LevelInfo& coarsest = adapter->Level(6);
+        CheckEqual(coarsest.width, 4, "levels: coarsest width");
+        CheckEqual(coarsest.height, 3, "levels: coarsest height");
+        CheckEqual(coarsest.tile_width, 1, "levels: coarsest tile width");
+        CheckEqual(coarsest.tiles_x, 4, "levels: coarsest tile columns");
+        DecodedTile tiny;
+        CheckStatus(adapter->DecodeTile(6, 0, 0, IVP_FORMAT_RGBA8,
+                        kDefaultMaxTilePixels, tiny, error),
+            IVP_STATUS_OK, "levels: coarsest tile decodes", error);
+        CheckEqual(tiny.width, 1, "levels: coarsest tile pixel width");
+        CheckEqual(tiny.height, 1, "levels: coarsest tile pixel height");
+    }
+
     void TestSourceOpen()
     {
         const std::string path = (DataDir() / "j2k_raw.j2k").string();
@@ -443,6 +622,8 @@ int main()
     TestRawCodestream();
     TestRgb16();
     TestLevelMapping();
+    TestDecode16Bit();
+    TestDecodeLevels();
     TestSourceOpen();
     TestRejections();
 

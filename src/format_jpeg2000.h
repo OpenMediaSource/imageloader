@@ -40,6 +40,9 @@ namespace imageloader
         bool ht = false;    // SIZ Rsiz HT bit (JPEG 2000 Part 15)
         uint64_t codestream_offset = 0;
         uint64_t codestream_size = 0;
+        // Absolute offset of the first SOT. The span before it is the main header
+        // (SOC..SIZ..COD..QCD), which every single-tile decode has to resend.
+        uint64_t first_tile_part_offset = 0;
         uint32_t rsiz = 0;
         // Reference grid as declared by SIZ; the per-level sizes are derived from
         // these by halving, so they are kept alongside the level 0 extent.

@@ -191,6 +191,67 @@ elseif(IMAGELOADER_WITH_LIBDE265)
         "third_party/libde265 is missing (git submodule update --init); HEVC software decode disabled")
 endif()
 
+# JPEG 2000 tiles need a Part 1 decoder. OpenJPEG ships a CMake build, so it is
+# added as a submodule and built in-tree; only the library target is compiled (no
+# opj_compress/opj_decompress, no jpip/jpwl, no tests). HTJ2K (Part 15) is a
+# separate backend and is not claimed here.
+set(IMAGELOADER_OPENJPEG_DIR "${IMAGELOADER_THIRD_PARTY}/openjpeg")
+option(IMAGELOADER_WITH_OPENJPEG "Build the OpenJPEG JPEG 2000 software decoder" ON)
+if(IMAGELOADER_WITH_OPENJPEG AND EXISTS "${IMAGELOADER_OPENJPEG_DIR}/CMakeLists.txt")
+    set(BUILD_CODEC OFF CACHE BOOL "openjpeg: command line tools" FORCE)
+    set(BUILD_JPIP OFF CACHE BOOL "openjpeg: JPIP" FORCE)
+    set(BUILD_JPWL OFF CACHE BOOL "openjpeg: JPWL" FORCE)
+    set(BUILD_ARCHIVE OFF CACHE BOOL "openjpeg: archive" FORCE)
+    set(BUILD_THIRDPARTY OFF CACHE BOOL "openjpeg: bundled third party" FORCE)
+    set(BUILD_DOC OFF CACHE BOOL "openjpeg: documentation" FORCE)
+    set(_imageloader_saved_build_testing "${BUILD_TESTING}")
+    set(BUILD_TESTING OFF CACHE BOOL "openjpeg: tests" FORCE)
+    set(_imageloader_saved_build_shared "${BUILD_SHARED_LIBS}")
+    # Set as a cache entry so openjpeg's own option() does not clear it (CMP0077).
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "openjpeg: shared library" FORCE)
+    # openjpeg's configure probes headers with try_compile; a static library keeps
+    # those probes to a compile step, so its subproject configure never needs to
+    # link a throwaway executable in the middle of our own configure.
+    set(_imageloader_saved_try_compile "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    add_subdirectory("${IMAGELOADER_OPENJPEG_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/openjpeg" EXCLUDE_FROM_ALL)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_imageloader_saved_try_compile}")
+    unset(_imageloader_saved_try_compile)
+    set(BUILD_SHARED_LIBS "${_imageloader_saved_build_shared}" CACHE BOOL
+        "openjpeg: shared library" FORCE)
+    unset(_imageloader_saved_build_shared)
+    # BUILD_TESTING is a property of the plugin project, not of the subproject, so
+    # it is restored before our own tests are declared.
+    set(BUILD_TESTING "${_imageloader_saved_build_testing}" CACHE BOOL
+        "openjpeg: tests" FORCE)
+    unset(_imageloader_saved_build_testing)
+
+    target_compile_definitions(imageloader_core PRIVATE
+        IMAGELOADER_HAVE_OPENJPEG=1
+        # openjpeg.h decorates its API with dllimport unless this is defined.
+        OPJ_STATIC=1)
+    # openjpeg 2.5 exposes its include path directory-scoped rather than through
+    # the target, so both the source header and the generated opj_config.h (which
+    # lands in its binary dir) are named explicitly.
+    target_include_directories(imageloader_core PRIVATE
+        "${IMAGELOADER_OPENJPEG_DIR}/src/lib/openjp2"
+        "${CMAKE_CURRENT_BINARY_DIR}/openjpeg/src/lib/openjp2")
+    if(TARGET openjp2)
+        # The library's own target carries its public include directories, which
+        # cover both the source and the generated opj_config.h.
+        target_link_libraries(imageloader_core PRIVATE openjp2)
+        if(MSVC)
+            target_compile_options(openjp2 PRIVATE /w)
+        endif()
+    endif()
+    set(IMAGELOADER_HAVE_OPENJPEG_BUILT ON)
+    message(STATUS "imageloader: OpenJPEG JPEG 2000 software decoder enabled")
+elseif(IMAGELOADER_WITH_OPENJPEG)
+    message(WARNING
+        "third_party/openjpeg is missing (git submodule update --init); JPEG 2000 decoding disabled")
+endif()
+
 # AV1 decoding for AVIF/HEIF grid cells. dav1d has a meson build rather than a
 # CMake one, so the plugin consumes an installed static library (see
 # scripts/build_dav1d.cmd). Missing dav1d keeps the container parser and HEVC

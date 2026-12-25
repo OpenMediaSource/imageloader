@@ -5,6 +5,7 @@
 #include "decoder_cpu.h"
 #include "decoder_dav1d.h"
 #include "decoder_hevc_cpu.h"
+#include "decoder_openjpeg.h"
 #ifdef IMAGELOADER_HAS_D3D11
 #include "decoder_d3d11.h"
 #endif
@@ -37,6 +38,8 @@ namespace imageloader
             Add(CreateHevcCpuBackend());
         if (Av1SoftwareDecoderAvailable())
             Add(CreateDav1dBackend());
+        if (Jpeg2000SoftwareDecoderAvailable())
+            Add(CreateOpenJpegBackend());
     }
 
     void BackendSet::Add(std::shared_ptr<IDecodeBackend> backend)

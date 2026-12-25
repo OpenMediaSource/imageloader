@@ -594,6 +594,43 @@ namespace imageloader
                 return ty * header_.tiles_x + tx;
             }
 
+            // File span of every tile-part of `tile`, merged into one range.
+            // The adapter refuses non-contiguous parts because a single-tile
+            // decode needs them back to back.
+            bool TileSpan(uint32_t tile, uint64_t& begin, uint64_t& end,
+                std::string& error) const
+            {
+                uint32_t parts = 0;
+                for (const Jpeg2000TilePart& part : header_.tile_parts)
+                {
+                    if (part.tile != tile)
+                        continue;
+                    if (parts == 0)
+                    {
+                        begin = part.offset;
+                        end = part.offset + part.size;
+                    }
+                    else if (part.offset == end)
+                    {
+                        end += part.size;
+                    }
+                    else
+                    {
+                        error = "JPEG 2000 tile " + std::to_string(tile) +
+                            " has non-contiguous tile-parts";
+                        return false;
+                    }
+                    ++parts;
+                }
+                if (parts == 0)
+                {
+                    error = "JPEG 2000 tile " + std::to_string(tile) +
+                        " has no tile-part in the codestream";
+                    return false;
+                }
+                return true;
+            }
+
             std::shared_ptr<FileReader> file_;
             BackendSet* backends_ = nullptr;
             Jpeg2000Header header_;
@@ -623,34 +660,11 @@ namespace imageloader
             const uint32_t tile = TileIndex(level, tx, ty);
             uint64_t begin = 0;
             uint64_t end = 0;
-            uint32_t parts = 0;
-            for (const Jpeg2000TilePart& part : header_.tile_parts)
+            if (!TileSpan(tile, begin, end, error))
+                return false;
+            if (begin < header_.first_tile_part_offset || end > begin + kMaxTileBytes)
             {
-                if (part.tile != tile)
-                    continue;
-                if (parts == 0)
-                {
-                    begin = part.offset;
-                    end = part.offset + part.size;
-                }
-                else if (part.offset == end)
-                {
-                    // Contiguous parts are reported as one span; the decoder
-                    // re-reads them in order and stops at the last one.
-                    end += part.size;
-                }
-                else
-                {
-                    error = "JPEG 2000 tile " + std::to_string(tile) +
-                        " has non-contiguous tile-parts";
-                    return false;
-                }
-                ++parts;
-            }
-            if (parts == 0)
-            {
-                error = "JPEG 2000 tile " + std::to_string(tile) +
-                    " has no tile-part in the codestream";
+                error = "JPEG 2000 tile span is outside the codestream";
                 return false;
             }
             out.offset = begin;
@@ -662,9 +676,6 @@ namespace imageloader
             uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error)
         {
-            (void)format;
-            (void)max_pixels;
-            (void)out;
             if (level >= levels_.size())
             {
                 error = "level index out of range";
@@ -676,6 +687,20 @@ namespace imageloader
                 error = "tile coordinates are outside the JPEG 2000 tile grid";
                 return IVP_STATUS_INVALID_ARGUMENT;
             }
+            const uint64_t limit = max_pixels != 0 ? max_pixels
+                                                   : kDefaultMaxTilePixels;
+            if (static_cast<uint64_t>(info.tile_width) * info.tile_height > limit)
+            {
+                error = "JPEG 2000 tile exceeds the decode pixel budget";
+                return IVP_STATUS_OUT_OF_MEMORY;
+            }
+            const uint32_t target = format == IVP_FORMAT_UNKNOWN ? info.format
+                                                                 : format;
+            if (!IsSupportedOutputFormat(target))
+            {
+                error = "requested output format is not supported";
+                return IVP_STATUS_UNSUPPORTED;
+            }
             if (backends_ == nullptr ||
                 !backends_->CanDecodePixels(info.compression))
             {
@@ -683,8 +708,78 @@ namespace imageloader
                     "configuration";
                 return IVP_STATUS_UNSUPPORTED;
             }
-            error = "JPEG 2000 tile decoding is not implemented yet";
-            return IVP_STATUS_UNSUPPORTED;
+
+            uint64_t begin = 0;
+            uint64_t end = 0;
+            const uint32_t tile = TileIndex(level, tx, ty);
+            if (!TileSpan(tile, begin, end, error))
+                return IVP_STATUS_PLUGIN_ERROR;
+            const uint64_t header_bytes =
+                header_.first_tile_part_offset - header_.codestream_offset;
+            const uint64_t payload_bytes = end - begin;
+            if (header_bytes + payload_bytes + 2 > kMaxTileBytes)
+            {
+                error = "JPEG 2000 tile exceeds the per-block byte budget";
+                return IVP_STATUS_OUT_OF_MEMORY;
+            }
+
+            // A single tile is decoded by handing the backend a codestream made of
+            // the original main header plus just this tile's SOT parts and an EOC.
+            // That keeps the declared geometry and quantisation tables intact while
+            // making the decoder produce one tile instead of the whole image.
+            std::vector<uint8_t> bytes;
+            bytes.resize(static_cast<size_t>(header_bytes + payload_bytes + 2));
+            if (!file_->ReadAt(header_.codestream_offset, bytes.data(),
+                    static_cast<size_t>(header_bytes), error))
+                return IVP_STATUS_IO_ERROR;
+            if (!file_->ReadAt(begin, bytes.data() + header_bytes,
+                    static_cast<size_t>(payload_bytes), error))
+                return IVP_STATUS_IO_ERROR;
+            bytes[bytes.size() - 2] = 0xff;
+            bytes[bytes.size() - 1] = 0xd9; // EOC
+
+            DecodeBlockRequest request;
+            request.codec = info.compression;
+            request.data = bytes.data();
+            request.size = bytes.size();
+            request.width = info.tile_width;
+            request.height = info.tile_height;
+            request.target_format = target;
+            request.resolution_reduction = level;
+            request.tile_index = tile;
+            DecodedTile decoded;
+            const IvpStatus status =
+                backends_->DecodePixels(request, decoded, error);
+            if (status != IVP_STATUS_OK)
+                return status;
+
+            // Edge tiles are narrower than the nominal tile; everything else must
+            // come back at exactly the declared size, or the packet index and the
+            // codestream disagree.
+            const bool edge_x =
+                static_cast<uint64_t>(tx + 1) * info.tile_width > info.width;
+            const bool edge_y =
+                static_cast<uint64_t>(ty + 1) * info.tile_height > info.height;
+            const uint32_t want_w = edge_x ? info.width - tx * info.tile_width
+                                           : info.tile_width;
+            const uint32_t want_h = edge_y ? info.height - ty * info.tile_height
+                                           : info.tile_height;
+            if (decoded.width != want_w || decoded.height != want_h)
+            {
+                error = "JPEG 2000 tile decoded to " +
+                    std::to_string(decoded.width) + "x" +
+                    std::to_string(decoded.height) + ", declared " +
+                    std::to_string(want_w) + "x" + std::to_string(want_h);
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            if (decoded.format != target)
+            {
+                error = "JPEG 2000 backend returned an unexpected pixel format";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            out = std::move(decoded);
+            out.source_bytes = bytes.size();
+            return IVP_STATUS_OK;
         }
     } // namespace
 
@@ -733,6 +828,7 @@ namespace imageloader
         status = BuildTileIndex(file, out, first_sot, error);
         if (status != IVP_STATUS_OK)
             return status;
+        out.first_tile_part_offset = first_sot;
         return IVP_STATUS_OK;
     }
 

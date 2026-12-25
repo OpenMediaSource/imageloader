@@ -362,7 +362,7 @@ HEVC 的位流描述已按 DXVA 规范落地（`src/parser/bit_reader.*`、`src/
 ### 7.3 CPU 解码范围
 
 - JPEG baseline/progressive：libjpeg-turbo（JPEG baseline 在硬件不可用时也走此路径）
-- JPEG 2000：OpenJPEG；HTJ2K：OpenJPH（后续可评估 GPU Compute）
+- JPEG 2000：OpenJPEG（已接，见 §7.3.3）；HTJ2K：OpenJPH（后续可评估 GPU Compute）
 - JPEG XL：libjxl（VarDCT/Modular 统一解码，渐进预览见 13.4）
 - AVIF：dav1d 解码 AV1 grid 单元与非 grid 单帧（已接）；HEIF：libde265 CPU 解码器（已接，LGPL-3.0，HEVC 专利许可策略见 §7.3.1）
 - Deflate/zlib：libdeflate 或 zlib；LZW/PackBits：libtiff；未压缩：直接视图/GPU 上传
@@ -382,6 +382,17 @@ HEVC 的位流描述已按 DXVA 规范落地（`src/parser/bit_reader.*`、`src/
 - **选型**：dav1d（BSD-2，AV1 专利授权另见上游 `doc/PATENTS`），以子模块 `third_party/dav1d` 钉在 `1.5.5`；dav1d 是 meson 工程，`scripts/build_dav1d.cmd` 用 `--vsenv --default-library=static --buildtype=release -Db_vscrt=mt -Denable_asm=false` 构建静态库到 `build-dav1d/prefix`（缺 nasm 时关汇编）。CMake 选项 `IMAGELOADER_WITH_DAV1D` 默认 ON，通过 `DAV1D_ROOT` 或默认前缀查找头/库；找不到时只告警，AVIF 直接返回 `UNSUPPORTED`，不留半链接状态。
 - **落地**：`src/decode/decoder_dav1d.*` 以 `Kind()=IVP_LOAD_BACKEND_CPU` 注册在 HEVC CPU 后端之后，只声称 `IVP_LOAD_CODEC_AV1`；每次解码新建 dav1d context（线程安全），支持 4:0:0/4:2:0/4:2:2/4:4:4 与 8/10/12 bit，输出 `RGBA8`/`RGBA16`，色彩矩阵支持 BT.601/BT.709/BT.2020-NCL 与 identity，limited/full range 分开换算。序列头未标注矩阵时按 BT.601 处理，与 ffmpeg/常见未标记静图一致。
 - **验证**：`tests/isobmff_test.cpp` 使用 `tests/data/avif_still.avif`（ffmpeg/libaom 生成，64×48 四色块）与 `tests/data/avif_grid_alpha.avif`（2×2 grid，4 个 AV1 cell 经 `idat` grid 载荷拼合，alpha 为独立 grid item）验证 `PROBE`/`OPEN`、像素容差、grid tile 映射、alpha 合并与越界/畸形输入拒绝。
+
+#### 7.3.3 JPEG 2000 的 CPU 路径：OpenJPEG
+
+- **选型**：OpenJPEG（BSD-2），子模块 `third_party/openjpeg` 钉在 `v2.5.3`（`210a8a5`），**直接引用上游 `uclouvain/openjpeg`、不 fork**（用户明确要求的例外：库本体无本地改动，fork 只增加同步成本）。CMake 选项 `IMAGELOADER_WITH_OPENJPEG` 默认 ON，子模块缺失只告警（`Jpeg2000SoftwareDecoderAvailable()` 返 false，后端不注册，`DecodeTile` 回到明确 `UNSUPPORTED`）。
+- **为什么是它**：Part 1 参考实现、C API、`opj_get_decoded_tile` + `opj_set_decoded_resolution_factor` 正好对应本仓库“单 tile + DWT 层级”的块语义；HTJ2K（Part 15）另用 OpenJPH，OpenJPEG 后端不声称 `IVP_LOAD_CODEC_HTJ2K`。
+- **单 tile 语义（踩过的坑）**：`opj_decode` 面向整幅图——它会按 `SIZ` 建出完整 grid 并把没数据的 tile 留空，返回的 `image` 尺寸恒为整幅（实测 256×192 的码流取一个 64×64 tile 得到 256×192），对“块 = 一个 tile”的契约是错的。改用 `opj_get_decoded_tile(codec, stream, image, tile_index)`，它按 `Isot` 定位 tile 并把 `image` 的引用网格与各分量 `w/h` 收缩到该 tile（含 `factor` 折算）。因此 `DecodeBlockRequest` 新增两个 wavelet 专用字段：`resolution_reduction`（= 层索引 r，`2^r`）与 `tile_index`（容器全局 `Isot`），由 `format_jpeg2000` 在 `DecodeTile` 里填。
+- **喂给后端的字节**：不把整条码流交给解码器，而是“原主头（`codestream_offset` 到第一个 `SOT`）+ 该 tile 的全部 tile-part + `EOC`”拼成一条迷你码流（`TileSpan` 已保证同一 tile 的 tile-part 连续）。这样每块只读自己的字节区间，`source_bytes` 随层变粗而下降（`j2k_still.jp2` 的 level 3 明显小于 level 0），大图不会因逐块解码反复读主头之外的数据。
+- **输出规整**：分量数 1/2/3/4 分别按灰度、灰度+alpha、RGB、RGBA 解释，>4 或 `prec` 为 0/>16 明确拒收；MCT/ICT/RCT 由 OpenJPEG 在 `opj_get_decoded_tile` 内反变换，颜色分量出来就是 RGB；子采样分量（4:2:0/4:2:2 的色度或 alpha）按比例最近邻上采样到参考分量网格（`MapIndex`）；有符号分量加回 DC 偏移后按位深归一化到 16 位（`ComponentToSixteen`），再经 `WriteRgba16` 写成请求的 `RGBA8`/`RGBA16`。
+- **内存流**：`opj_stream` 走内存回调（`StreamRead`/`StreamSkip(OPJ_OFF_T)`/`StreamSeek`），不落盘、不共享文件句柄；`opj_stream_set_user_data_length` 给出真实长度，越界读取由 OpenJPEG 自己判失败。codec/stream/image 全部 RAII 释放，错误文本带 tile 索引。
+- **构建集成（踩过的坑）**：直接 `add_subdirectory` 会让 OpenJPEG 的 `check_include_file` 在本机卡在 try_compile 的链接阶段（`link.exe` 长时间烧 CPU）。解决方式是临时 `set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)`（探测只编译不链接），前后成对设置并恢复；`BUILD_CODEC/JPIP/JPWL/ARCHIVE/THIRDPARTY/DOC/TESTING` 与 `BUILD_SHARED_LIBS` 用 cache 变量 FORCE（避免被 `option()` 清掉、也避免 CMP0077 的 dev warning）；OpenJPEG 2.5 的 include 是目录级而非 target `PUBLIC`，需显式加 `third_party/openjpeg/src/lib/openjp2` 与 `build/openjpeg/src/lib/openjp2`；定义 `OPJ_STATIC`、链接 `openjp2`，MSVC 下对该目标加 `/w`（第三方源码告警不修）。**本机 `git clone` 走 HTTPS 拉这个包会卡在 objects 传输 0 字节，SSH 443 可用**，与 `origin` 同通道。
+- **验证**：`tests/jpeg2000_test.cpp` 新增 `TestDecode16Bit`（`j2k_rgb16.jp2` 的 12 个 32×32 tile 拼成 128×96，与 ffmpeg `-pix_fmt rgb48be` 的 `tests/data/j2k_rgb16_rgb48.raw` 逐通道比对，容差 max ≤ 2）与 `TestDecodeLevels`（level 0 尺寸与重复解码一致、level 3 tile 在 8×8 上解码且读入字节少于 level 0、最粗层每 tile 收缩到 1×1 仍可解）。CPU-only 构建 `ctest` 5/5。
 
 ## 8. 视口渲染管线
 
@@ -591,8 +602,9 @@ enum
 - `PROBE`/`OPEN` 只读 marker 头：每个 tile-part 只读 12 字节 SOT，码流多大都是 O(tile-part 数)，从不触碰 packet 数据与像素。
 - DWT 分辨率层直接映射成契约层：第 r 层的尺寸是参考网格按 `2^r` 上取整后的差，tile 尺寸同比缩小（钳到层尺寸），tile 数不变，`footprint = 2^r`，层标志置 `IVP_LOAD_LEVEL_RESOLUTION_LEVELS`，`SourceFlags` 置 `NATIVE_PYRAMID | PREVIEW_AVAILABLE`（最低几层就是可用的低分辨率图）。单一 tile 的码流额外置 `SINGLE_BLOCK | NO_RANDOM_ACCESS`。
 - 常量上限：分量 ≤ 4、分辨率层 ≤ 33、tile 总数 ≤ 2^20、tile-part ≤ 65536、单 tile-part ≤ 256 MiB、边长 ≤ 2^30、box 与 marker 段各有条数上限；所有偏移在 `ReadVector`/`ReadAt` 前先做文件边界校验。
-- 当前**不解像素**：`DecodeTile` 在无 J2K 后端时返回 `UNSUPPORTED`（错误文本说明本构建未编译 J2K 解码器），因此 `READ_TILE`/`READ_VIEW` 会经会话层映射成明确诊断，不返回假数据。像素路径、`decode area` + resolution factor、MCT/色彩与 TIFF 内嵌 J2K 是后续步骤。
-- 测试：`tests/jpeg2000_test.cpp` 用 ffmpeg 生成的三份夹具（`j2k_still.jp2` 256×192/tile 64/8bit 4:2:0 子采样、`j2k_raw.j2k` 裸码流、`j2k_rgb16.jp2` 128×96/tile 32/16bit 4:4:4）钉住几何、7 个分辨率层、tile-part 覆盖整条码流、换算后的层表，并覆盖 7 类畸形输入（`Csiz = 0`、tile 尺寸 0、超大边长、`Isot` 越界、`Psot` 越界、缺 `jp2c`、非 J2K 数据）。
+- 当前**已解像素（第二步：OpenJPEG 单 tile 解码）**：`src/decode/decoder_openjpeg.*` 以 `Kind()=CPU` 注册，`format_jpeg2000` 的 `DecodeTile` 拼出“主头 + 该 tile 的 tile-part + `EOC`”的迷你码流，交给 `opj_get_decoded_tile`（不是 `opj_decode`，后者按整幅 grid 返回）并按层设 `opj_set_decoded_resolution_factor`；分量 1/2/3/4 映射灰度/灰度+alpha/RGB/RGBA，MCT 由 OpenJPEG 反变换，子采样按比例最近邻上采样，位深归一化到 16 位后写 `RGBA8`/`RGBA16`。细节与构建踩坑见 §7.3.3。仍未做：`opj_set_decode_area` 的视口级裁剪（当前粒度是 tile + 层）、`colr`/ICC 与 sYCC 色彩处理、`cdef`/`pclr`/`cmap`、HTJ2K（`decoder_openjph`）、TIFF 内嵌 J2K。
+- 无 J2K 后端时（子模块缺失或 `IMAGELOADER_WITH_OPENJPEG=OFF`）`DecodeTile` 仍返回 `UNSUPPORTED`（错误文本说明本构建未编译 J2K 解码器），`READ_TILE`/`READ_VIEW` 经会话层映射成明确诊断，不返回假数据。
+- 测试：`tests/jpeg2000_test.cpp` 用 ffmpeg 生成的三份夹具（`j2k_still.jp2` 256×192/tile 64/8bit 4:2:0 子采样、`j2k_raw.j2k` 裸码流、`j2k_rgb16.jp2` 128×96/tile 32/16bit 4:4:4）钉住几何、7 个分辨率层、tile-part 覆盖整条码流、换算后的层表、单 tile 像素解码（16 位夹具与 ffmpeg `rgb48be` 参考逐通道比对，容差 max ≤ 2；level 0/3/6 的 tile 尺寸、重复解码一致、粗层读入字节更少），并覆盖 7 类畸形输入（`Csiz = 0`、tile 尺寸 0、超大边长、`Isot` 越界、`Psot` 越界、缺 `jp2c`、非 J2K 数据）。
 
 ### 13.4 JPEG XL 解码方案
 
@@ -679,7 +691,7 @@ enum
 | 未压缩 | 直接上传/GPU 上传 | 直接视图 | v0.1；无需熵解码 |
 | JPEG baseline | D3D11/D3D12 Video；可选 NVJPEG/NVDEC | libjpeg-turbo | v0.2 主硬件路径；受 surface 上限约束 |
 | JPEG progressive | 不支持（硬件仅 baseline） | libjpeg-turbo | v0.2 回退 CPU |
-| JPEG 2000 | 无通用 Windows 固定功能 | OpenJPEG | v0.3 CPU；后续评估 GPU Compute |
+| JPEG 2000 | 无通用 Windows 固定功能 | OpenJPEG（已接，§7.3.3） | v0.3 CPU；后续评估 GPU Compute |
 | HTJ2K | 无通用 Windows 固定功能 | OpenJPH | v0.3 CPU；后续评估 GPU Compute |
 | Deflate/zlib | 无通用硬件 | libdeflate/zlib | v0.2 CPU |
 | LZW/PackBits | 无通用硬件 | libtiff | v0.2 CPU |
@@ -781,10 +793,11 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 | 入口与分发 | `src/loader_plugin_entry.cpp`、`src/loader_session.h/.cpp`、`src/loader_contract_names.h/.cpp` | 唯一导出符号、`IVP_CAP_VENDOR` 握手、七个 vendor op、句柄表、`cancel` 记录、error_text |
 | 数据源 | `src/file_reader.*`、`src/source.*` | 有界 `ReadAt`、容器识别、按句柄共享 `Source`、CPU 瓦片缓存与统计 |
 | TIFF | `src/format_tiff.*`、`src/decode/decoder_tiff_codecs.cpp` | classic/BigTIFF、IFD/SubIFD、tiled/stripped、none/PackBits/LZW/Deflate（zlib 可选）、Predictor 2、Planar 1/2、调色板、8/16 位、JPEG tile + `JPEGTables`；只做块定位与 predictor/planar 交织，熵解码走后端接缝 |
-| 解码后端 | `src/decode/decoder_backend.h`、`src/decode/backend_select.*`、`src/decode/decoder_cpu.*`、`src/decode/decoder_hevc_cpu.*`、`src/decode/decoder_d3d11.*` | `IDecodeBackend`（`DecodeBytes` / `DecodePixels` 两条能力轴）、`BackendSet` 注册与首选排序、逐候选尝试与回退计数、`CanDecodePixels`/`HasAcceleratedCodec`；当前注册 CPU（字节流 + JPEG）、D3D11（实验开关下才声称 HEVC）、libde265 HEVC 软解。INFO 的 `backend_active` 取自 `LastBackend()`、`hardware_fallbacks` 取自 `Fallbacks()`、`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导 |
+| 解码后端 | `src/decode/decoder_backend.h`、`src/decode/backend_select.*`、`src/decode/decoder_cpu.*`、`src/decode/decoder_hevc_cpu.*`、`src/decode/decoder_d3d11.*` | `IDecodeBackend`（`DecodeBytes` / `DecodePixels` 两条能力轴）、`BackendSet` 注册与首选排序、逐候选尝试与回退计数、`CanDecodePixels`/`HasAcceleratedCodec`；当前注册 CPU（字节流 + JPEG）、D3D11（实验开关下才声称 HEVC）、libde265 HEVC 软解、dav1d AV1 软解、OpenJPEG JPEG 2000 软解。INFO 的 `backend_active` 取自 `LastBackend()`、`hardware_fallbacks` 取自 `Fallbacks()`、`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导 |
 | 单块格式 | `src/format_single.cpp`、`src/decode/decoder_stb.cpp` | JPEG/PNG 头解析（PNG `tRNS` 报 alpha），像素解码延迟到 `READ_TILE`/`READ_VIEW` |
 | 裸 HEVC | `src/parser/hevc_headers.*`、`src/parser/hevc_parser.*`、`src/format_hevc.cpp`、`src/decode/decoder_hevc_cpu.*` | `.265/.hevc` Annex B 单图：`PROBE`/`OPEN` 在有界前缀里读 SPS（`hevc_headers` 不依赖 DXVA，始终编译；`hevc_parser` 仍只随 D3D11 构建），解码走 `BackendSet::DecodePixels(HEVC)`，无随机访问与整块预算约束同单块格式 |
-| JPEG 2000 头与索引 | `src/format_jpeg2000.*` | JP2 box / 裸 codestream 识别、`SIZ`/`COD` 解析、SOT tile-part 索引；DWT 分辨率层映射为契约层（尺寸与 tile 同比减半，`footprint = 2^r`），`PROBE`/`OPEN` 只读 marker 头。像素路径待 `decoder_openjpeg`/`decoder_openjph` 接入，当前 `DecodeTile` 明确 `UNSUPPORTED`（见 §13.3 落地状态） |
+| JPEG 2000 头与索引 | `src/format_jpeg2000.*` | JP2 box / 裸 codestream 识别、`SIZ`/`COD` 解析、SOT tile-part 索引；DWT 分辨率层映射为契约层（尺寸与 tile 同比减半，`footprint = 2^r`），`PROBE`/`OPEN` 只读 marker 头。像素路径已接 OpenJPEG（见下一行），无后端时 `DecodeTile` 明确 `UNSUPPORTED`（见 §13.3 落地状态） |
+| JPEG 2000 像素 | `src/decode/decoder_openjpeg.*` | OpenJPEG 后端（`Kind=CPU`，只声称 `IVP_LOAD_CODEC_JPEG2000`）：适配器拼“主头 + 该 tile 的 tile-part + `EOC`”迷你码流，`opj_get_decoded_tile` 按 `tile_index` 取单 tile、`opj_set_decoded_resolution_factor` 按层降分辨率；`DecodeBlockRequest` 为此新增 `resolution_reduction`/`tile_index` 两个 wavelet 专用字段；分量 1/2/3/4、位深 ≤16、子采样上采样与 `RGBA8`/`RGBA16` 输出见 §7.3.3 |
 | 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据；相邻层混合（`LOD_BLEND`，按 `log2(footprint)` 加权、预乘 alpha 混合）；采样直接写宿主输出缓冲（按宿主 stride，行尾 padding 不动） |
 | 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
 | 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（P1-9）；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码；`view_id` 代次（单调递增）落地：过期视口丢块并报 `PARTIAL`，排队中的预取随新代次提前结束 |
@@ -821,7 +834,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 
 | 编号 | 差距 | 落点 |
 | --- | --- | --- |
-| P2-1 ◐ | JPEG 2000/HTJ2K 缺位：`source.cpp` 原先直接返回不支持 | 已完成第一步（容器与分级探测）：`src/format_jpeg2000.*` 解析 JP2 box / 裸 codestream、`SIZ`/`COD` 与 SOT tile-part 索引，DWT 分辨率层映射成契约层（`RESOLUTION_LEVELS` + `footprint = 2^r`），`PROBE`/`OPEN` 不解像素，`tests/jpeg2000_test.cpp` 覆盖三份夹具与 7 类畸形输入。剩余：`decoder_openjpeg.*`（`DecodeBytes`/`DecodePixels`，按 decode area + `2^n` resolution factor）、`decoder_openjph.*`、MCT/色彩/MCT 与 alpha、TIFF 内嵌 J2K（`format_tiff` 33003/33005）。契约无需再改：`sdk-v1.4.0` 已给出 `IVP_LOAD_CONTAINER_JPEG2000 = 4`、`IVP_LOAD_CODEC_JPEG2000 = 11`、`HTJ2K = 12`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS = 0x4`、`IVP_LOAD_LEVEL_PREVIEW_AVAILABLE = 0x20`（旧文本称「4 空缺 / 11、12 空缺」已过时） |
+| P2-1 ◐ | JPEG 2000/HTJ2K 缺位：`source.cpp` 原先直接返回不支持 | 已完成第一步（容器与分级探测）：`src/format_jpeg2000.*` 解析 JP2 box / 裸 codestream、`SIZ`/`COD` 与 SOT tile-part 索引，DWT 分辨率层映射成契约层（`RESOLUTION_LEVELS` + `footprint = 2^r`），`PROBE`/`OPEN` 不解像素。已完成第二步（OpenJPEG 像素）：`third_party/openjpeg`（v2.5.3 子模块）+ `src/decode/decoder_openjpeg.*` 以 CPU 后端注册，适配器拼“主头 + 该 tile 的 tile-part + `EOC`”迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 按整幅 grid 返回，不可用于单 tile），按层设 `opj_set_decoded_resolution_factor`；`DecodeBlockRequest` 为此加 `resolution_reduction`/`tile_index`；16 位夹具与 ffmpeg `rgb48be` 逐通道比对（max ≤ 2）、level 0/3/6 尺寸与重复一致性已进 `ctest`（5/5）。剩余：`opj_set_decode_area` 视口级裁剪、`colr`/ICC 与 sYCC、`cdef`/`pclr`、`decoder_openjph.*`（HTJ2K）、TIFF 内嵌 J2K（`format_tiff` 33003/33005）。契约无需再改：`sdk-v1.4.0` 已给出 `IVP_LOAD_CONTAINER_JPEG2000 = 4`、`IVP_LOAD_CODEC_JPEG2000 = 11`、`HTJ2K = 12`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS = 0x4`、`IVP_LOAD_LEVEL_PREVIEW_AVAILABLE = 0x20`（旧文本称「4 空缺 / 11、12 空缺」已过时） |
 | P2-2 | SVS/OME-TIFF/DICOM WSI 的层语义与内嵌 J2K | `format_tiff.cpp` 层排序、SVS 标签；`format_dicom.*` |
 | P2-3 | stripped TIFF 无自建内存金字塔 | `format_tiff.cpp` 行带解码 + 降采样层 |
 | P2-4 ◐ | JPEG XL/AVIF/HEIF/WebP 与 `NEEDS_PRETILE` 路径 | AVIF/HEIF 与 dav1d 已完成（P1-8）；剩余 `format_jpegxl.*`、`decoder_libjxl.cpp`、WebP 与 `thmb` 预览 |

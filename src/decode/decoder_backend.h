@@ -42,6 +42,14 @@ namespace imageloader
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t target_format = IVP_FORMAT_UNKNOWN;
+        // Wavelet codecs only: log2 of the DWT resolution reduction, i.e. decode
+        // the block at 1/2^N of its full resolution. The adapter derives it from
+        // the level index, so a zoomed-out viewport never decodes full-res data.
+        uint32_t resolution_reduction = 0;
+        // Wavelet codecs only: which tile of the codestream this block is. Tile
+        // decoders need it because the codestream keeps a single tile grid while
+        // the block itself is one tile.
+        uint32_t tile_index = 0;
         // Byte-stream codecs: the adapter checks the expansion against these.
         size_t expected_limit = 0;
         size_t min_expected = 0;
