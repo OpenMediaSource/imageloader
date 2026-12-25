@@ -70,9 +70,9 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 
 Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底。D3D11 硬件后端已落地设备与接缝（`gpu_context.*` / `decoder_d3d11.*`，构建开关 `IMAGELOADER_WITH_D3D11`，默认关）：它建自己的无界面 D3D11 设备、按驱动的真实 profile 判定每个块能否硬件解码，设备不可用或驱动不支持时整条路径退回 CPU 且不误报能力——但实测 D3D11/D3D12/DXVA 都没有 JPEG decoder profile，所以 **JPEG 目前恒走 CPU**。
 
-HEVC 的位流解析与解码管线（`bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 的 D3D11 硬件路径同样暂不声称：本机没有支持 AV1 的适配器，`av1_parser` 没写；但 AV1 的软件解码已由 dav1d 提供，见下。细节见 `docs/design.md` §7.2.2。
+HEVC 的位流解析与解码管线（`src/parser/` 下的 `bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 的 D3D11 硬件路径同样暂不声称：本机没有支持 AV1 的适配器，`av1_parser` 没写；但 AV1 的软件解码已由 dav1d 提供，见下。细节见 `docs/design.md` §7.2.2。
 
-HEVC 的可解码性不依赖硬件：软件后端 `src/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。裸 `.265/.hevc`（Annex B）单图已接入：`PROBE`/`OPEN` 在有界头里读 SPS（不整文件读取、不解像素），整块解码经后端接缝。AV1 的 CPU 后端 `src/decoder_dav1d.*` 消费静态 dav1d（子模块 `third_party/dav1d`，钉 `1.5.5`，构建选项 `IMAGELOADER_WITH_DAV1D` 默认 ON，库由 `scripts/build_dav1d.cmd` 构建到 `build-dav1d/prefix` 或用 `-DDAV1D_ROOT=...` 指定）。HEIF/AVIF 容器已接入：`PROBE`/`OPEN` 只解析 ISOBMFF 头、item 表与 grid/alpha 关系，不解像素；grid 每个 cell 按 level tile 映射，非 grid 整帧受预算约束；`auxl` alpha 与主图合并；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图与非 alpha 辅助项明确返回不支持，`thmb` 仅解析不用于降级。AVIF/HEIF 测试为 `imageloader_isobmff_test`，见 §7.3.1、§7.3.2 与 §13.5。
+HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。裸 `.265/.hevc`（Annex B）单图已接入：`PROBE`/`OPEN` 在有界头里读 SPS（不整文件读取、不解像素），整块解码经后端接缝。AV1 的 CPU 后端 `src/decode/decoder_dav1d.*` 消费静态 dav1d（子模块 `third_party/dav1d`，钉 `1.5.5`，构建选项 `IMAGELOADER_WITH_DAV1D` 默认 ON，库由 `scripts/build_dav1d.cmd` 构建到 `build-dav1d/prefix` 或用 `-DDAV1D_ROOT=...` 指定）。HEIF/AVIF 容器已接入：`PROBE`/`OPEN` 只解析 ISOBMFF 头、item 表与 grid/alpha 关系，不解像素；grid 每个 cell 按 level tile 映射，非 grid 整帧受预算约束；`auxl` alpha 与主图合并；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图与非 alpha 辅助项明确返回不支持，`thmb` 仅解析不用于降级。AVIF/HEIF 测试为 `imageloader_isobmff_test`，见 §7.3.1、§7.3.2 与 §13.5。
 
 | 格式/codec | 解码路径 | 随机访问与大图策略 | 阶段 |
 | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `imageloader_plugin`（Windows `imageloader_plugin.dll` / Linux `libimageloader_plugin.so`）按 SDK 契约导出唯一符号 `ivPluginGetApiV1`，握手里置 `IVP_CAP_VENDOR`，`IVP_PLUGIN_ABI_VERSION` 保持 1。
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录和瓦片缓存。
 - TIFF/BigTIFF 支持 tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、水平预测器、Planar 1/2、调色板与 JPEG-compressed tile（含 `JPEGTables`）；JPEG/PNG 单块 `PROBE`/`OPEN` 只解析头部（PNG `tRNS` 正确报告 alpha），解码延迟到 `READ_TILE`/`READ_VIEW`。
-- 裸 HEVC（`.265/.hevc`，Annex B）单图：`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS、报告单块/无随机访问，`READ_TILE`/`READ_VIEW` 整块经 `BackendSet::DecodePixels(HEVC)` 解码；SPS/PPS 解析在无 DXVA 依赖的 `hevc_headers.*`（始终编译），`hevc_parser.*` 仅随 D3D11 构建；畸形 SPS 拒绝，无切片前缀可探测/打开但解码报错。
+- 裸 HEVC（`.265/.hevc`，Annex B）单图：`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS、报告单块/无随机访问，`READ_TILE`/`READ_VIEW` 整块经 `BackendSet::DecodePixels(HEVC)` 解码；SPS/PPS 解析在无 DXVA 依赖的 `src/parser/hevc_headers.*`（始终编译），`src/parser/hevc_parser.*` 仅随 D3D11 构建；畸形 SPS 拒绝，无切片前缀可探测/打开但解码报错。
 - AVIF/HEIF：`format_isobmff.*` 解析 `ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`，支持 grid 与非 grid 静图、`hvcC`/`av1C`、`auxl` alpha 合并；AV1 走 dav1d CPU 后端，HEVC 走 libde265 CPU 后端；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图和非 alpha 辅助项明确返回不支持；所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
@@ -114,7 +114,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - 每个会话持有一个工作池（`clamp(hw-1,1,8)` 个线程）：`READ_VIEW` 的缺块并行解码，主线程按瓦片坐标聚合；采样阶段再按目标行带（互不重叠，每带只写自己那段输出）投回同一个池，输出与线程数无关；同一瓦片被重复请求时可能被解两次，结果一致。
 - CPU 缓存预算可由宿主下发：`OPEN` 带 `IvpLoadOpenRequest` 或运行期 `SET_BUDGET`，低于 32 MiB 抬到下限，`INFO` 回真实值与峰值；预取队列按 `预算/4` 派生（下限 8 MiB），缩预算时立即按 LRU 淘汰，未下发时仍是默认 512 MiB。
 - `READ_VIEW` 的 `view_id` 按宿主手势代次比较（单调，0 视为未指定）：新代次一到，旧请求丢块并带 `PARTIAL` 返回，排队中的 `PREFETCH` 也随之提前结束。
-- 解码收在 `IDecodeBackend` 接缝后（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：适配器只定位压缩块，后端解字节流（none/PackBits/LZW/Deflate）或直接出像素（JPEG + `JPEGTables`）；`BackendSet` 按会话首选后端排序、逐候选尝试，非 CPU 后端失败计 `hardware_fallbacks` 后继续下探，CPU 失败才是真错误。
+- 解码收在 `IDecodeBackend` 接缝后（`src/decode/` 下的 `decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：适配器只定位压缩块，后端解字节流（none/PackBits/LZW/Deflate）或直接出像素（JPEG + `JPEGTables`）；`BackendSet` 按会话首选后端排序、逐候选尝试，非 CPU 后端失败计 `hardware_fallbacks` 后继续下探，CPU 失败才是真错误。
 - 视口输出直写宿主缓冲：`RenderView` 按宿主 stride 采样落笔（`IVP_LOAD_CAP_SHARED_OUTPUT` 已置位，shared arena 无需二次拷贝），行尾 padding 不写，被新代次取代时未采样行清零并报 `PARTIAL`。
 - `INFO` 如实描述后端：`backend_active` 是最近一次成功解码实际用的后端，`hardware_fallbacks` 只统计“非 CPU 后端尝试后失败”，`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导——当前是 CPU-only 构建，故该位为 0。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
@@ -188,18 +188,25 @@ src/                          插件入口、容器探测、解码与视口管�
   format_single.h/.cpp        JPEG/PNG 单块容器适配
   format_hevc.h/.cpp          裸 HEVC（Annex B）单块容器适配
   format_isobmff.h/.cpp       AVIF/HEIF ISOBMFF、grid 与 alpha item 解析
-  hevc_headers.h/.cpp         无 DXVA 依赖的 SPS/PPS 解析（始终编译）
-  hevc_parser.h/.cpp          HEVC 访问单元与 DXVA 参数填充（仅 D3D11 构建）
-  decoder_backend.h           解码后端接口
-  decoder_tiff_codecs.cpp     PackBits/LZW/Deflate 与块解码
-  decoder_stb.cpp             JPEG/PNG 字节解码
-  decoder_hevc_cpu.h/.cpp     libde265 HEVC 软件解码后端
-  decoder_dav1d.h/.cpp        dav1d AV1 软件解码后端
+  gpu_context.h/.cpp          D3D11 无界面设备与 GPU 字节计账（仅 D3D11 构建）
   file_reader.h/.cpp          有界文件读取
   image_types.h               层与瓦片内部类型
   pixel_format.h/.cpp         像素格式转换与写入
   tile_cache.h/.cpp           内存瓦片 LRU 缓存
   view_renderer.h/.cpp        选层、采样、旋转/翻转与视口输出
+src/decode/                   解码后端注册与各后端（CPU / libde265 / dav1d / D3D11）
+  decoder_backend.h           解码后端接口
+  backend_select.h/.cpp       后端注册、首选排序、逐候选尝试与回退计数
+  decoder_cpu.h/.cpp          CPU 后端：none/PackBits/LZW/Deflate 与 JPEG
+  decoder_tiff_codecs.cpp     PackBits/LZW/Deflate 与块解码
+  decoder_stb.cpp             JPEG/PNG 字节解码
+  decoder_hevc_cpu.h/.cpp     libde265 HEVC 软件解码后端
+  decoder_dav1d.h/.cpp        dav1d AV1 软件解码后端
+  decoder_d3d11.h/.cpp        D3D11 硬件后端（默认不声称能力）
+src/parser/                   HEVC 位流解析（与解码后端分开）
+  bit_reader.h/.cpp           MSB-first 位读取与 NAL 切分
+  hevc_headers.h/.cpp         无 DXVA 依赖的 SPS/PPS 解析（始终编译）
+  hevc_parser.h/.cpp          HEVC 访问单元与 DXVA 参数填充（仅 D3D11 构建）
 tests/contract_test.cpp       契约编号与版本一致性校验（headless）
 tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG/HEVC 与 READ_VIEW 测试
 tests/hevc_test.cpp           HEVC 软解与 ffmpeg 重建基准比对

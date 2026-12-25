@@ -81,21 +81,32 @@ endif()
 file(GLOB IMAGELOADER_SRC CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c
+    # Decoder backends live under src/decode, the bitstream parsers they read
+    # frames with under src/parser; the glob has to name each subdirectory.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/*.c
 )
 list(REMOVE_ITEM IMAGELOADER_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/loader_plugin_entry.cpp)
 if(NOT IMAGELOADER_WITH_D3D11)
     list(REMOVE_ITEM IMAGELOADER_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_context.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/decoder_d3d11.cpp
-        # The HEVC bitstream parser names DXVA structures from dxva.h, so it is
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d11.cpp
+        # The HEVC access-unit parser names DXVA structures from dxva.h, so it is
         # part of the hardware backend rather than of the always-built core.
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/hevc_parser.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/hevc_parser.cpp)
 endif()
 
 add_library(imageloader_core STATIC ${IMAGELOADER_SRC})
 target_include_directories(imageloader_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    # Both subdirectory roots stay on the include path so call sites keep the
+    # flat "decoder_backend.h" / "hevc_headers.h" spelling regardless of which
+    # side of the split they live on.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/decode
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parser
 )
 target_include_directories(imageloader_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
