@@ -1,0 +1,4 @@
+# Fixtures are byte-exact artifacts: the HEVC stream and the planar reference are
+# compared sample by sample, so a CRLF checkout would change their size and break
+# the decode comparison on a fresh clone.
+tests/data/** -text

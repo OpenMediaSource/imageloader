@@ -134,6 +134,52 @@ else()
     message(WARNING "third_party/stb/stb_image.h is missing: JPEG/PNG standalone support will be disabled")
 endif()
 
+# HEVC needs a decoder that exists everywhere, because the hardware route cannot
+# (design §7.2.2: the only machine available accepts every submission and returns
+# a blank surface). libde265 is the heap-only LGPL-3.0 decoder from §7.3, pinned as
+# a submodule; the encoder and the command line tools stay unbuilt so the plugin
+# ships a decoder and nothing else.
+set(IMAGELOADER_LIBDE265_DIR "${IMAGELOADER_THIRD_PARTY}/libde265")
+option(IMAGELOADER_WITH_LIBDE265 "Build the libde265 HEVC software decoder" ON)
+if(IMAGELOADER_WITH_LIBDE265 AND EXISTS "${IMAGELOADER_LIBDE265_DIR}/libde265/de265.h")
+    set(ENABLE_SDL OFF CACHE BOOL "libde265: SDL based tools" FORCE)
+    set(ENABLE_DECODER OFF CACHE BOOL "libde265: dec265 tool" FORCE)
+    set(ENABLE_ENCODER OFF CACHE BOOL "libde265: enc265 tool" FORCE)
+    set(ENABLE_SHERLOCK265 OFF CACHE BOOL "libde265: sherlock265 tool" FORCE)
+    set(ENABLE_INTERNAL_DEVELOPMENT_TOOLS OFF CACHE BOOL "libde265: dev tools" FORCE)
+    set(WITH_FUZZERS OFF CACHE BOOL "libde265: fuzzers" FORCE)
+    # libde265 defaults to a shared library; the plugin is the only thing that
+    # should be shared. Scoped so a host build's own BUILD_SHARED_LIBS survives.
+    set(_imageloader_saved_build_shared "${BUILD_SHARED_LIBS}")
+    set(BUILD_SHARED_LIBS OFF)
+    add_subdirectory("${IMAGELOADER_LIBDE265_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/libde265" EXCLUDE_FROM_ALL)
+    set(BUILD_SHARED_LIBS "${_imageloader_saved_build_shared}")
+    unset(_imageloader_saved_build_shared)
+
+    target_compile_definitions(imageloader_core PRIVATE
+        IMAGELOADER_HAVE_LIBDE265=1
+        # de265.h decorates its API with dllimport unless this is defined, which
+        # would not link against the static library we just built.
+        LIBDE265_STATIC_BUILD=1)
+    # The header includes <libde265/de265-version.h>, which configure_file writes
+    # into libde265's own binary directory, so both roots have to be visible.
+    target_include_directories(imageloader_core PRIVATE
+        "${IMAGELOADER_LIBDE265_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/libde265")
+    target_link_libraries(imageloader_core PRIVATE de265)
+    if(MSVC)
+        # Third-party sources stay unmodified, so their conversion warnings are
+        # silenced at the target instead of being "fixed" in the submodule.
+        target_compile_options(de265 PRIVATE /w)
+    endif()
+    set(IMAGELOADER_HAVE_LIBDE265_BUILT ON)
+    message(STATUS "imageloader: libde265 HEVC software decoder enabled")
+elseif(IMAGELOADER_WITH_LIBDE265)
+    message(WARNING
+        "third_party/libde265 is missing (git submodule update --init); HEVC software decode disabled")
+endif()
+
 find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
     target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_ZLIB=1)
@@ -177,6 +223,19 @@ if(IMAGELOADER_BUILD_TESTS)
         target_compile_definitions(imageloader_decode_test PRIVATE IMAGELOADER_HAVE_ZLIB=1)
     endif()
     add_test(NAME imageloader_decode_test COMMAND imageloader_decode_test)
+
+    # Only meaningful when a software HEVC decoder was built in; without one the
+    # fixture cannot decode and the test would only measure the missing backend.
+    if(IMAGELOADER_HAVE_LIBDE265_BUILT)
+        add_executable(imageloader_hevc_test tests/hevc_test.cpp)
+        target_include_directories(imageloader_hevc_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_link_libraries(imageloader_hevc_test PRIVATE imageloader_core ImagePluginSdk)
+        target_compile_definitions(imageloader_hevc_test PRIVATE
+            IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME imageloader_hevc_test COMMAND imageloader_hevc_test)
+    endif()
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

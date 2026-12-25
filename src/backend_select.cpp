@@ -3,6 +3,7 @@
 #include <string>
 
 #include "decoder_cpu.h"
+#include "decoder_hevc_cpu.h"
 #ifdef IMAGELOADER_HAS_D3D11
 #include "decoder_d3d11.h"
 #endif
@@ -27,6 +28,12 @@ namespace imageloader
         // itself unavailable and the set behaves as if it were not there.
         Add(CreateD3d11Backend());
 #endif
+        // Registered last, so hardware gets its attempt first and this is the
+        // fallback that keeps HEVC working when the driver declines or is not
+        // there at all. It reports Kind() == CPU: a failure here is a bad block,
+        // not a hardware fallback (§7.1).
+        if (HevcSoftwareDecoderAvailable())
+            Add(CreateHevcCpuBackend());
     }
 
     void BackendSet::Add(std::shared_ptr<IDecodeBackend> backend)

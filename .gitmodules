@@ -1,3 +1,6 @@
 [submodule "third_party/image-plugin-sdk"]
 	path = third_party/image-plugin-sdk
 	url = https://github.com/OpenMediaSource/image-plugin-sdk.git
+[submodule "third_party/libde265"]
+	path = third_party/libde265
+	url = https://github.com/OpenMediaSource/libde265.git
