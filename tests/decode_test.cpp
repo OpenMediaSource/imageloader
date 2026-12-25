@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "decoder_hevc_cpu.h"
 #include "imageloader/loader_contract.h"
 #include "loader_session.h"
 #include "pixel_format.h"
@@ -1078,7 +1079,8 @@ namespace
     };
 
     bool DoProbe(imageloader::Session& session, const std::string& path,
-        const std::vector<uint8_t>& file, ProbeResult& result)
+        const std::vector<uint8_t>& file, ProbeResult& result,
+        bool quiet = false)
     {
         {
             std::ofstream f(path, std::ios::binary);
@@ -1110,7 +1112,8 @@ namespace
         IvpStatus st = session.Dispatch(req, resp);
         if (st != IVP_STATUS_OK || resp.status != IVP_STATUS_OK)
         {
-            std::printf("probe failed: %s\n", resp.error_text);
+            if (!quiet)
+                std::printf("probe failed: %s\n", resp.error_text);
             return false;
         }
         std::memcpy(&result.desc, out.data(), sizeof(result.desc));
@@ -1173,7 +1176,8 @@ namespace
 
     IvpStatus ReadTileGeneric(imageloader::Session& session, uint32_t handle,
         uint32_t level, uint32_t tx, uint32_t ty, uint32_t format,
-        std::vector<uint8_t>& pixels, IvpBufferDesc& desc, std::string& error)
+        std::vector<uint8_t>& pixels, IvpBufferDesc& desc, std::string& error,
+        size_t min_bytes = 4096)
     {
         IvpLoadTileRequest tr{};
         tr.struct_size = sizeof(tr);
@@ -1185,7 +1189,7 @@ namespace
         IvpBuffer b[1] = {};
         b[0].desc.struct_size = sizeof(IvpBufferDesc);
         b[0].desc.role = IVP_ROLE_OUTPUT;
-        pixels.assign(4096, 0);
+        pixels.assign(min_bytes, 0);
         b[0].desc.size = pixels.size();
         b[0].data = pixels.data();
         IvpConfigBlob cfg{};
@@ -3306,6 +3310,247 @@ int main()
                 "OPEN rejects unknown request flags");
         }
         std::filesystem::remove(budget_path);
+    }
+
+    // Bare HEVC elementary streams: the always-built SPS reader covers
+    // PROBE/OPEN and the pixel backend decodes the whole still.
+    {
+        auto read_fixture = [](const char* name) -> std::vector<uint8_t> {
+            std::filesystem::path fixture(IMAGELOADER_TEST_DATA_DIR);
+            fixture /= name;
+            std::ifstream f(fixture, std::ios::binary);
+            if (!f)
+                return {};
+            return std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
+                std::istreambuf_iterator<char>());
+        };
+        const std::vector<uint8_t> stream = read_fixture("hevc_still.265");
+        const std::vector<uint8_t> yuv = read_fixture("hevc_still_yuv420.raw");
+        Check(!stream.empty(), "HEVC fixture is missing");
+        Check(yuv.size() == 128u * 72u * 3u / 2u,
+            "HEVC reference has the wrong size");
+        const std::string hevc_path = (std::filesystem::temp_directory_path() /
+            "imageloader_decode_hevc.265").string();
+        if (!stream.empty())
+        {
+            if (!HevcSoftwareDecoderAvailable())
+            {
+                ProbeResult rejected{};
+                Check(!DoProbe(session, hevc_path, stream, rejected, true),
+                    "raw HEVC without a software decoder is rejected");
+            }
+            else
+            {
+                ProbeResult hp{};
+                Check(DoProbe(session, hevc_path, stream, hp),
+                    "HEVC probe succeeds");
+                Check(hp.desc.width == 128 && hp.desc.height == 72,
+                    "HEVC probe dimensions");
+                Check(hp.desc.level_count == 1, "HEVC probe one level");
+                Check(hp.desc.container == IVP_LOAD_CONTAINER_UNKNOWN,
+                    "raw HEVC has no container id");
+                Check((hp.desc.flags & IVP_LOAD_SOURCE_SINGLE_BLOCK) != 0 &&
+                        (hp.desc.flags & IVP_LOAD_SOURCE_NO_RANDOM_ACCESS) != 0,
+                    "raw HEVC is a single non-random block");
+                Check(!hp.levels.empty(), "HEVC probe levels present");
+                if (!hp.levels.empty())
+                {
+                    const auto& lv = hp.levels[0];
+                    Check(lv.compression == IVP_LOAD_CODEC_HEVC,
+                        "HEVC level compression");
+                    Check(lv.format == IVP_FORMAT_RGBA8, "HEVC level RGBA8");
+                    Check((lv.flags & IVP_LOAD_LEVEL_NO_RANDOM_ACCESS) != 0,
+                        "HEVC level has no random access");
+                    Check(lv.tile_width == 0 && lv.tile_height == 0 &&
+                            lv.tiles_x == 0 && lv.tiles_y == 0,
+                        "single HEVC level has no tile grid");
+                }
+
+                // First handle: READ_TILE drives the whole-stream decode.
+                uint32_t h = 0;
+                IvpLoadInstanceDesc inst{};
+                Check(OpenTempFile(session, hevc_path, stream, h, inst),
+                    "HEVC open succeeds");
+                Check(inst.width == 128 && inst.height == 72,
+                    "HEVC open dimensions");
+                Check(inst.backend_active == IVP_LOAD_BACKEND_CPU,
+                    "HEVC open starts on CPU");
+                Check(inst.hardware_fallbacks == 0, "HEVC open no fallback");
+                std::vector<uint8_t> tile_pixels;
+                IvpBufferDesc tdesc{};
+                std::string error;
+                Check(ReadTileGeneric(session, h, 0, 0, 0, IVP_FORMAT_RGBA8,
+                        tile_pixels, tdesc, error, 128u * 72u * 4u) ==
+                        IVP_STATUS_OK,
+                    "HEVC READ_TILE decodes the still");
+                Check(tdesc.width == 128 && tdesc.height == 72 &&
+                        tdesc.format == IVP_FORMAT_RGBA8,
+                    "HEVC READ_TILE geometry");
+                Check(tdesc.size == 128u * 72u * 4u,
+                    "HEVC READ_TILE byte count");
+
+                auto limited_unit = [](int sample, int black, int span) {
+                    const double unit =
+                        (sample - black) / static_cast<double>(span);
+                    return std::min(1.0, std::max(0.0, unit));
+                };
+                auto to_byte = [](double unit) {
+                    return static_cast<uint8_t>(std::lround(
+                        std::min(1.0, std::max(0.0, unit)) * 255.0));
+                };
+                if (yuv.size() == 128u * 72u * 3u / 2u)
+                {
+                    const uint8_t* luma = yuv.data();
+                    const uint8_t* u_plane = luma + 128u * 72u;
+                    const uint8_t* v_plane = u_plane + 64u * 36u;
+                    double sum = 0.0;
+                    int worst = 0;
+                    bool alpha_ok = true;
+                    for (uint32_t yy = 0; yy < 72; ++yy)
+                    {
+                        for (uint32_t xx = 0; xx < 128; ++xx)
+                        {
+                            const double lu =
+                                limited_unit(luma[yy * 128 + xx], 16, 219);
+                            const size_t ci = (yy / 2) * 64 + xx / 2;
+                            const double cb =
+                                limited_unit(u_plane[ci], 16, 224) - 0.5;
+                            const double cr =
+                                limited_unit(v_plane[ci], 16, 224) - 0.5;
+                            const uint8_t exp[3] = {
+                                to_byte(lu + 1.5748 * cr),
+                                to_byte(lu - 0.1873 * cb - 0.4681 * cr),
+                                to_byte(lu + 1.8556 * cb)};
+                            const size_t off =
+                                (static_cast<size_t>(yy) * 128 + xx) * 4;
+                            for (int c = 0; c < 3; ++c)
+                            {
+                                const int diff = std::abs(
+                                    static_cast<int>(tile_pixels[off + c]) -
+                                    static_cast<int>(exp[c]));
+                                sum += diff;
+                                worst = std::max(worst, diff);
+                            }
+                            alpha_ok = alpha_ok &&
+                                tile_pixels[off + 3] == 0xff;
+                        }
+                    }
+                    const double channels = 128.0 * 72.0 * 3.0;
+                    Check(worst <= 4, "HEVC READ_TILE samples differ");
+                    Check(sum / channels < 0.75,
+                        "HEVC READ_TILE samples off on average");
+                    Check(alpha_ok, "HEVC READ_TILE alpha is opaque");
+                }
+                CloseHandle(session, h);
+
+                // Second handle: READ_VIEW decodes uncached and must match.
+                uint32_t hv = 0;
+                IvpLoadInstanceDesc inst_view{};
+                Check(OpenTempFile(session, hevc_path, stream, hv, inst_view),
+                    "HEVC reopen succeeds");
+                IvpLoadViewRequest vr{};
+                vr.struct_size = sizeof(vr);
+                vr.handle = hv;
+                vr.src_width = 128.0;
+                vr.src_height = 72.0;
+                vr.dst_width = 128;
+                vr.dst_height = 72;
+                vr.format = IVP_FORMAT_RGBA8;
+                vr.filter = IVP_LOAD_FILTER_NEAREST;
+                vr.quality = IVP_LOAD_QUALITY_NORMAL;
+                std::vector<uint8_t> view_pixels;
+                IvpLoadViewInfo vmeta{};
+                Check(view(vr, view_pixels, vmeta) == IVP_STATUS_OK,
+                    "HEVC READ_VIEW renders the still");
+                Check(vmeta.level == 0 && vmeta.tiles_decoded == 1 &&
+                        vmeta.tiles_missing == 0,
+                    "HEVC READ_VIEW decoded the whole-image tile");
+                Check(vmeta.source_bytes == stream.size(),
+                    "HEVC READ_VIEW reports the stream bytes");
+                Check(view_pixels == tile_pixels,
+                    "HEVC READ_VIEW matches READ_TILE at 1:1");
+
+                IvpLoadInstanceDesc hinfo{};
+                Check(ReadInstanceInfo(session, hv, hinfo),
+                    "HEVC INFO succeeds");
+#ifndef IMAGELOADER_D3D11_EXPERIMENTAL_DECODE
+                Check((hinfo.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
+                    "default build advertises no HEVC hardware decode");
+#endif
+                Check(hinfo.hardware_fallbacks == 0,
+                    "HEVC software decode counts no hardware fallback");
+                if ((hinfo.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0)
+                {
+                    Check(hinfo.backend_active == IVP_LOAD_BACKEND_CPU,
+                        "unaccelerated HEVC source reports CPU");
+                }
+                CloseHandle(session, hv);
+
+                // PROBE/OPEN read only the SPS: a prefix with parameter sets
+                // but no slice data probes fine and fails only at READ_VIEW.
+                const std::vector<uint8_t> header_only(stream.begin(),
+                    stream.begin() +
+                        std::min<size_t>(stream.size(), 200));
+                const std::string hevc_head_path =
+                    (std::filesystem::temp_directory_path() /
+                        "imageloader_decode_hevc_head.265").string();
+                ProbeResult hprobe{};
+                Check(DoProbe(session, hevc_head_path, header_only, hprobe),
+                    "HEVC header-only probe succeeds");
+                Check(hprobe.desc.width == 128 && hprobe.desc.height == 72,
+                    "HEVC header-only probe reads SPS dimensions");
+                uint32_t hh = 0;
+                IvpLoadInstanceDesc hinst{};
+                Check(OpenTempFile(session, hevc_head_path, header_only, hh,
+                        hinst),
+                    "HEVC header-only open succeeds");
+                IvpLoadViewRequest hvr{};
+                hvr.struct_size = sizeof(hvr);
+                hvr.handle = hh;
+                hvr.src_width = 128.0;
+                hvr.src_height = 72.0;
+                hvr.dst_width = 128;
+                hvr.dst_height = 72;
+                hvr.format = IVP_FORMAT_RGBA8;
+                hvr.filter = IVP_LOAD_FILTER_NEAREST;
+                hvr.quality = IVP_LOAD_QUALITY_NORMAL;
+                {
+                    std::vector<uint8_t> hpix(128u * 72u * 4u, 0);
+                    IvpLoadViewInfo hvm{};
+                    IvpBuffer hb[2] = {};
+                    hb[0].desc.struct_size = sizeof(IvpBufferDesc);
+                    hb[0].desc.role = IVP_ROLE_OUTPUT;
+                    hb[0].desc.size = hpix.size();
+                    hb[0].data = hpix.data();
+                    hb[1].desc.struct_size = sizeof(IvpBufferDesc);
+                    hb[1].desc.role = IVP_ROLE_OUTPUT;
+                    hb[1].desc.size = sizeof(hvm);
+                    hb[1].data = &hvm;
+                    IvpConfigBlob hcfg{};
+                    hcfg.kind = IVP_LOAD_CONFIG_READ_VIEW;
+                    hcfg.size = sizeof(hvr);
+                    hcfg.data = &hvr;
+                    IvpInvokeResponse hresp{};
+                    Check(Call(session, IVP_LOAD_READ_VIEW, hcfg, hb, 2, hresp) !=
+                            IVP_STATUS_OK,
+                        "header-only HEVC does not decode without slices");
+                }
+                CloseHandle(session, hh);
+                std::filesystem::remove(hevc_head_path);
+
+                // Annex B framing with a broken SPS must be refused, not crash.
+                const std::vector<uint8_t> garbage = {
+                    0, 0, 0, 1, 0x42, 0x01, 0x00, 0x11};
+                const std::string hevc_bad_path =
+                    (std::filesystem::temp_directory_path() /
+                        "imageloader_decode_hevc_bad.265").string();
+                ProbeResult bad{};
+                Check(!DoProbe(session, hevc_bad_path, garbage, bad, true),
+                    "malformed HEVC SPS is rejected");
+                std::filesystem::remove(hevc_bad_path);
+            }
+        }
+        std::filesystem::remove(hevc_path);
     }
 
     std::filesystem::remove(path);

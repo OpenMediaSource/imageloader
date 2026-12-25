@@ -11,8 +11,6 @@ namespace imageloader
 {
     namespace
     {
-        constexpr uint64_t kMaxSingleImageBytes = 512ull * 1024ull * 1024ull;
-
         uint32_t ReadBe32(const uint8_t* p)
         {
             return (static_cast<uint32_t>(p[0]) << 24) |

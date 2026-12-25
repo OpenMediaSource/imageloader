@@ -11,6 +11,10 @@ namespace imageloader
 {
     constexpr uint64_t kDefaultMaxTilePixels = 64ull * 1024ull * 1024ull;
     constexpr uint64_t kMaxTileBytes = 1024ull * 1024ull * 1024ull;
+    // Ceiling for formats with no random access: the whole file is read and
+    // decoded in one piece, so the compressed bytes need their own limit on top
+    // of the decoded-pixel budget.
+    constexpr uint64_t kMaxSingleImageBytes = 512ull * 1024ull * 1024ull;
     constexpr uint64_t kDefaultCacheBytes = 512ull * 1024ull * 1024ull;
     // Smallest CPU budget the plugin accepts from the host. A 1920x1080 viewport
     // at 1:1 covers 40-45 tiles (~23 MiB decoded as RGBA16), and the prefetch

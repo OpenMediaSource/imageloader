@@ -39,6 +39,10 @@ namespace imageloader
         // derives IVP_LOAD_CAP_HARDWARE_DECODE from, per source, so a machine
         // without a decoder profile never advertises hardware decode.
         bool HasAcceleratedCodec(uint32_t codec) const;
+        // Whether an available backend can yield pixels for `codec`. Adapters for
+        // pixel-yielding formats ask this before accepting the source so a build
+        // without the decoder reports UNSUPPORTED instead of failing at READ_VIEW.
+        bool CanDecodePixels(uint32_t codec) const;
 
     private:
         std::vector<std::shared_ptr<IDecodeBackend>> Ordered() const;

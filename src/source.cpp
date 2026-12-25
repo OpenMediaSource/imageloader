@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "decoder_backend.h"
+#include "format_hevc.h"
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
@@ -89,6 +90,16 @@ namespace imageloader
             status = CreateSingleImageAdapter(shared, IVP_LOAD_CONTAINER_PNG,
                 adapter, error);
             container = IVP_LOAD_CONTAINER_PNG;
+        }
+        else if (StartsWith(head, head_size,
+                     reinterpret_cast<const uint8_t*>("\x00\x00\x01"), 3) ||
+            StartsWith(head, head_size,
+                reinterpret_cast<const uint8_t*>("\x00\x00\x00\x01"), 4))
+        {
+            // Bare H.265/HEVC elementary stream: Annex B start code. The adapter
+            // probes a bounded prefix for the SPS and refuses non-HEVC streams.
+            status = CreateHevcAdapter(shared, backends.get(), adapter, error);
+            container = IVP_LOAD_CONTAINER_UNKNOWN;
         }
         else if (StartsWith(head, head_size,
                      reinterpret_cast<const uint8_t*>(

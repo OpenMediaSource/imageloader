@@ -84,6 +84,16 @@ namespace imageloader
         return false;
     }
 
+    bool BackendSet::CanDecodePixels(uint32_t codec) const
+    {
+        for (const auto& backend : backends_)
+        {
+            if (backend->Available() && backend->SupportsPixels(codec))
+                return true;
+        }
+        return false;
+    }
+
     std::vector<std::shared_ptr<IDecodeBackend>> BackendSet::Ordered() const
     {
         // Backends that match the session's preferred hint go first, everything
