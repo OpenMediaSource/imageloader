@@ -31,6 +31,24 @@ namespace imageloader
         uint8_t y_subsampling = 1;
     };
 
+    // A JPEG 2000 datastream held in another container's block (a TIFF tile, a
+    // DICOM fragment): the payload may be a whole JP2/JPH file, while a decoder
+    // can only be handed a codestream, so callers need where the codestream is.
+    struct Jpeg2000Payload
+    {
+        uint64_t offset = 0; // codestream start inside the payload
+        uint64_t size = 0;   // codestream bytes
+        bool ht = false;     // SIZ Rsiz HT bit
+        uint32_t width = 0;  // SIZ reference grid minus image origin
+        uint32_t height = 0;
+    };
+
+    // Walks the boxes of an in-memory JP2/JPH payload (or accepts a bare
+    // codestream) and reads only SIZ. No allocation, no pixel decode, so it is
+    // safe to run on a tile payload before the backend is asked for pixels.
+    IvpStatus LocateJpeg2000Payload(const uint8_t* data, size_t size,
+        Jpeg2000Payload& out, std::string& error);
+
     // What PROBE can report without touching pixels: the tile grid, the DWT
     // depth and the component layout all live in SIZ/COD, so the level table is
     // derivable from the main header alone.

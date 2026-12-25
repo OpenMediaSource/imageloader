@@ -9,6 +9,7 @@
 
 #include "backend_select.h"
 #include "decoder_backend.h"
+#include "format_jpeg2000.h"
 #include "imageloader/loader_contract.h"
 #include "pixel_format.h"
 
@@ -191,6 +192,10 @@ namespace imageloader
                 std::string& error) const;
             static uint32_t MapFormat(const TiffLevel& level);
             IvpStatus DecodeJpegTile(TiffLevel& level, uint32_t level_index,
+                uint32_t tx, uint32_t ty, uint32_t target_format,
+                uint32_t actual_w, uint32_t actual_h, DecodedTile& out,
+                std::string& error);
+            IvpStatus DecodeJpeg2000Tile(TiffLevel& level, uint32_t level_index,
                 uint32_t tx, uint32_t ty, uint32_t target_format,
                 uint32_t actual_w, uint32_t actual_h, DecodedTile& out,
                 std::string& error);
@@ -987,6 +992,99 @@ namespace imageloader
             return IVP_STATUS_OK;
         }
 
+        IvpStatus TiffAdapter::DecodeJpeg2000Tile(TiffLevel& level,
+            uint32_t level_index, uint32_t tx, uint32_t ty,
+            uint32_t target_format, uint32_t actual_w, uint32_t actual_h,
+            DecodedTile& out, std::string& error)
+        {
+            if (level.planar != 1)
+            {
+                error = "planar JPEG 2000 TIFF is not supported";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            // Aperio's 33003 stores sYCC inside the codestream and relies on a
+            // colour transform this build does not apply; decoding it as RGB would
+            // return plausible-looking but wrong colours, so refuse instead.
+            if (level.compression_tiff == 33003)
+            {
+                error = "Aperio JPEG 2000 YCbCr (33003) needs sYCC colour "
+                    "conversion, which this build does not implement";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            TileLocation loc;
+            if (!GetTileLocation(level_index, 0, tx, ty, loc, error))
+                return IVP_STATUS_PLUGIN_ERROR;
+            std::vector<uint8_t> compressed;
+            if (loc.size == 0)
+            {
+                const uint32_t bpp = FormatBytesPerPixel(target_format);
+                out.width = actual_w;
+                out.height = actual_h;
+                out.format = target_format;
+                out.stride = actual_w * bpp;
+                out.pixels.assign(static_cast<size_t>(out.stride) * actual_h, 0);
+                return IVP_STATUS_OK;
+            }
+            if (loc.size > kMaxCompressedTileBytes)
+            {
+                error = "compressed tile is too large";
+                return IVP_STATUS_OUT_OF_MEMORY;
+            }
+            if (!file_->ReadVector(loc.offset, loc.size, compressed, error))
+                return IVP_STATUS_IO_ERROR;
+            out.source_bytes += loc.size;
+
+            if (backends_ == nullptr)
+            {
+                error = "decode backend set is missing";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            // The tile payload is usually a whole JP2/JPH file: locate its
+            // codestream instead of handing box headers to the decoder.
+            Jpeg2000Payload payload;
+            IvpStatus status = LocateJpeg2000Payload(compressed.data(),
+                compressed.size(), payload, error);
+            if (status != IVP_STATUS_OK)
+                return status;
+            if (payload.width != 0 && payload.height != 0 &&
+                (payload.width != actual_w || payload.height != actual_h))
+            {
+                error = "JPEG 2000 tile codestream is " +
+                    std::to_string(payload.width) + "x" +
+                    std::to_string(payload.height) + ", declared " +
+                    std::to_string(actual_w) + "x" + std::to_string(actual_h);
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            const uint32_t codec = payload.ht ? IVP_LOAD_CODEC_HTJ2K
+                                              : IVP_LOAD_CODEC_JPEG2000;
+            if (!backends_->CanDecodePixels(codec))
+            {
+                error = payload.ht
+                    ? "HTJ2K decoding backend is not built in this configuration"
+                    : "JPEG 2000 decoding backend is not built in this configuration";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+
+            DecodeBlockRequest request;
+            request.codec = codec;
+            request.data = compressed.data() + payload.offset;
+            request.size = static_cast<size_t>(payload.size);
+            request.width = actual_w;
+            request.height = actual_h;
+            request.target_format = target_format;
+            // Each TIFF tile is its own codestream with a single tile and no
+            // resolution reduction; the container tiles are the random access unit.
+            request.resolution_reduction = 0;
+            request.tile_index = 0;
+            DecodedTile decoded;
+            status = backends_->DecodePixels(request, decoded, error);
+            if (status != IVP_STATUS_OK)
+                return status;
+            decoded.source_bytes += out.source_bytes;
+            out = std::move(decoded);
+            return IVP_STATUS_OK;
+        }
+
         IvpStatus TiffAdapter::DecodeTile(uint32_t level_index, uint32_t tx,
             uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error)
@@ -1038,7 +1136,8 @@ namespace imageloader
                 return IVP_STATUS_UNSUPPORTED;
             }
             if (!IsSupportedOutputFormat(expected_format) &&
-                level.info.compression != IVP_LOAD_CODEC_JPEG)
+                level.info.compression != IVP_LOAD_CODEC_JPEG &&
+                level.info.compression != IVP_LOAD_CODEC_JPEG2000)
             {
                 error = "TIFF photometric interpretation is not supported";
                 return IVP_STATUS_UNSUPPORTED;
@@ -1050,6 +1149,11 @@ namespace imageloader
             if (level.info.compression == IVP_LOAD_CODEC_JPEG)
             {
                 status = DecodeJpegTile(level, level_index, tx, ty,
+                    target_format, actual_w, actual_h, out, error);
+            }
+            else if (level.info.compression == IVP_LOAD_CODEC_JPEG2000)
+            {
+                status = DecodeJpeg2000Tile(level, level_index, tx, ty,
                     target_format, actual_w, actual_h, out, error);
             }
             else

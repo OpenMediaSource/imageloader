@@ -933,6 +933,123 @@ namespace imageloader
         }
     } // namespace
 
+    IvpStatus LocateJpeg2000Payload(const uint8_t* data, size_t size,
+        Jpeg2000Payload& out, std::string& error)
+    {
+        out = Jpeg2000Payload{};
+        if (data == nullptr || size < 8)
+        {
+            error = "JPEG 2000 payload is too small to hold a codestream header";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+
+        uint64_t offset = 0;
+        uint64_t length = 0;
+        if (data[0] == 0xff && data[1] == kMarkerSoc)
+        {
+            offset = 0;
+            length = size;
+        }
+        else
+        {
+            // Boxed payload: skip every box by its own length and stop at jp2c.
+            // Only the lengths are trusted, and each one is checked against what
+            // is left, so a corrupt box cannot steer the walk past the payload.
+            uint64_t pos = 0;
+            uint32_t boxes = 0;
+            bool found = false;
+            while (pos + 8 <= size)
+            {
+                if (++boxes > kMaxBoxes)
+                {
+                    error = "JPEG 2000 payload has too many boxes";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                const uint64_t lbox = Be32(data + pos);
+                const uint8_t* type = data + pos + 4;
+                uint64_t header = 8;
+                uint64_t box_size = lbox;
+                if (lbox == 1)
+                {
+                    if (pos + 16 > size)
+                    {
+                        error = "JPEG 2000 payload box header is truncated";
+                        return IVP_STATUS_PLUGIN_ERROR;
+                    }
+                    box_size = 0;
+                    for (size_t i = 0; i < 8; ++i)
+                        box_size = (box_size << 8) | data[pos + 8 + i];
+                    header = 16;
+                }
+                else if (lbox == 0)
+                {
+                    box_size = size - pos;
+                }
+                if (box_size < header || box_size > size - pos)
+                {
+                    error = "JPEG 2000 payload box length is outside the payload";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (type[0] == 'j' && type[1] == 'p' && type[2] == '2' &&
+                    type[3] == 'c')
+                {
+                    offset = pos + header;
+                    length = box_size - header;
+                    found = true;
+                    break;
+                }
+                pos += box_size;
+            }
+            if (!found)
+            {
+                error = "JPEG 2000 payload has no jp2c codestream box";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+        }
+
+        if (length < 4)
+        {
+            error = "JPEG 2000 codestream is too small to hold SIZ";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        // SIZ is the first marker segment of a legal codestream, but scan a
+        // bounded prefix rather than insisting on the exact byte position.
+        const size_t scan = static_cast<size_t>(
+            std::min<uint64_t>(length, 4096));
+        size_t marker = std::string::npos;
+        for (size_t i = 2; i + 4 < scan; ++i)
+        {
+            if (data[offset + i] == 0xff && data[offset + i + 1] == kMarkerSiz)
+            {
+                marker = i;
+                break;
+            }
+        }
+        if (marker == std::string::npos)
+        {
+            error = "JPEG 2000 codestream has no SIZ marker";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        // Rsiz(2), Xsiz/Ysiz/XOsiz/YOsiz as 4-byte fields right after Lsiz.
+        const uint64_t fields = offset + marker + 4;
+        if (fields + 18 > offset + length)
+        {
+            error = "JPEG 2000 SIZ segment is truncated";
+            return IVP_STATUS_PLUGIN_ERROR;
+        }
+        const uint8_t* p = data + fields;
+        const uint32_t reference_x = Be32(p + 2);
+        const uint32_t reference_y = Be32(p + 6);
+        const uint32_t origin_x = Be32(p + 10);
+        const uint32_t origin_y = Be32(p + 14);
+        out.ht = (Be16(p) & 0x4000u) != 0;
+        out.width = reference_x > origin_x ? reference_x - origin_x : 0;
+        out.height = reference_y > origin_y ? reference_y - origin_y : 0;
+        out.offset = offset;
+        out.size = length;
+        return IVP_STATUS_OK;
+    }
+
     IvpStatus ParseJpeg2000Header(const std::shared_ptr<FileReader>& file,
         Jpeg2000Header& out, std::string& error)
     {

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -676,6 +677,133 @@ namespace
         Check(!error.empty(), "ht: budget refusal carries a message");
     }
 
+    // WSI-style TIFF (Aperio 33005 / TIFF 34712): each tile is a complete JP2 file,
+    // so the adapter has to find the codestream inside the payload before the
+    // backend is asked for pixels. 33003 is the sYCC variant and must be refused
+    // until colour handling exists, not decoded as if it were RGB.
+    void TestTiffEmbeddedJ2k()
+    {
+        const std::vector<uint8_t> reference = ReadData(DataDir() /
+            "tiff_j2k_rgb8.raw");
+        Check(reference.size() == 256ull * 192ull * 3ull,
+            "tiff j2k: reference raw is present");
+        if (reference.size() != 256ull * 192ull * 3ull)
+            return;
+
+        const std::string path = (DataDir() / "tiff_j2k.tif").string();
+        std::shared_ptr<Source> source;
+        std::string error;
+        const IvpStatus opened =
+            Source::Open(path, kDefaultCacheBytes, source, error);
+        CheckStatus(opened, IVP_STATUS_OK, "tiff j2k: source opens", error);
+        if (opened != IVP_STATUS_OK || !source)
+            return;
+        CheckEqual(source->Container(), IVP_LOAD_CONTAINER_TIFF,
+            "tiff j2k: container is TIFF");
+        CheckEqual(source->Level(0).compression, IVP_LOAD_CODEC_JPEG2000,
+            "tiff j2k: level codec is JPEG 2000");
+        CheckEqual(source->Level(0).format, IVP_FORMAT_RGB8,
+            "tiff j2k: level format is RGB8");
+        CheckEqual(source->Level(0).tile_width, 64, "tiff j2k: tile width");
+
+        BackendSet available;
+        if (!available.CanDecodePixels(IVP_LOAD_CODEC_JPEG2000))
+        {
+            const std::function<bool()> never;
+            std::shared_ptr<const DecodedTile> tile;
+            bool cache_hit = false;
+            uint64_t bytes_read = 0;
+            const IvpStatus status = source->GetTile(0, 0, 0, IVP_FORMAT_RGBA8,
+                kDefaultMaxTilePixels, true, tile, cache_hit, bytes_read, error,
+                never);
+            CheckStatus(status, IVP_STATUS_UNSUPPORTED,
+                "tiff j2k: decode without a JPEG 2000 backend", error);
+            return;
+        }
+
+        const std::function<bool()> never;
+        std::vector<uint16_t> image(
+            static_cast<size_t>(256) * 192 * 3, 0);
+        for (uint32_t ty = 0; ty < 3; ++ty)
+        {
+            for (uint32_t tx = 0; tx < 4; ++tx)
+            {
+                std::shared_ptr<const DecodedTile> tile;
+                bool cache_hit = false;
+                uint64_t bytes_read = 0;
+                const IvpStatus status = source->GetTile(0, tx, ty,
+                    IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, true, tile,
+                    cache_hit, bytes_read, error, never);
+                CheckStatus(status, IVP_STATUS_OK, "tiff j2k: tile decodes",
+                    error);
+                if (status != IVP_STATUS_OK)
+                    return;
+                CheckEqual(tile->width, 64, "tiff j2k: tile pixel width");
+                CheckEqual(tile->height, 64, "tiff j2k: tile pixel height");
+                for (uint32_t y = 0; y < tile->height; ++y)
+                {
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(
+                        tile->pixels.data() + static_cast<size_t>(y) * tile->stride);
+                    for (uint32_t x = 0; x < tile->width; ++x)
+                    {
+                        const uint32_t dx = tx * 64 + x;
+                        const uint32_t dy = ty * 64 + y;
+                        uint16_t* dst = &image[
+                            (static_cast<size_t>(dy) * 256 + dx) * 3];
+                        dst[0] = row[x * 4 + 0];
+                        dst[1] = row[x * 4 + 1];
+                        dst[2] = row[x * 4 + 2];
+                    }
+                }
+            }
+        }
+
+        uint32_t max_difference = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+        {
+            for (uint32_t x = 0; x < 256; ++x)
+            {
+                const size_t base = (static_cast<size_t>(y) * 256 + x) * 3;
+                for (uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    const uint16_t want = static_cast<uint16_t>(
+                        reference[base + channel] * 257u);
+                    const uint16_t got = image[base + channel];
+                    const uint32_t difference = want > got
+                        ? static_cast<uint32_t>(want - got)
+                        : static_cast<uint32_t>(got - want);
+                    max_difference = std::max(max_difference, difference);
+                }
+            }
+        }
+        if (max_difference != 0)
+            std::printf("tiff j2k: decode differs from the source by %u\n",
+                max_difference);
+        CheckEqual(max_difference, 0,
+            "tiff j2k: reversible tiles reproduce the source");
+
+        // 33003 stores sYCC; decoding it as RGB would silently shift colours.
+        const std::string ycbcr = (DataDir() / "tiff_j2k_ycbcr.tif").string();
+        std::shared_ptr<Source> ycbcr_source;
+        error.clear();
+        const IvpStatus ycbcr_open =
+            Source::Open(ycbcr, kDefaultCacheBytes, ycbcr_source, error);
+        CheckStatus(ycbcr_open, IVP_STATUS_OK, "tiff ycbcr: source opens",
+            error);
+        if (ycbcr_open == IVP_STATUS_OK && ycbcr_source)
+        {
+            std::shared_ptr<const DecodedTile> tile;
+            bool cache_hit = false;
+            uint64_t bytes_read = 0;
+            const IvpStatus status = ycbcr_source->GetTile(0, 0, 0,
+                IVP_FORMAT_RGBA8, kDefaultMaxTilePixels, true, tile, cache_hit,
+                bytes_read, error, never);
+            CheckStatus(status, IVP_STATUS_UNSUPPORTED,
+                "tiff ycbcr: 33003 is refused until sYCC exists", error);
+            Check(!error.empty(), "tiff ycbcr: refusal carries a message");
+        }
+    }
+
     void TestSourceOpen()
     {
         const std::string path = (DataDir() / "j2k_raw.j2k").string();
@@ -759,6 +887,7 @@ int main()
     TestDecode16Bit();
     TestDecodeLevels();
     TestHtJ2k();
+    TestTiffEmbeddedJ2k();
     TestSourceOpen();
     TestRejections();
 

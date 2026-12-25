@@ -293,7 +293,8 @@ namespace imageloader
         case 7: return IVP_LOAD_CODEC_JPEG;
         case 34712:
         case 33003:
-        case 33004: return IVP_LOAD_CODEC_JPEG2000;
+        case 33004:
+        case 33005: return IVP_LOAD_CODEC_JPEG2000;
         default: return IVP_LOAD_CODEC_UNKNOWN;
         }
     }
