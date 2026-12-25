@@ -3,6 +3,7 @@
 #include <string>
 
 #include "decoder_cpu.h"
+#include "decoder_dav1d.h"
 #include "decoder_hevc_cpu.h"
 #ifdef IMAGELOADER_HAS_D3D11
 #include "decoder_d3d11.h"
@@ -34,6 +35,8 @@ namespace imageloader
         // not a hardware fallback (§7.1).
         if (HevcSoftwareDecoderAvailable())
             Add(CreateHevcCpuBackend());
+        if (Av1SoftwareDecoderAvailable())
+            Add(CreateDav1dBackend());
     }
 
     void BackendSet::Add(std::shared_ptr<IDecodeBackend> backend)

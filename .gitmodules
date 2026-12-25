@@ -4,3 +4,6 @@
 [submodule "third_party/libde265"]
 	path = third_party/libde265
 	url = https://github.com/OpenMediaSource/libde265.git
+[submodule "third_party/dav1d"]
+	path = third_party/dav1d
+	url = https://github.com/videolan/dav1d.git

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "backend_select.h"
+#include "decoder_dav1d.h"
 #include "decoder_hevc_cpu.h"
 #include "imageloader/loader_contract.h"
 #include "pixel_format.h"
@@ -164,10 +165,13 @@ namespace
     void TestUnknownCodecsAreNotClaimed()
     {
         BackendSet backends;
-        // AV1 has no decoder in this build: no adapter here decodes it and no
-        // software parser was written, so nothing may claim it.
+        // AV1 is a software path when dav1d is built in; either way it must
+        // never be advertised as accelerated, and an empty block is rejected.
         Check(!backends.HasAcceleratedCodec(IVP_LOAD_CODEC_AV1),
-            "AV1 is advertised as accelerated without a backend");
+            "AV1 is advertised as accelerated without a hardware backend");
+        Check(backends.CanDecodePixels(IVP_LOAD_CODEC_AV1) ==
+                Av1SoftwareDecoderAvailable(),
+            "AV1 software decode availability disagrees with dav1d");
 
         DecodeBlockRequest request;
         request.codec = IVP_LOAD_CODEC_AV1;
@@ -178,8 +182,24 @@ namespace
         request.target_format = IVP_FORMAT_RGBA8;
         DecodedTile tile;
         std::string error;
-        Check(backends.DecodePixels(request, tile, error) == IVP_STATUS_UNSUPPORTED,
-            "AV1 is not rejected by every backend");
+        const IvpStatus av1_status = backends.DecodePixels(request, tile, error);
+        if (Av1SoftwareDecoderAvailable())
+        {
+            Check(av1_status != IVP_STATUS_OK,
+                "empty AV1 block was accepted as a picture");
+            Check(!error.empty(), "empty AV1 block failed without a diagnostic");
+        }
+        else
+        {
+            Check(av1_status == IVP_STATUS_UNSUPPORTED,
+                "AV1 is not rejected by every backend without dav1d");
+        }
+
+        request.codec = IVP_LOAD_CODEC_WEBP;
+        error.clear();
+        Check(backends.DecodePixels(request, tile, error) ==
+                IVP_STATUS_UNSUPPORTED,
+            "WebP is not rejected by every backend");
     }
 
     void TestGarbageIsRejected()

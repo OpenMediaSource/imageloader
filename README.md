@@ -70,9 +70,9 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 
 Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底。D3D11 硬件后端已落地设备与接缝（`gpu_context.*` / `decoder_d3d11.*`，构建开关 `IMAGELOADER_WITH_D3D11`，默认关）：它建自己的无界面 D3D11 设备、按驱动的真实 profile 判定每个块能否硬件解码，设备不可用或驱动不支持时整条路径退回 CPU 且不误报能力——但实测 D3D11/D3D12/DXVA 都没有 JPEG decoder profile，所以 **JPEG 目前恒走 CPU**。
 
-HEVC 的位流解析与解码管线（`bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 同理暂不声称：本机没有支持 AV1 的适配器，解析器没写。细节见 `docs/design.md` §7.2.2。
+HEVC 的位流解析与解码管线（`bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 的 D3D11 硬件路径同样暂不声称：本机没有支持 AV1 的适配器，`av1_parser` 没写；但 AV1 的软件解码已由 dav1d 提供，见下。细节见 `docs/design.md` §7.2.2。
 
-HEVC 的可解码性不依赖硬件：软件后端 `src/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。裸 `.265/.hevc`（Annex B）单图已接入：`PROBE`/`OPEN` 在有界头里读 SPS（不整文件读取、不解像素），整块解码经后端接缝；HEIF/AVIF grid 等容器尚未接，见 §7.3.1。
+HEVC 的可解码性不依赖硬件：软件后端 `src/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。裸 `.265/.hevc`（Annex B）单图已接入：`PROBE`/`OPEN` 在有界头里读 SPS（不整文件读取、不解像素），整块解码经后端接缝。AV1 的 CPU 后端 `src/decoder_dav1d.*` 消费静态 dav1d（子模块 `third_party/dav1d`，钉 `1.5.5`，构建选项 `IMAGELOADER_WITH_DAV1D` 默认 ON，库由 `scripts/build_dav1d.cmd` 构建到 `build-dav1d/prefix` 或用 `-DDAV1D_ROOT=...` 指定）。HEIF/AVIF 容器已接入：`PROBE`/`OPEN` 只解析 ISOBMFF 头、item 表与 grid/alpha 关系，不解像素；grid 每个 cell 按 level tile 映射，非 grid 整帧受预算约束；`auxl` alpha 与主图合并；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图与非 alpha 辅助项明确返回不支持，`thmb` 仅解析不用于降级。AVIF/HEIF 测试为 `imageloader_isobmff_test`，见 §7.3.1、§7.3.2 与 §13.5。
 
 | 格式/codec | 解码路径 | 随机访问与大图策略 | 阶段 |
 | --- | --- | --- | --- |
@@ -81,12 +81,12 @@ HEVC 的可解码性不依赖硬件：软件后端 `src/decoder_hevc_cpu.*` 用 
 | JPEG progressive | CPU libjpeg-turbo | BigTIFF tile | v0.2 |
 | JPEG 2000 / HTJ2K | CPU OpenJPEG / OpenJPH | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
 | JPEG XL | CPU libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
-| AVIF/HEIF grid | dav1d（AV1，未接）/ HEVC CPU libde265（已接，见 §7.3.1）+ 可选 D3D 硬件 | 每个 grid cell 是独立帧，按 cell 解码与合成 | v0.4 |
-| AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存、`thmb` 预览；超预算返回 `NEEDS_PRETILE` | v0.4 |
+| AVIF/HEIF grid | dav1d（AV1，已接）/ HEVC CPU libde265（已接）+ 可选 D3D 硬件（默认不声称） | 每个 grid cell 是独立帧，按 cell 解码与合成；alpha 经 `auxl` 合并 | v0.4 |
+| AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存；超预算返回 `NEEDS_PRETILE`（`thmb` 暂未用于预览） | v0.4 |
 | 裸 HEVC 单图（`.265/.hevc`） | CPU libde265（已接）+ 可选 D3D 硬件（实验） | 无随机访问；整帧预算内解码，超预算返回 `NEEDS_PRETILE`（见设计文档 6.3） | 降级路径 |
 | JPEG / PNG / WebP | CPU | 无原生分块，受限降级（见设计文档 6.3） | 降级路径 |
 
-BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG 2000 按 decode area + resolution factor 只解视口相关 tile。JPEG XL 与非 grid AVIF/HEIF 没有可用的通用 ROI：插件不会每帧静默整帧解码，超预算时用 `APPROXIMATE`（DRAFT）或 `NEEDS_PRETILE`（NORMAL/HIGH）明确回报；group-selective 与离线预瓦片列在 v0.5 评估。HEVC 解码库与专利许可需在 v0.4 前单独确认。
+BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG 2000 按 decode area + resolution factor 只解视口相关 tile。JPEG XL 与非 grid AVIF/HEIF 没有可用的通用 ROI：插件不会每帧静默整帧解码，超预算时用 `APPROXIMATE`（DRAFT）或 `NEEDS_PRETILE`（NORMAL/HIGH）明确回报；group-selective 与离线预瓦片列在 v0.5 评估。HEVC 专利许可策略需在发布前单独确认。
 
 硬件解码得到的 GPU surface（NV12/P010/YUV 等）在插件 GPU shader 内完成色彩/格式转换、视口采样与合成；只对最终视口做一次回读并写入共享内存。GPU 纹理不跨进程共享，跨进程只传最终视口图像。
 
@@ -107,6 +107,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `PROBE` / `OPEN` / `INFO` / `READ_TILE` / `PREFETCH` / `CLOSE` / `READ_VIEW` 已接入真实数据源、句柄表、取消记录和瓦片缓存。
 - TIFF/BigTIFF 支持 tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、水平预测器、Planar 1/2、调色板与 JPEG-compressed tile（含 `JPEGTables`）；JPEG/PNG 单块 `PROBE`/`OPEN` 只解析头部（PNG `tRNS` 正确报告 alpha），解码延迟到 `READ_TILE`/`READ_VIEW`。
 - 裸 HEVC（`.265/.hevc`，Annex B）单图：`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS、报告单块/无随机访问，`READ_TILE`/`READ_VIEW` 整块经 `BackendSet::DecodePixels(HEVC)` 解码；SPS/PPS 解析在无 DXVA 依赖的 `hevc_headers.*`（始终编译），`hevc_parser.*` 仅随 D3D11 构建；畸形 SPS 拒绝，无切片前缀可探测/打开但解码报错。
+- AVIF/HEIF：`format_isobmff.*` 解析 `ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`，支持 grid 与非 grid 静图、`hvcC`/`av1C`、`auxl` alpha 合并；AV1 走 dav1d CPU 后端，HEVC 走 libde265 CPU 后端；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图和非 alpha 辅助项明确返回不支持；所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
 - `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 CPU 预算的 1/4（下限 8 MiB）估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
@@ -118,7 +119,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - `INFO` 如实描述后端：`backend_active` 是最近一次成功解码实际用的后端，`hardware_fallbacks` 只统计“非 CPU 后端尝试后失败”，`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导——当前是 CPU-only 构建，故该位为 0。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 
-尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile）、HEIF/AVIF grid 容器，以及 JPEG 2000/JPEG XL/AVIF/HEIF/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile）、JPEG 2000/JPEG XL/WebP 解码、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
@@ -155,10 +156,19 @@ cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64
 cmake --build build-win-x64 --config Release --target imageloader_plugin
 ```
 
+AVIF/AV1 需要先构建 dav1d 静态库（meson/ninja；Windows 下用）：
+
+```bat
+scripts\build_dav1d.cmd
+```
+
+产物默认在 `build-dav1d\prefix`，CMake 会自动探测；也可以 `-DDAV1D_ROOT=<prefix>` 指定其它安装前缀。找不到 dav1d 时配置只告警，AVIF 的 `PROBE`/`OPEN` 返回 `UNSUPPORTED`，不影响 HEVC/TIFF 等路径。
+
 构建开关：
 
-- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test` 与 `imageloader_decode_test`。前者不需要 GPU、源文件或沙箱进程，校验 opcode 编号、config kind 与契约版本一致性；后者使用临时文件覆盖 TIFF/BigTIFF/PNG/JPEG 解码、瓦片访问与 `READ_VIEW`。
+- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF 解码、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
+- `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D`（默认 `ON`）：控制 HEVC / AV1 CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec，而不是半链接。
 - 源码用 `src/*.cpp` 的 `CONFIGURE_DEPENDS` glob 收集，新增解码/格式/视口阶段的文件不需要改 `CMakeLists.txt`。
 
 `.github/workflows/ci.yml` 在 push/PR 上编译 Windows x64/ARM64、Linux x64/arm64、macOS arm64/x86_64，并在能本地执行的目标上跑契约测试；流水线只做编译，不加载插件、不解码真实图像。
@@ -177,12 +187,14 @@ src/                          插件入口、容器探测、解码与视口管�
   format_tiff.h/.cpp          TIFF/BigTIFF IFD/SubIFD、tile/strip 与像素解码
   format_single.h/.cpp        JPEG/PNG 单块容器适配
   format_hevc.h/.cpp          裸 HEVC（Annex B）单块容器适配
+  format_isobmff.h/.cpp       AVIF/HEIF ISOBMFF、grid 与 alpha item 解析
   hevc_headers.h/.cpp         无 DXVA 依赖的 SPS/PPS 解析（始终编译）
   hevc_parser.h/.cpp          HEVC 访问单元与 DXVA 参数填充（仅 D3D11 构建）
   decoder_backend.h           解码后端接口
   decoder_tiff_codecs.cpp     PackBits/LZW/Deflate 与块解码
   decoder_stb.cpp             JPEG/PNG 字节解码
   decoder_hevc_cpu.h/.cpp     libde265 HEVC 软件解码后端
+  decoder_dav1d.h/.cpp        dav1d AV1 软件解码后端
   file_reader.h/.cpp          有界文件读取
   image_types.h               层与瓦片内部类型
   pixel_format.h/.cpp         像素格式转换与写入
@@ -191,11 +203,15 @@ src/                          插件入口、容器探测、解码与视口管�
 tests/contract_test.cpp       契约编号与版本一致性校验（headless）
 tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG/HEVC 与 READ_VIEW 测试
 tests/hevc_test.cpp           HEVC 软解与 ffmpeg 重建基准比对
+tests/isobmff_test.cpp        AVIF/HEIF probe/open/解码、alpha 与畸形输入测试
 tests/bench_view.cpp          合成大图生成 + 首屏/命中/传输量基准（可选）
 cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
 scripts/build_windows.cmd     Visual Studio 2022 本地构建
+scripts/build_dav1d.cmd       dav1d 静态库构建（AVIF/AV1 需要）
 .github/workflows/ci.yml      三平台编译门禁 + 契约测试
 third_party/stb               JPEG/PNG 解码支持与许可证
+third_party/libde265          HEVC 软件解码子模块（pin v1.1.3）
+third_party/dav1d             AV1 软件解码子模块（pin 1.5.5）
 third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.4.0，加载契约来自这里）
 docs/design.md                设计文档（契约、数据模型、解码与视口管线）
 ```
@@ -207,7 +223,7 @@ git submodule add https://github.com/OpenMediaSource/image-plugin-sdk.git third_
 cd third_party/image-plugin-sdk && git checkout sdk-v1.4.0
 ```
 
-宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
+HEVC 的 libde265（`third_party/libde265`，pin `v1.1.3`）与 AV1 的 dav1d（`third_party/dav1d`，pin `1.5.5`）也是子模块；dav1d 是 meson 工程，首次构建前运行 `scripts/build_dav1d.cmd` 生成静态库。宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
 
 ## 许可
 

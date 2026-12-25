@@ -180,6 +180,47 @@ elseif(IMAGELOADER_WITH_LIBDE265)
         "third_party/libde265 is missing (git submodule update --init); HEVC software decode disabled")
 endif()
 
+# AV1 decoding for AVIF/HEIF grid cells. dav1d has a meson build rather than a
+# CMake one, so the plugin consumes an installed static library (see
+# scripts/build_dav1d.cmd). Missing dav1d keeps the container parser and HEVC
+# path working, while AVIF reports UNSUPPORTED instead of failing at link time.
+set(IMAGELOADER_DAV1D_DIR "${IMAGELOADER_THIRD_PARTY}/dav1d")
+set(DAV1D_ROOT "" CACHE PATH "Prefix containing dav1d include/ and lib/")
+option(IMAGELOADER_WITH_DAV1D "Build the dav1d AV1 software decoder backend" ON)
+if(IMAGELOADER_WITH_DAV1D)
+    find_path(IMAGELOADER_DAV1D_INCLUDE_DIR NAMES dav1d/dav1d.h
+        HINTS
+            "${DAV1D_ROOT}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix/include"
+            "${IMAGELOADER_DAV1D_DIR}/include"
+    )
+    find_file(IMAGELOADER_DAV1D_LIBRARY NAMES libdav1d.a dav1d.lib libdav1d.lib
+        HINTS
+            "${DAV1D_ROOT}/lib"
+            "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix/lib"
+    )
+    if(NOT IMAGELOADER_DAV1D_LIBRARY)
+        find_library(IMAGELOADER_DAV1D_LIBRARY NAMES dav1d
+            HINTS
+                "${DAV1D_ROOT}/lib"
+                "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix/lib"
+        )
+    endif()
+    if(IMAGELOADER_DAV1D_INCLUDE_DIR AND IMAGELOADER_DAV1D_LIBRARY)
+        target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_DAV1D=1)
+        target_include_directories(imageloader_core PRIVATE
+            "${IMAGELOADER_DAV1D_INCLUDE_DIR}")
+        target_link_libraries(imageloader_core PRIVATE
+            "${IMAGELOADER_DAV1D_LIBRARY}")
+        set(IMAGELOADER_HAVE_DAV1D_BUILT ON)
+        message(STATUS "imageloader: dav1d AV1 software decoder enabled")
+    else()
+        message(WARNING
+            "dav1d not found (build with scripts/build_dav1d.cmd and pass -DDAV1D_ROOT=...); "
+            "AVIF/AV1 support disabled")
+    endif()
+endif()
+
 find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
     target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_ZLIB=1)
@@ -238,6 +279,15 @@ if(IMAGELOADER_BUILD_TESTS)
             IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
         add_test(NAME imageloader_hevc_test COMMAND imageloader_hevc_test)
     endif()
+
+    add_executable(imageloader_isobmff_test tests/isobmff_test.cpp)
+    target_include_directories(imageloader_isobmff_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_isobmff_test PRIVATE imageloader_core ImagePluginSdk)
+    target_compile_definitions(imageloader_isobmff_test PRIVATE
+        IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME imageloader_isobmff_test COMMAND imageloader_isobmff_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

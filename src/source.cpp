@@ -6,6 +6,7 @@
 
 #include "decoder_backend.h"
 #include "format_hevc.h"
+#include "format_isobmff.h"
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
@@ -121,12 +122,10 @@ namespace imageloader
         }
         else if (head_size >= 12 && std::memcmp(head + 4, "ftyp", 4) == 0)
         {
-            const std::string brand(reinterpret_cast<const char*>(head + 8), 4);
-            if (brand == "avif" || brand == "avis")
-                error = "AVIF container detected but its decoder is not built";
-            else
-                error = "HEIF container detected but its decoder is not built";
-            return IVP_STATUS_UNSUPPORTED;
+            status = CreateIsobmffAdapter(shared, backends.get(), adapter,
+                error);
+            if (status == IVP_STATUS_OK)
+                container = adapter->Container();
         }
         else if (head_size >= 12 && std::memcmp(head, "RIFF", 4) == 0 &&
             std::memcmp(head + 8, "WEBP", 4) == 0)
