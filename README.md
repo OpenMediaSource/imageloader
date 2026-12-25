@@ -70,7 +70,9 @@ SDK 的 9 个标准 opcode 语义都是「已有整幅缓冲，做一次变换�
 
 Windows 首版优先；后端选择按运行期探测，任何硬件失败都可逐块回退 CPU。解码已收在 `IDecodeBackend` 接缝后面（`decoder_backend.h` / `backend_select.*` / `decoder_cpu.*`）：格式适配器只定位压缩块，后端负责解出字节流或像素，`BackendSet` 按首选后端排序并逐候选尝试、失败计回退，CPU 恒为最后兜底。D3D11 硬件后端已落地设备与接缝（`gpu_context.*` / `decoder_d3d11.*`，构建开关 `IMAGELOADER_WITH_D3D11`，默认关）：它建自己的无界面 D3D11 设备、按驱动的真实 profile 判定每个块能否硬件解码，设备不可用或驱动不支持时整条路径退回 CPU 且不误报能力——但实测 D3D11/D3D12/DXVA 都没有 JPEG decoder profile，所以 **JPEG 目前恒走 CPU**。
 
-HEVC 的位流解析与解码管线（`bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**——宁可走 CPU 也不返回黑图。AV1 同理暂不声称：本机没有支持 AV1 的适配器，解析器没写。细节见 `docs/design.md` §7.2.2。
+HEVC 的位流解析与解码管线（`bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 同理暂不声称：本机没有支持 AV1 的适配器，解析器没写。细节见 `docs/design.md` §7.2.2。
+
+HEVC 的可解码性不依赖硬件：软件后端 `src/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。尚未接的是**能产出 HEVC 块的容器**（HEIF/AVIF grid、裸 `.265` 单图），所以这条路径目前由测试驱动，见 §7.3.1。
 
 | 格式/codec | 解码路径 | 随机访问与大图策略 | 阶段 |
 | --- | --- | --- | --- |
@@ -79,7 +81,7 @@ HEVC 的位流解析与解码管线（`bit_reader.*` / `hevc_parser.*` + 真实�
 | JPEG progressive | CPU libjpeg-turbo | BigTIFF tile | v0.2 |
 | JPEG 2000 / HTJ2K | CPU OpenJPEG / OpenJPH | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
 | JPEG XL | CPU libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
-| AVIF/HEIF grid | dav1d（AV1）/ HEVC CPU（按许可）+ 可选 D3D 硬件 | 每个 grid cell 是独立帧，按 cell 解码与合成 | v0.4 |
+| AVIF/HEIF grid | dav1d（AV1，未接）/ HEVC CPU libde265（已接，见 §7.3.1）+ 可选 D3D 硬件 | 每个 grid cell 是独立帧，按 cell 解码与合成 | v0.4 |
 | AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存、`thmb` 预览；超预算返回 `NEEDS_PRETILE` | v0.4 |
 | JPEG / PNG / WebP | CPU | 无原生分块，受限降级（见设计文档 6.3） | 降级路径 |
 
