@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -585,6 +588,25 @@ namespace imageloader
             uint64_t FileSize() const override { return file_->Size(); }
 
         private:
+            // Whole reduced image kept for the last HTJ2K level that was decoded.
+            // OpenJPH cannot decode a single tile, so one decode serves every tile
+            // of that level and a level change replaces it (§13.3).
+            struct HtLevelImage
+            {
+                uint32_t level = 0;
+                uint32_t width = 0;
+                uint32_t height = 0;
+                uint32_t format = IVP_FORMAT_UNKNOWN;
+                uint32_t stride = 0;
+                std::vector<uint8_t> pixels;
+                uint64_t source_bytes = 0;
+                uint64_t decode_us = 0;
+            };
+
+            IvpStatus DecodeHtLevelImage(uint32_t level, uint32_t target,
+                uint64_t max_pixels, std::shared_ptr<const HtLevelImage>& out,
+                std::string& error);
+
             uint32_t TileIndex(uint32_t level, uint32_t tx, uint32_t ty) const
             {
                 (void)level;
@@ -635,6 +657,8 @@ namespace imageloader
             BackendSet* backends_ = nullptr;
             Jpeg2000Header header_;
             std::vector<LevelInfo> levels_;
+            std::mutex ht_mutex_;
+            std::shared_ptr<const HtLevelImage> ht_image_;
         };
 
         bool Jpeg2000Adapter::GetTileLocation(uint32_t level, uint32_t plane,
@@ -672,6 +696,92 @@ namespace imageloader
             return true;
         }
 
+        IvpStatus Jpeg2000Adapter::DecodeHtLevelImage(uint32_t level,
+            uint32_t target, uint64_t max_pixels,
+            std::shared_ptr<const HtLevelImage>& out, std::string& error)
+        {
+            const LevelInfo& info = levels_[level];
+            const uint64_t limit = max_pixels != 0 ? max_pixels
+                                                   : kDefaultMaxTilePixels;
+            // A whole reduced image is held here, so the budget is the level, not
+            // the tile. Callers that cannot afford it must ask for a coarser
+            // level (or a pretiled source) instead of getting a silent full decode.
+            if (static_cast<uint64_t>(info.width) * info.height > limit)
+            {
+                error = "HTJ2K can only decode a whole resolution level (" +
+                    std::to_string(info.width) + "x" +
+                    std::to_string(info.height) + ") but that exceeds the pixel "
+                    "budget; request a coarser level or a pretiled source";
+                return IVP_STATUS_OUT_OF_MEMORY;
+            }
+            {
+                std::lock_guard<std::mutex> lock(ht_mutex_);
+                if (ht_image_ != nullptr && ht_image_->level == level &&
+                    ht_image_->format == target)
+                {
+                    out = ht_image_;
+                    return IVP_STATUS_OK;
+                }
+            }
+
+            // Nothing of this level is cached yet: read the codestream once and let
+            // OpenJPH reconstruct the reduced image of this resolution level.
+            if (header_.codestream_size == 0 ||
+                header_.codestream_size > kMaxSingleImageBytes)
+            {
+                error = "HTJ2K codestream exceeds the single-image byte budget";
+                return IVP_STATUS_OUT_OF_MEMORY;
+            }
+            std::vector<uint8_t> bytes;
+            if (!file_->ReadVector(header_.codestream_offset,
+                    header_.codestream_size, bytes, error))
+                return IVP_STATUS_IO_ERROR;
+
+            DecodeBlockRequest request;
+            request.codec = info.compression;
+            request.data = bytes.data();
+            request.size = bytes.size();
+            request.width = info.width;
+            request.height = info.height;
+            request.target_format = target;
+            request.resolution_reduction = level;
+            DecodedTile decoded;
+            const IvpStatus status =
+                backends_->DecodePixels(request, decoded, error);
+            if (status != IVP_STATUS_OK)
+                return status;
+            if (decoded.width != info.width || decoded.height != info.height)
+            {
+                error = "HTJ2K level " + std::to_string(level) +
+                    " decoded to " + std::to_string(decoded.width) + "x" +
+                    std::to_string(decoded.height) + ", declared " +
+                    std::to_string(info.width) + "x" +
+                    std::to_string(info.height);
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            if (decoded.format != target)
+            {
+                error = "HTJ2K backend returned an unexpected pixel format";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+
+            auto image = std::make_shared<HtLevelImage>();
+            image->level = level;
+            image->width = decoded.width;
+            image->height = decoded.height;
+            image->format = decoded.format;
+            image->stride = decoded.stride;
+            image->pixels = std::move(decoded.pixels);
+            image->source_bytes = decoded.source_bytes;
+            image->decode_us = decoded.decode_us;
+            {
+                std::lock_guard<std::mutex> lock(ht_mutex_);
+                ht_image_ = image;
+            }
+            out = std::move(image);
+            return IVP_STATUS_OK;
+        }
+
         IvpStatus Jpeg2000Adapter::DecodeTile(uint32_t level, uint32_t tx,
             uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error)
@@ -707,6 +817,56 @@ namespace imageloader
                 error = "JPEG 2000 decoding backend is not built in this "
                     "configuration";
                 return IVP_STATUS_UNSUPPORTED;
+            }
+
+            // Edge tiles are narrower than the nominal tile; everything else must
+            // come back at exactly the declared size, or the packet index and the
+            // codestream disagree.
+            const bool edge_x =
+                static_cast<uint64_t>(tx + 1) * info.tile_width > info.width;
+            const bool edge_y =
+                static_cast<uint64_t>(ty + 1) * info.tile_height > info.height;
+            const uint32_t want_w = edge_x ? info.width - tx * info.tile_width
+                                           : info.tile_width;
+            const uint32_t want_h = edge_y ? info.height - ty * info.tile_height
+                                           : info.tile_height;
+
+            if (info.compression == IVP_LOAD_CODEC_HTJ2K)
+            {
+                // OpenJPH decodes a whole codestream and cannot be told which tile
+                // to produce, so the adapter decodes the reduced image of this
+                // level once (cached) and crops the tile out of it (§13.3).
+                std::shared_ptr<const HtLevelImage> image;
+                const IvpStatus status =
+                    DecodeHtLevelImage(level, target, limit, image, error);
+                if (status != IVP_STATUS_OK)
+                    return status;
+                const uint64_t x0 = static_cast<uint64_t>(tx) * info.tile_width;
+                const uint64_t y0 = static_cast<uint64_t>(ty) * info.tile_height;
+                if (x0 + want_w > image->width || y0 + want_h > image->height)
+                {
+                    error = "HTJ2K level image is smaller than the declared tile "
+                        "grid";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                const uint32_t bytes_per_pixel = FormatBytesPerPixel(target);
+                out.width = want_w;
+                out.height = want_h;
+                out.format = target;
+                out.stride = want_w * bytes_per_pixel;
+                out.pixels.assign(static_cast<size_t>(out.stride) * want_h, 0);
+                for (uint32_t row = 0; row < want_h; ++row)
+                {
+                    const uint8_t* source = image->pixels.data() +
+                        static_cast<size_t>(y0 + row) * image->stride +
+                        static_cast<size_t>(x0) * bytes_per_pixel;
+                    std::memcpy(out.pixels.data() +
+                            static_cast<size_t>(row) * out.stride,
+                        source, static_cast<size_t>(out.stride));
+                }
+                out.source_bytes = image->source_bytes;
+                out.decode_us = image->decode_us;
+                return IVP_STATUS_OK;
             }
 
             uint64_t begin = 0;
@@ -753,17 +913,7 @@ namespace imageloader
             if (status != IVP_STATUS_OK)
                 return status;
 
-            // Edge tiles are narrower than the nominal tile; everything else must
-            // come back at exactly the declared size, or the packet index and the
-            // codestream disagree.
-            const bool edge_x =
-                static_cast<uint64_t>(tx + 1) * info.tile_width > info.width;
-            const bool edge_y =
-                static_cast<uint64_t>(ty + 1) * info.tile_height > info.height;
-            const uint32_t want_w = edge_x ? info.width - tx * info.tile_width
-                                           : info.tile_width;
-            const uint32_t want_h = edge_y ? info.height - ty * info.tile_height
-                                           : info.tile_height;
+            // Edge tiles: nothing else may differ from the declared size.
             if (decoded.width != want_w || decoded.height != want_h)
             {
                 error = "JPEG 2000 tile decoded to " +

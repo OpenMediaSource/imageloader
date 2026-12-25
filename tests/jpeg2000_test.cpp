@@ -542,6 +542,140 @@ namespace
         CheckEqual(tiny.height, 1, "levels: coarsest tile pixel height");
     }
 
+    // HTJ2K pins a different contract: OpenJPH cannot select a tile, so the adapter
+    // decodes the whole reduced level once and crops each tile out of it. The
+    // crop offsets, the level reuse and the budget refusal are what this test
+    // checks, against the 8-bit source the fixture was compressed from.
+    void TestHtJ2k()
+    {
+        const std::vector<uint8_t> bytes = ReadData(DataDir() / "j2k_ht.jph");
+        Check(!bytes.empty(), "j2k_ht.jph is present");
+        Jpeg2000Header header;
+        std::string error;
+        if (!ParseBytes(bytes, header, error, "j2k_ht.jph"))
+            return;
+        Check(!header.boxed, "ht: bare codestream fixture");
+        Check(header.ht, "ht: Rsiz reports Part 15");
+        CheckEqual(header.width, 256, "ht: width");
+        CheckEqual(header.height, 192, "ht: height");
+        CheckEqual(header.tiles_x, 4, "ht: tiles across");
+        CheckEqual(header.tiles_y, 3, "ht: tiles down");
+
+        BackendSet backends;
+        std::unique_ptr<FormatAdapter> adapter;
+        if (!OpenAdapter("j2k_ht.jph", backends, adapter, error))
+        {
+            CheckStatus(IVP_STATUS_PLUGIN_ERROR, IVP_STATUS_OK, "ht: adapter",
+                error);
+            return;
+        }
+        Check(std::strcmp(adapter->FormatName(), "HTJ2K") == 0,
+            "ht: adapter reports the HTJ2K format");
+        CheckEqual(adapter->Level(0).compression, IVP_LOAD_CODEC_HTJ2K,
+            "ht: level codec is HTJ2K");
+        CheckEqual(adapter->LevelCount(), 7, "ht: one level per resolution");
+
+        if (!backends.CanDecodePixels(IVP_LOAD_CODEC_HTJ2K))
+        {
+            DecodedTile tile;
+            const IvpStatus status = adapter->DecodeTile(0, 0, 0,
+                IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, tile, error);
+            CheckStatus(status, IVP_STATUS_UNSUPPORTED,
+                "ht: decode without an OpenJPH backend", error);
+            Check(tile.pixels.empty(), "ht: no pixels fabricated");
+            return;
+        }
+
+        const std::vector<uint8_t> reference = ReadData(DataDir() /
+            "j2k_ht_rgb8.raw");
+        Check(reference.size() == 256ull * 192ull * 3ull,
+            "ht: reference raw is present");
+        if (reference.size() != 256ull * 192ull * 3ull)
+            return;
+
+        // The source was compressed with the reversible transform, so a correct
+        // decoder reproduces the original samples exactly on the 16-bit grid.
+        const LevelInfo& info = adapter->Level(0);
+        std::vector<uint16_t> image(
+            static_cast<size_t>(info.width) * info.height * 3, 0);
+        for (uint32_t ty = 0; ty < info.tiles_y; ++ty)
+        {
+            for (uint32_t tx = 0; tx < info.tiles_x; ++tx)
+            {
+                DecodedTile tile;
+                const IvpStatus status = adapter->DecodeTile(0, tx, ty,
+                    IVP_FORMAT_RGBA16, kDefaultMaxTilePixels, tile, error);
+                CheckStatus(status, IVP_STATUS_OK, "ht: tile decodes", error);
+                if (status != IVP_STATUS_OK)
+                    return;
+                CheckEqual(tile.width, info.tile_width, "ht: tile width");
+                CheckEqual(tile.height, info.tile_height, "ht: tile height");
+                for (uint32_t y = 0; y < tile.height; ++y)
+                {
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(
+                        tile.pixels.data() + static_cast<size_t>(y) * tile.stride);
+                    for (uint32_t x = 0; x < tile.width; ++x)
+                    {
+                        const uint32_t dx = tx * info.tile_width + x;
+                        const uint32_t dy = ty * info.tile_height + y;
+                        uint16_t* dst = &image[
+                            (static_cast<size_t>(dy) * info.width + dx) * 3];
+                        dst[0] = row[x * 4 + 0];
+                        dst[1] = row[x * 4 + 1];
+                        dst[2] = row[x * 4 + 2];
+                    }
+                }
+            }
+        }
+
+        uint32_t max_difference = 0;
+        for (uint32_t y = 0; y < info.height; ++y)
+        {
+            for (uint32_t x = 0; x < info.width; ++x)
+            {
+                const size_t base =
+                    (static_cast<size_t>(y) * info.width + x) * 3;
+                for (uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    // 8-bit sample to the 16-bit grid the backend writes.
+                    const uint16_t want = static_cast<uint16_t>(
+                        reference[base + channel] * 257u);
+                    const uint16_t got = image[base + channel];
+                    const uint32_t difference = want > got
+                        ? static_cast<uint32_t>(want - got)
+                        : static_cast<uint32_t>(got - want);
+                    max_difference = std::max(max_difference, difference);
+                }
+            }
+        }
+        if (max_difference != 0)
+            std::printf("ht: decode differs from the source by %u\n",
+                max_difference);
+        CheckEqual(max_difference, 0,
+            "ht: reversible decode reproduces the source");
+
+        // A coarser level reuses the cached level image only while it is the same
+        // level; a new level replaces it and still crops correctly.
+        const LevelInfo& coarse = adapter->Level(2);
+        DecodedTile reduced;
+        CheckStatus(adapter->DecodeTile(2, 1, 2, IVP_FORMAT_RGBA16,
+                        kDefaultMaxTilePixels, reduced, error),
+            IVP_STATUS_OK, "ht: level2 tile decodes", error);
+        CheckEqual(reduced.width, coarse.tile_width, "ht: level2 tile width");
+        CheckEqual(reduced.height, coarse.tile_height, "ht: level2 tile height");
+
+        // The level image is the whole level, so a budget that fits the tile but
+        // not the level must be refused instead of silently decoded.
+        const uint64_t tile_only =
+            static_cast<uint64_t>(info.tile_width) * info.tile_height;
+        DecodedTile refused;
+        const IvpStatus budget = adapter->DecodeTile(0, 0, 0, IVP_FORMAT_RGBA16,
+            tile_only, refused, error);
+        CheckStatus(budget, IVP_STATUS_OUT_OF_MEMORY,
+            "ht: level cannot be decoded inside a tile-sized budget", error);
+        Check(!error.empty(), "ht: budget refusal carries a message");
+    }
+
     void TestSourceOpen()
     {
         const std::string path = (DataDir() / "j2k_raw.j2k").string();
@@ -624,6 +758,7 @@ int main()
     TestLevelMapping();
     TestDecode16Bit();
     TestDecodeLevels();
+    TestHtJ2k();
     TestSourceOpen();
     TestRejections();
 

@@ -252,6 +252,49 @@ elseif(IMAGELOADER_WITH_OPENJPEG)
         "third_party/openjpeg is missing (git submodule update --init); JPEG 2000 decoding disabled")
 endif()
 
+# HTJ2K (JPEG 2000 Part 15) needs OpenJPH: OpenJPEG cannot decode HT block
+# coding, and OpenJPH has no tile or ROI selection, so the backend reconstructs a
+# whole resolution level and the adapter crops tiles out of it (see docs §7.3.4).
+set(IMAGELOADER_OPENJPH_DIR "${IMAGELOADER_THIRD_PARTY}/openjph")
+option(IMAGELOADER_WITH_OPENJPH "Build the OpenJPH HTJ2K software decoder" ON)
+if(IMAGELOADER_WITH_OPENJPH AND EXISTS "${IMAGELOADER_OPENJPH_DIR}/CMakeLists.txt")
+    # Only the library is wanted; the command line tools, the TIFF wrappers, the
+    # tests and the stream expander all pull extra targets into our build.
+    set(OJPH_BUILD_EXECUTABLES OFF CACHE BOOL "openjph: command line tools" FORCE)
+    set(OJPH_ENABLE_TIFF_SUPPORT OFF CACHE BOOL "openjph: TIFF support" FORCE)
+    set(OJPH_BUILD_TESTS OFF CACHE BOOL "openjph: tests" FORCE)
+    set(OJPH_BUILD_FUZZER OFF CACHE BOOL "openjph: fuzzer" FORCE)
+    set(OJPH_BUILD_STREAM_EXPAND OFF CACHE BOOL "openjph: stream expander" FORCE)
+    set(_imageloader_saved_openjph_shared "${BUILD_SHARED_LIBS}")
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "openjph: shared library" FORCE)
+    # Same reason as openjpeg: keep the subproject's feature probes to a compile
+    # step so our configure never blocks on linking a throwaway executable.
+    set(_imageloader_saved_openjph_try_compile "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    add_subdirectory("${IMAGELOADER_OPENJPH_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/openjph" EXCLUDE_FROM_ALL)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_imageloader_saved_openjph_try_compile}")
+    unset(_imageloader_saved_openjph_try_compile)
+    set(BUILD_SHARED_LIBS "${_imageloader_saved_openjph_shared}" CACHE BOOL
+        "openjph: shared library" FORCE)
+    unset(_imageloader_saved_openjph_shared)
+
+    if(TARGET openjph)
+        target_compile_definitions(imageloader_core PRIVATE
+            IMAGELOADER_HAVE_OPENJPH=1)
+        target_link_libraries(imageloader_core PRIVATE openjph)
+        if(MSVC)
+            # Upstream code; its warnings are not ours to fix.
+            target_compile_options(openjph PRIVATE /w)
+        endif()
+        set(IMAGELOADER_HAVE_OPENJPH_BUILT ON)
+        message(STATUS "imageloader: OpenJPH HTJ2K software decoder enabled")
+    endif()
+elseif(IMAGELOADER_WITH_OPENJPH)
+    message(WARNING
+        "third_party/openjph is missing (git submodule update --init); HTJ2K decoding disabled")
+endif()
+
 # AV1 decoding for AVIF/HEIF grid cells. dav1d has a meson build rather than a
 # CMake one, so the plugin consumes an installed static library (see
 # scripts/build_dav1d.cmd). Missing dav1d keeps the container parser and HEVC

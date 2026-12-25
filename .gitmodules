@@ -10,3 +10,6 @@
 [submodule "third_party/openjpeg"]
 	path = third_party/openjpeg
 	url = https://github.com/uclouvain/openjpeg
+[submodule "third_party/openjph"]
+	path = third_party/openjph
+	url = https://github.com/aous72/OpenJPH.git

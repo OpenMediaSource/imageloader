@@ -6,6 +6,7 @@
 #include "decoder_dav1d.h"
 #include "decoder_hevc_cpu.h"
 #include "decoder_openjpeg.h"
+#include "decoder_openjph.h"
 #ifdef IMAGELOADER_HAS_D3D11
 #include "decoder_d3d11.h"
 #endif
@@ -40,6 +41,10 @@ namespace imageloader
             Add(CreateDav1dBackend());
         if (Jpeg2000SoftwareDecoderAvailable())
             Add(CreateOpenJpegBackend());
+        // Part 15 block coding only: Part 1 codestreams stay on OpenJPEG, which can
+        // decode one tile instead of a whole resolution level.
+        if (Htj2kSoftwareDecoderAvailable())
+            Add(CreateOpenJphBackend());
     }
 
     void BackendSet::Add(std::shared_ptr<IDecodeBackend> backend)
