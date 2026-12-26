@@ -21,6 +21,13 @@ namespace imageloader
         constexpr uint64_t kMaxIndexEntries = 64ull * 1024ull * 1024ull;
         constexpr uint64_t kMaxCompressedTileBytes = 512ull * 1024ull * 1024ull;
         constexpr uint32_t kMaxIfds = 4096;
+        // A stripped TIFF has no pyramid, so one strip is the smallest unit the
+        // file itself can decode. The in-memory levels built on top of it reuse
+        // that unit: each coarse tile decodes whole source strips, which caps the
+        // working set at one strip plus one output band.
+        constexpr uint64_t kSyntheticStripBudget = 64ull * 1024ull * 1024ull;
+        constexpr uint32_t kSyntheticMaxShift = 3;
+        constexpr uint32_t kSyntheticMinDimension = 256;
 
         uint16_t Read16(const uint8_t* p, bool big_endian)
         {
@@ -133,6 +140,11 @@ namespace imageloader
             bool index_ready = false;
             std::vector<uint64_t> offsets;
             std::vector<uint64_t> counts;
+            // Non-zero on levels the adapter builds in memory from source_level
+            // (a power-of-two reduction). Such a level has no IFD, no tile
+            // offsets and no byte counts, so it must never reach the index code.
+            uint32_t synthetic_shift = 0;
+            uint32_t source_level = 0;
         };
 
         class TiffAdapter : public FormatAdapter
@@ -184,6 +196,7 @@ namespace imageloader
 
             bool ParseIfd(uint64_t offset, int depth, std::set<uint64_t>& visited,
                 std::string& error);
+            void AppendSyntheticLevels();
             bool BuildLevel(const std::map<uint16_t, TiffEntry>& entries,
                 TiffLevel& level, std::string& error);
             bool ReadUints(const TiffEntry& entry, std::vector<uint64_t>& out,
@@ -204,6 +217,9 @@ namespace imageloader
                 uint32_t actual_h, std::vector<uint8_t>& raw,
                 uint32_t& plane_w, uint32_t& plane_h, uint64_t& bytes_read,
                 std::string& error);
+            IvpStatus DecodeSyntheticTile(uint32_t level_index, uint32_t tx,
+                uint32_t ty, uint32_t format, uint64_t max_pixels,
+                DecodedTile& out, std::string& error);
 
             std::shared_ptr<FileReader> file_;
             bool big_tiff_ = false;
@@ -701,7 +717,72 @@ namespace imageloader
                     levels_[i].info.flags &= ~IVP_LOAD_LEVEL_HARDWARE_CANDIDATE;
                 }
             }
+            else
+            {
+                AppendSyntheticLevels();
+            }
             return true;
+        }
+
+        void TiffAdapter::AppendSyntheticLevels()
+        {
+            // Only the single-directory, strip-based case is worth bridging: a
+            // tiled file already random-accesses at a small grain, a planar file
+            // would need every plane recombined per level, and an unsupported
+            // pixel format has no decodable source to average.
+            // Copied by value: appending reallocates levels_ and would dangle a
+            // reference into it while the loop still reads the base geometry.
+            const TiffLevel base = levels_[0];
+            if (base.is_tiled || base.rows_per_strip == 0 || base.planar == 2)
+                return;
+            if (base.info.tiles_x != 1)
+                return;
+            if (!IsSupportedOutputFormat(base.info.format))
+                return;
+            if (base.info.compression == IVP_LOAD_CODEC_UNKNOWN)
+                return;
+            const uint32_t bpp = FormatBytesPerPixel(base.info.format);
+            if (bpp == 0)
+                return;
+            // Every coarse tile decodes at least one full source strip, so refuse
+            // to build levels that could never be served inside the budget.
+            if (static_cast<uint64_t>(base.info.width) * base.info.tile_height *
+                    bpp > kSyntheticStripBudget)
+                return;
+
+            for (uint32_t shift = 1; shift <= kSyntheticMaxShift; ++shift)
+            {
+                const uint32_t factor = 1u << shift;
+                const uint32_t width = (base.info.width + factor - 1) / factor;
+                const uint32_t height = (base.info.height + factor - 1) / factor;
+                if (width < kSyntheticMinDimension || height < kSyntheticMinDimension)
+                    break;
+                TiffLevel level;
+                level.info.width = width;
+                level.info.height = height;
+                level.info.tile_width = width;
+                level.info.tile_height = std::max(1u, base.info.tile_height / factor);
+                level.info.tiles_x = 1;
+                level.info.tiles_y =
+                    (height + level.info.tile_height - 1) / level.info.tile_height;
+                level.info.format = base.info.format;
+                level.info.compression = base.info.compression;
+                // Denormalised from the source: a reduced level is computed here,
+                // so it is neither a file level nor a hardware candidate.
+                level.info.flags = 0;
+                level.compression_tiff = base.compression_tiff;
+                level.photometric = base.photometric;
+                level.samples = base.samples;
+                level.bits = base.bits;
+                level.bits_uniform = true;
+                level.bits_supported = true;
+                level.planar = 1;
+                level.rows_per_strip = level.info.tile_height;
+                level.index_ready = true;
+                level.synthetic_shift = shift;
+                level.source_level = 0;
+                levels_.push_back(std::move(level));
+            }
         }
 
         bool TiffAdapter::EnsureTileIndex(uint32_t level_index, std::string& error)
@@ -719,6 +800,12 @@ namespace imageloader
                 return false;
             }
             TiffLevel& level = levels_[level_index];
+            if (level.synthetic_shift != 0)
+            {
+                // Built in memory: there is nothing in the file to index.
+                level.index_ready = true;
+                return true;
+            }
             if (level.index_ready)
                 return true;
             const uint64_t blocks = static_cast<uint64_t>(level.info.tiles_x) *
@@ -774,6 +861,16 @@ namespace imageloader
             uint32_t tx, uint32_t ty, TileLocation& out, std::string& error)
         {
             std::lock_guard<std::mutex> lock(index_mutex_);
+            if (level_index >= levels_.size())
+            {
+                error = "level index out of range";
+                return false;
+            }
+            if (levels_[level_index].synthetic_shift != 0)
+            {
+                error = "synthetic TIFF level has no file location";
+                return false;
+            }
             if (!EnsureTileIndexLocked(level_index, error))
                 return false;
             const TiffLevel& level = levels_[level_index];
@@ -1096,6 +1193,9 @@ namespace imageloader
                 return IVP_STATUS_INVALID_ARGUMENT;
             }
             TiffLevel& level = levels_[level_index];
+            if (level.synthetic_shift != 0)
+                return DecodeSyntheticTile(level_index, tx, ty, format,
+                    max_pixels, out, error);
             if (tx >= level.info.tiles_x || ty >= level.info.tiles_y)
             {
                 error = "tile coordinate out of range";
@@ -1324,6 +1424,184 @@ namespace imageloader
                         end - start).count());
             }
             return status;
+        }
+
+        // A synthesised level is a power-of-two reduction of a level whose tiles
+        // are strips. One coarse tile therefore maps onto a fixed band of source
+        // strips, and the band is box-filtered while it streams, so only one
+        // source strip and one output band are resident at a time.
+        IvpStatus TiffAdapter::DecodeSyntheticTile(uint32_t level_index,
+            uint32_t tx, uint32_t ty, uint32_t format, uint64_t max_pixels,
+            DecodedTile& out, std::string& error)
+        {
+            const TiffLevel& level = levels_[level_index];
+            if (level.source_level >= levels_.size())
+            {
+                error = "synthetic TIFF level has no source level";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            const TiffLevel& source = levels_[level.source_level];
+            if (source.synthetic_shift != 0)
+            {
+                error = "synthetic TIFF level points at another synthetic level";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            const uint32_t factor = 1u << level.synthetic_shift;
+            if (tx >= level.info.tiles_x || ty >= level.info.tiles_y)
+            {
+                error = "tile coordinate out of range";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            const uint32_t actual_w = std::min(level.info.tile_width,
+                level.info.width - tx * level.info.tile_width);
+            const uint32_t actual_h = std::min(level.info.tile_height,
+                level.info.height - ty * level.info.tile_height);
+            const uint64_t limit = max_pixels != 0 ? max_pixels
+                                                   : kDefaultMaxTilePixels;
+            if (static_cast<uint64_t>(actual_w) * actual_h > limit)
+            {
+                error = "tile exceeds max_tile_pixels";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            const uint32_t target_format = format == IVP_FORMAT_UNKNOWN
+                ? level.info.format
+                : format;
+            if (!IsSupportedOutputFormat(target_format))
+            {
+                error = "requested output format is not supported";
+                return IVP_STATUS_UNSUPPORTED;
+            }
+            const LevelInfo& src = source.info;
+            if (src.width == 0 || src.height == 0 || src.tile_height == 0)
+            {
+                error = "synthetic TIFF source level has no strips";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            const uint32_t bpp = FormatBytesPerPixel(target_format);
+            const uint32_t src_strip_h = src.tile_height;
+            const uint64_t src_x0 = static_cast<uint64_t>(tx) *
+                level.info.tile_width * factor;
+            const uint32_t y0 = ty * level.info.tile_height * factor;
+            if (y0 >= src.height)
+            {
+                error = "tile coordinate out of range";
+                return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            const uint32_t y1 = std::min(src.height, y0 + actual_h * factor);
+
+            // The right and bottom edges cover fewer source pixels, so the
+            // divisor of the box filter is a per-column count times the number of
+            // accumulated rows.
+            std::vector<uint32_t> col_count(actual_w, 1);
+            for (uint32_t ox = 0; ox < actual_w; ++ox)
+            {
+                const uint64_t cx = src_x0 + static_cast<uint64_t>(ox) * factor;
+                if (cx < src.width)
+                {
+                    col_count[ox] = static_cast<uint32_t>(
+                        std::min<uint64_t>(factor, src.width - cx));
+                }
+            }
+
+            out = DecodedTile{};
+            out.width = actual_w;
+            out.height = actual_h;
+            out.format = target_format;
+            out.stride = actual_w * bpp;
+            out.pixels.assign(static_cast<size_t>(out.stride) * actual_h, 0);
+
+            std::vector<uint64_t> accum(static_cast<size_t>(actual_w) * 4u, 0);
+            uint32_t accum_rows = 0;
+            uint32_t out_row = 0;
+            uint64_t bytes_read = 0;
+            const auto start = std::chrono::steady_clock::now();
+            const uint32_t first_strip = y0 / src_strip_h;
+            const uint32_t last_strip = (y1 + src_strip_h - 1) / src_strip_h;
+            for (uint32_t strip_index = first_strip;
+                strip_index < last_strip && out_row < actual_h; ++strip_index)
+            {
+                DecodedTile strip;
+                std::string strip_error;
+                // Recursion is one level deep by construction: source_level is
+                // always a file directory, never a synthesised one.
+                const IvpStatus status = DecodeTile(level.source_level, 0,
+                    strip_index, src.format, 0, strip, strip_error);
+                if (status != IVP_STATUS_OK)
+                {
+                    error = strip_error.empty()
+                        ? "synthetic TIFF source strip failed"
+                        : strip_error;
+                    return status;
+                }
+                bytes_read += strip.source_bytes;
+                const uint32_t strip_y0 = strip_index * src_strip_h;
+                const uint32_t row_begin = std::max(y0, strip_y0);
+                const uint32_t row_end = std::min(y1, strip_y0 + strip.height);
+                for (uint32_t y = row_begin; y < row_end; ++y)
+                {
+                    const uint32_t in_strip = y - strip_y0;
+                    for (uint32_t ox = 0; ox < actual_w; ++ox)
+                    {
+                        const uint64_t cx = src_x0 +
+                            static_cast<uint64_t>(ox) * factor;
+                        if (cx >= src.width)
+                            break;
+                        uint64_t* a = accum.data() + static_cast<size_t>(ox) * 4u;
+                        for (uint32_t k = 0; k < col_count[ox]; ++k)
+                        {
+                            Rgba16 pixel{};
+                            if (!ReadRgba16(strip,
+                                    static_cast<uint32_t>(cx) + k, in_strip,
+                                    pixel))
+                            {
+                                error = "synthetic TIFF source strip is short";
+                                return IVP_STATUS_PLUGIN_ERROR;
+                            }
+                            a[0] += pixel.r;
+                            a[1] += pixel.g;
+                            a[2] += pixel.b;
+                            a[3] += pixel.a;
+                        }
+                    }
+                    // Flush on a completed block, or on the last source row when
+                    // the level height is not a whole multiple of the reduction.
+                    if (++accum_rows == factor || y + 1 == y1)
+                    {
+                        uint8_t* row = out.pixels.data() +
+                            static_cast<size_t>(out_row) * out.stride;
+                        for (uint32_t ox = 0; ox < actual_w; ++ox)
+                        {
+                            const uint64_t n =
+                                static_cast<uint64_t>(col_count[ox]) * accum_rows;
+                            const uint64_t half = n / 2;
+                            const uint64_t* a =
+                                accum.data() + static_cast<size_t>(ox) * 4u;
+                            Rgba16 pixel{};
+                            pixel.r = static_cast<uint16_t>((a[0] + half) / n);
+                            pixel.g = static_cast<uint16_t>((a[1] + half) / n);
+                            pixel.b = static_cast<uint16_t>((a[2] + half) / n);
+                            pixel.a = static_cast<uint16_t>((a[3] + half) / n);
+                            WriteRgba16(target_format, row, ox, pixel);
+                        }
+                        std::fill(accum.begin(), accum.end(), uint64_t{0});
+                        accum_rows = 0;
+                        ++out_row;
+                        if (out_row == actual_h)
+                            break;
+                    }
+                }
+            }
+            if (out_row != actual_h)
+            {
+                error = "synthetic TIFF level geometry is inconsistent";
+                return IVP_STATUS_PLUGIN_ERROR;
+            }
+            const auto end = std::chrono::steady_clock::now();
+            out.decode_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    end - start).count());
+            out.source_bytes = bytes_read;
+            return IVP_STATUS_OK;
         }
     } // namespace
 

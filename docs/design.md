@@ -563,7 +563,7 @@ enum
 | 格式 | 随机访问单位 | 低分辨率能力 | 大图主路径 |
 | --- | --- | --- | --- |
 | BigTIFF tiled | tile（`TileOffsets`/`TileByteCounts`） | SubIFD/多 IFD 原生金字塔 | 直接按 tile/层解码 |
-| TIFF stripped | 行带，无独立 tile | 无 | 按行带解码 + 自建金字塔（v0.3） |
+| TIFF stripped | 行带，无独立 tile | 无（插件自建 1/2、1/4、1/8） | 按行带解码 + 内存金字塔（13.2.1） |
 | JPEG 2000 / HTJ2K | codestream tile | DWT 分辨率层（2^n） | tile + resolution factor 局部解码 |
 | JPEG XL | preview/DC/渐进；group 非公共 API | preview/DC/progressive | 预算内整帧缓存；否则预瓦片或 v0.5 group-selective |
 | AVIF/HEIF grid | grid cell（独立 AV1/HEVC 帧） | 可选 `thmb` 缩略项 | 按 cell 解码，视口只覆盖所需 cell |
@@ -599,6 +599,17 @@ enum
 - 边缘 tile 按真实宽高输出，不补黑边；压缩数据解码尺寸大于声明 tile 或超出预算时拒绝该块。
 
 **分期**：v0.1 打通 tiled BigTIFF + 未压缩/基础 JPEG CPU 路径；v0.2 接入 JPEG 硬件路径与 Deflate/LZW/PackBits；v0.3 接入 J2K/HTJ2K 与 SVS/OME-TIFF/DICOM WSI 的 SubIFD/多帧索引。
+
+#### 13.2.1 stripped TIFF 的内存金字塔
+
+stripped TIFF 的行带是文件里唯一可寻址单位，因此缩小视图过去只能整幅读 level 0。`format_tiff.cpp` 现在在解析完成后为这类文件补一层内存金字塔（P2-3）：
+
+- **触发条件**：只有一个可读 IFD（没有 SubIFD/多 IFD 链）、不是 tiled、`PlanarConfiguration = 1`、层 0 的 `tiles_x = 1`、像素格式在本节支持范围内，且单条行带的解码字节数不超过 64 MiB（`kSyntheticStripBudget`）。tiled 文件本身已有小块随机访问，planar 文件要按平面重组，都不生成。
+- **层级**：按 2 的幂追加 1/2、1/4、1/8，最多 3 级（`kSyntheticMaxShift`），且当某一级任一边小于 256 像素（`kSyntheticMinDimension`）时停止，避免为小图堆出无用的稀疏层。
+- **几何**：合成层的 `tile_width` 取整幅宽、`tile_height` 取 `行带高 >> shift`，即一级的一行带正好对应源级 `2^shift` 条行带；宽高按向上取整换算，行带号与源行带对齐，不做二次分摊。
+- **解码**：`DecodeSyntheticTile` 按输出行带定位源行带区间，逐条调用源级的 `DecodeTile`（走同一条 JPEG/J2K/未压缩 + 调色板/光度转换路径），做 `2^shift × 2^shift` 盒式均值后写回目标格式；右/下边缘按实际覆盖范围缩小除数，不补黑边、不复制边缘像素。峰值内存是「一条源行带 + 一个输出行带 + 一列累加器」，与层数无关。
+- **契约语义**：合成层不写 `IVP_LOAD_LEVEL_NATIVE_PYRAMID`，也不置 `IVP_LOAD_SOURCE_NATIVE_PYRAMID`——它们不是文件里的层；`EnsureTileIndex` 对合成层直接返回成功，`GetTileLocation` 明确报「synthetic TIFF level has no file location」。宿主看到 `level_count > 1` 仍可按 8.2 选层，`READ_VIEW` 因此能落到 1/2、1/4、1/8 层。
+- **限制**：行带过大（单条超预算）或整幅只有一条行带的文件不会生成金字塔，仍走 13.6 的降级/`NEEDS_PRETILE`；合成层每次 `READ_VIEW` 都要回源解码对应行带，命中依赖 tile cache，不做持久化（与 13.1「首版不持久化自建金字塔」一致）。
 
 ### 13.3 JPEG 2000 解码方案
 
@@ -703,7 +714,7 @@ enum
 | 输入形态 | `DRAFT` | `NORMAL/HIGH` | 超预算 |
 | --- | --- | --- | --- |
 | BigTIFF tiled + SubIFD/多 IFD | 选低层或直接 tile | 选满足目标分辨率的最小层 | 返回覆盖范围与预算诊断 |
-| BigTIFF stripped | 稀疏行带采样 | 行带解码 + 自建内存金字塔 | 按 6.3 明确降级/拒绝 |
+| BigTIFF stripped | 稀疏行带采样 | 行带解码 + 内存金字塔（13.2.1） | 按 6.3 明确降级/拒绝；行带超预算时不建层 |
 | JP2/J2K/JPH | 低 resolution factor | tile + 选层 resolution factor | 仍按 tile 局部解码；不整幅解 |
 | JPEG XL | preview/DC/低渐进层，`APPROXIMATE` | 预算内整帧缓存/内存金字塔；否则预瓦片 | `NEEDS_PRETILE`；不静默整幅解 |
 | AVIF/HEIF grid | 抽样 cell 或 `thmb` | 只解覆盖视口的 cell + 选层 | 减少并发 cell、降级或返回预算诊断 |
@@ -721,7 +732,7 @@ enum
 | 容器 | 原生分块 | 原生金字塔/低分辨率 | 阶段 |
 | --- | --- | --- | --- |
 | BigTIFF（tiled） | 是 | SubIFD/多 IFD（视源而定） | v0.1 |
-| TIFF（stripped） | 否 | 否 | v0.3（按行带解码 + 自建层） |
+| TIFF（stripped） | 否 | 插件内存金字塔 1/2、1/4、1/8（13.2.1） | v0.3 |
 | SVS / Aperio | 是 | 是 | v0.3 |
 | OME-TIFF | 是 | 是 | v0.3 |
 | DICOM WSI（JPEG / HTJ2K） | 是 | 是 | v0.3 |
@@ -777,7 +788,7 @@ enum
 6. **硬件后端策略**：D3D11 与 D3D12 的默认优先级、NVDEC/NVJPEG 是否默认启用、驱动黑名单与探测超时，需要在 v0.2 基准测试后定稿。
 7. **跨进程 GPU 共享**：当前最终视口必须回读共享内存；是否需要 GPU 纹理/外部内存共享扩展，取决于宿主合成路径与 4K/8K 帧率实测。
 8. **视口契约细节**：`NATIVE_CROP` 与 `ALLOW_UPSCALE` 的宿主使用流程、渐进式 UI 如何组织 `view_id`、是否返回局部更新矩形，需要与宿主 App 联调确认。
-9. **自建金字塔**：stripped TIFF/单块 JPEG 的自动金字塔生成时机、临时存储与耗时提示，待 v0.3 评估。
+9. **自建金字塔**：已落地 stripped TIFF 的内存路径（13.2.1，按行带盒式降采样，仅内存、不写盘）；尚未定的是临时存储/持久化（与第 3 条合并考虑），以及单块 JPEG 是否共用同一套合成逻辑。
 10. **无原生随机访问格式的预处理**：JPEG XL 与非 grid AVIF/HEIF 的预瓦片由谁生成、是否允许离线工具/旁路缓存、`NEEDS_PRETILE` 的宿主 UX；v0.4 先在预算内建内存金字塔，v0.5 再评估 group-selective 与持久化。
 11. **HEVC 解码依赖与专利**：CPU 解码库选择（系统 MFT/可选第三方库）、许可证、是否静态链接、硬件不可用时的行为，需要在 v0.4 前确认。
 12. **JPEG XL group-selective**：是否采用自研 codestream 索引/内部 API 及其维护成本，待 v0.5 验证后再定。
@@ -886,7 +897,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 | --- | --- | --- |
 | P2-1 ◐ | JPEG 2000/HTJ2K 缺位：`source.cpp` 原先直接返回不支持 | 已完成第一步（容器与分级探测）：`src/format_jpeg2000.*` 解析 JP2 box / 裸 codestream、`SIZ`/`COD` 与 SOT tile-part 索引，DWT 分辨率层映射成契约层（`RESOLUTION_LEVELS` + `footprint = 2^r`），`PROBE`/`OPEN` 不解像素。已完成第二步（OpenJPEG 像素）：`third_party/openjpeg`（v2.5.3 子模块）+ `src/decode/decoder_openjpeg.*` 以 CPU 后端注册，适配器拼“主头 + 该 tile 的 tile-part + `EOC`”迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 按整幅 grid 返回，不可用于单 tile），按层设 `opj_set_decoded_resolution_factor`；`DecodeBlockRequest` 为此加 `resolution_reduction`/`tile_index`；16 位夹具与 ffmpeg `rgb48be` 逐通道比对（max ≤ 2）、level 0/3/6 尺寸与重复一致性已进 `ctest`（5/5）。已完成第三步（HTJ2K 像素）：`third_party/openjph`（`0.33.0` 子模块）+ `src/decode/decoder_openjph.*` 只声称 `IVP_LOAD_CODEC_HTJ2K`，因 OpenJPH 无 tile/ROI 选择，适配器改为“整层缩小图解码（`restrict_input_resolution`）+ 按 `(tx,ty)` 裁剪 + 同层缓存”，层像素/码流超预算返回 `OUT_OF_MEMORY` → 会话层 `NEEDS_PRETILE`；`j2k_ht.jph` 可逆夹具 12 tile 拼回整幅与源逐通道完全一致（容差 0），见 §7.3.4。已完成第四步（TIFF 内嵌 J2K/HTJ2K）：`LocateJpeg2000Payload` 在内存里按 box 长度定位 `jp2c` 并读 `SIZ`，`TiffAdapter::DecodeJpeg2000Tile` 把每个 TIFF tile 当单 tile 码流交给 OpenJPEG/OpenJPH（按 `Rsiz` 选后端），校验码流宽高与 TIFF tile 尺寸一致；`tiff_j2k.tif`（33005）12 个 tile 拼回整幅与源完全一致，`tiff_j2k_ycbcr.tif`（33003，样本本身是 RGB）按“标签 + photometric 一致才做 sYCC”的规则严格相等。已完成第五步（色彩/调色板/区域）：`colr`（enumCS 16/17/18）、`cdef`（Typ 1 alpha，Typ 2 拒绝）、`pclr`/`cmap`（单索引展开）解析进 `Jpeg2000Header` 并经 `DecodeBlockRequest` 透传，sYCC 按 T.800 附录 E 逆变换（`j2k_rgb16.jp2` 改标 enumCS 18 后与测试内独立算出的期望值逐通道差 0），视口裁剪走 `DecodeRegion` → `opj_set_decode_area`（全层窗口解码与整 tile 裁剪逐字节一致），最粗层 tile 不足 1 样本时改走整层解码 + 裁剪（`kWholeImageTile`）。剩余：ICC（method 2）、DICOM WSI 分片、JPEG XL。契约无需再改：`sdk-v1.4.0` 已给出 `IVP_LOAD_CONTAINER_JPEG2000 = 4`、`IVP_LOAD_CODEC_JPEG2000 = 11`、`HTJ2K = 12`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS = 0x4`、`IVP_LOAD_LEVEL_PREVIEW_AVAILABLE = 0x20`（旧文本称「4 空缺 / 11、12 空缺」已过时） |
 | P2-2 ◐ | SVS/OME-TIFF/DICOM WSI 的层语义与内嵌 J2K | TIFF 内嵌 J2K/HTJ2K 像素已接（`format_tiff` 33004/33005/34712：每 tile 一份 JP2/JPH，`LocateJpeg2000Payload` 定位码流后按 `Rsiz` 路由后端；33003 已按 sYCC 解，仅当 photometric 声明 YCbCr 时生效）；仍缺：SVS 专有层标签与 OME-TIFF 多分辨率语义对齐、`format_dicom.*` 分片 |
-| P2-3 | stripped TIFF 无自建内存金字塔 | `format_tiff.cpp` 行带解码 + 降采样层 |
+| P2-3 ✅ | stripped TIFF 无自建内存金字塔 | 已完成：`format_tiff.cpp` 为单 IFD、非 tiled、`tiles_x = 1` 的行带文件追加 1/2、1/4、1/8 三级内存层（`kSyntheticMaxShift = 3`、`kSyntheticMinDimension = 256`、`kSyntheticStripBudget = 64 MiB`），层几何取「整幅宽 × (行带高 >> shift)」，`DecodeSyntheticTile` 按输出行带定位源行带、逐条走源级 `DecodeTile` 并做 `2^shift × 2^shift` 盒式均值，右/下边缘按实际覆盖缩小除数；合成层不带 `IVP_LOAD_LEVEL_NATIVE_PYRAMID`/`IVP_LOAD_SOURCE_NATIVE_PYRAMID`，`EnsureTileIndex` 直接成功、`GetTileLocation` 明确报无文件位置，tiled/planar/行带超预算/小图不生成。测试：`decode_test` 用 1027×1027（strip 16 行、奇数边）验证级数 3、半级/四级几何与 `tiles_y`、半级与边缘块等于 2×2 盒式均值（容差 1）、四级等于 4×4 均值、越界瓦片拒绝，以及 `READ_VIEW` 四分之一视口落到 level 2；tiled 1024² 与 128² 仍单层。详见 §13.2.1 |
 | P2-4 ◐ | JPEG XL/AVIF/HEIF/WebP 与 `NEEDS_PRETILE` 路径 | AVIF/HEIF 与 dav1d 已完成（P1-8）；JPEG XL 容器与 SizeHeader 探测已完成（`format_jpegxl.*`，`PROBE` 不解 group，`jxlp` 按序号拼接，无 libjxl 后端时 `UNSUPPORTED`）；剩余 `decoder_libjxl.cpp`、ImageMetadata 位深/alpha/preview 字段、WebP 与 `thmb` 预览 |
 
 **P3（发布与文档）**：`package_imageloader_plugin` 打包目标与 LICENSE 汇总；`shaders/` 随 P1-2 落地；许可门禁策略未定，先不照抄 imagegl-plugin 的 licchk 流程。

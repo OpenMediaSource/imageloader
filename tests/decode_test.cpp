@@ -639,6 +639,100 @@ namespace
         return BuildClassicTiff(spec);
     }
 
+    // Deterministic pattern whose 2x2 and 4x4 averages differ from every single
+    // source sample, so a box-filtered level cannot pass by copying a pixel.
+    std::array<uint8_t, 3> SynthPatternPixel(uint32_t x, uint32_t y)
+    {
+        return {static_cast<uint8_t>((x * 7u + y * 13u) % 251u),
+            static_cast<uint8_t>((x * 29u + y * 5u) % 241u),
+            static_cast<uint8_t>((x * 3u + y * 47u) % 239u)};
+    }
+
+    std::vector<uint8_t> MakeSyntheticPyramidTiff(uint32_t width = 1027,
+        uint32_t height = 1027, uint32_t rows_per_strip = 16, bool tiled = false)
+    {
+        TiffSpec spec;
+        spec.width = width;
+        spec.height = height;
+        spec.tiled = tiled;
+        if (tiled)
+        {
+            const uint32_t tile = 512;
+            spec.tile_width = tile;
+            spec.tile_height = tile;
+            for (uint32_t ty = 0; ty < height / tile; ++ty)
+                for (uint32_t tx = 0; tx < width / tile; ++tx)
+                {
+                    std::vector<uint8_t> raw;
+                    for (uint32_t y = 0; y < tile; ++y)
+                        for (uint32_t x = 0; x < tile; ++x)
+                        {
+                            const auto p = SynthPatternPixel(tx * tile + x,
+                                ty * tile + y);
+                            raw.insert(raw.end(), p.begin(), p.end());
+                        }
+                    spec.blocks.push_back(std::move(raw));
+                }
+            return BuildClassicTiff(spec);
+        }
+        spec.tile_width = width;
+        spec.tile_height = rows_per_strip;
+        for (uint32_t y0 = 0; y0 < height; y0 += rows_per_strip)
+        {
+            const uint32_t rows = std::min(rows_per_strip, height - y0);
+            std::vector<uint8_t> raw;
+            for (uint32_t y = 0; y < rows; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                {
+                    const auto p = SynthPatternPixel(x, y0 + y);
+                    raw.insert(raw.end(), p.begin(), p.end());
+                }
+            spec.blocks.push_back(std::move(raw));
+        }
+        return BuildClassicTiff(spec);
+    }
+
+    constexpr uint32_t kSynthWidth = 1027;
+    constexpr uint32_t kSynthHeight = 1027;
+
+    // Largest 8-bit difference between a decoded reduced level tile and the exact
+    // box average of the source block it covers. One step of slack covers the
+    // 16-bit rounding the decoder does before packing back to 8 bits.
+    int MaxBoxError(const std::vector<uint8_t>& tile, const IvpBufferDesc& desc,
+        uint32_t shift, uint32_t first_row)
+    {
+        const uint32_t factor = 1u << shift;
+        const uint32_t rows = static_cast<uint32_t>(desc.height);
+        const uint32_t cols = static_cast<uint32_t>(desc.width);
+        int worst = 0;
+        for (uint32_t y = 0; y < rows; ++y)
+            for (uint32_t x = 0; x < cols; ++x)
+                for (uint32_t c = 0; c < 3; ++c)
+                {
+                    uint32_t sum = 0;
+                    uint32_t count = 0;
+                    for (uint32_t dy = 0; dy < factor; ++dy)
+                        for (uint32_t dx = 0; dx < factor; ++dx)
+                        {
+                            const uint32_t sx = x * factor + dx;
+                            const uint32_t sy = (first_row + y) * factor + dy;
+                            if (sx >= kSynthWidth || sy >= kSynthHeight)
+                                continue;
+                            sum += SynthPatternPixel(sx, sy)[c];
+                            ++count;
+                        }
+                    if (count == 0)
+                        continue;
+                    const int want = static_cast<int>((sum + count / 2) / count);
+                    const int got = tile[(static_cast<size_t>(y) * cols + x) * 3 + c];
+                    int diff = got - want;
+                    if (diff < 0)
+                        diff = -diff;
+                    worst = std::max(worst, diff);
+                }
+        return worst;
+    }
+
     std::vector<uint8_t> MakePaletteTiff()
     {
         TiffSpec spec;
@@ -2770,6 +2864,126 @@ int main()
                 err) == IVP_STATUS_INVALID_ARGUMENT, "strip rejects tile x=1");
         CloseHandle(session, h);
         std::filesystem::remove(strip_path);
+    }
+
+    {
+        // A stripped TIFF with no SubIFD chain now carries an in-memory pyramid,
+        // so a zoomed-out READ_VIEW stops decoding every strip at full resolution.
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_synthetic_pyramid.tif").string();
+        const std::vector<uint8_t> file = MakeSyntheticPyramidTiff();
+        ProbeResult probe;
+        Check(DoProbe(session, path, file, probe),
+            "stripped pyramid probe succeeds");
+        Check(probe.desc.level_count == 3, "stripped TIFF gains synthetic levels");
+        Check(probe.levels[0].width == kSynthWidth &&
+                probe.levels[0].height == kSynthHeight &&
+                probe.levels[0].tile_width == kSynthWidth &&
+                probe.levels[0].tile_height == 16,
+            "synthetic pyramid leaves level 0 untouched");
+        Check(probe.levels[1].width == 514 && probe.levels[1].height == 514 &&
+                probe.levels[1].tile_width == 514 &&
+                probe.levels[1].tile_height == 8 && probe.levels[1].tiles_y == 65,
+            "half level geometry follows the strip height");
+        Check(probe.levels[2].width == 257 && probe.levels[2].height == 257 &&
+                probe.levels[2].tile_height == 4 && probe.levels[2].tiles_y == 65,
+            "quarter level geometry follows the strip height");
+        Check((probe.levels[1].flags & IVP_LOAD_LEVEL_NATIVE_PYRAMID) == 0 &&
+                (probe.desc.flags & IVP_LOAD_SOURCE_NATIVE_PYRAMID) == 0,
+            "synthetic levels are not reported as file levels");
+
+        uint32_t h = 0;
+        IvpLoadInstanceDesc inst{};
+        Check(OpenTempFile(session, path, file, h, inst),
+            "stripped pyramid open succeeds");
+        std::vector<uint8_t> pixels;
+        IvpBufferDesc d{};
+        std::string err;
+        Check(ReadTileGeneric(session, h, 1, 0, 0, IVP_FORMAT_RGB8, pixels, d, err,
+                static_cast<size_t>(514) * 8 * 3) == IVP_STATUS_OK,
+            "half level tile decodes");
+        Check(d.width == 514 && d.height == 8 && d.format == IVP_FORMAT_RGB8,
+            "half level tile descriptor");
+        Check(MaxBoxError(pixels, d, 1, 0) <= 1,
+            "half level is the 2x2 box average");
+        // Last tile of the half level covers three source rows and a single
+        // source column, which is where the edge clipping has to be exact.
+        Check(ReadTileGeneric(session, h, 1, 0, 64, IVP_FORMAT_RGB8, pixels, d,
+                err, static_cast<size_t>(514) * 2 * 3) == IVP_STATUS_OK,
+            "half level edge tile decodes");
+        Check(d.width == 514 && d.height == 2, "half level edge tile descriptor");
+        Check(MaxBoxError(pixels, d, 1, 512) <= 1,
+            "half level edge tile clips instead of inventing pixels");
+
+        Check(ReadTileGeneric(session, h, 2, 0, 0, IVP_FORMAT_RGB8, pixels, d, err,
+                static_cast<size_t>(257) * 4 * 3) == IVP_STATUS_OK,
+            "quarter level tile decodes");
+        Check(d.width == 257 && d.height == 4, "quarter level tile descriptor");
+        Check(MaxBoxError(pixels, d, 2, 0) <= 1,
+            "quarter level is the 4x4 box average");
+        Check(ReadTileGeneric(session, h, 2, 0, 65, IVP_FORMAT_RGB8, pixels, d,
+                err) == IVP_STATUS_INVALID_ARGUMENT,
+            "quarter level rejects tile past the grid");
+
+        // End to end: a quarter-scale viewport must land on the synthesised level
+        // instead of decoding level 0 at full resolution.
+        IvpLoadViewRequest vr{};
+        vr.struct_size = sizeof(vr);
+        vr.handle = h;
+        vr.view_id = 1;
+        vr.src_width = static_cast<double>(kSynthWidth);
+        vr.src_height = static_cast<double>(kSynthHeight);
+        vr.dst_width = 257;
+        vr.dst_height = 257;
+        vr.format = IVP_FORMAT_RGB8;
+        std::vector<uint8_t> view_pixels(
+            static_cast<size_t>(vr.dst_width) * vr.dst_height * 3, 0);
+        IvpLoadViewInfo vinfo{};
+        IvpBuffer vb[2] = {};
+        vb[0].desc.struct_size = sizeof(IvpBufferDesc);
+        vb[0].desc.role = IVP_ROLE_OUTPUT;
+        vb[0].desc.size = view_pixels.size();
+        vb[0].data = view_pixels.data();
+        vb[1].desc.struct_size = sizeof(IvpBufferDesc);
+        vb[1].desc.role = IVP_ROLE_OUTPUT;
+        vb[1].desc.size = sizeof(vinfo);
+        vb[1].data = &vinfo;
+        IvpConfigBlob vcfg{};
+        vcfg.kind = IVP_LOAD_CONFIG_READ_VIEW;
+        vcfg.size = sizeof(vr);
+        vcfg.data = &vr;
+        IvpInvokeResponse vresp{};
+        Check(Call(session, IVP_LOAD_READ_VIEW, vcfg, vb, 2, vresp) ==
+                IVP_STATUS_OK,
+            "read_view succeeds on the synthetic pyramid");
+        Check(vinfo.level == 2, "read_view picks the quarter level");
+        CloseHandle(session, h);
+        std::filesystem::remove(path);
+    }
+
+    {
+        // A tiled file already random-accesses at tile granularity, and an image
+        // below the coarse-level floor has nothing to gain, so neither gets a
+        // synthesised pyramid.
+        const std::string tiled_path = (std::filesystem::temp_directory_path() /
+            "imageloader_no_synth_tiled.tif").string();
+        ProbeResult tiled_probe;
+        Check(DoProbe(session, tiled_path,
+                MakeSyntheticPyramidTiff(1024, 1024, 16, true), tiled_probe),
+            "tiled large TIFF probe succeeds");
+        Check(tiled_probe.desc.level_count == 1,
+            "tiled TIFF does not get synthetic levels");
+        std::filesystem::remove(tiled_path);
+
+        const std::string small_path = (std::filesystem::temp_directory_path() /
+            "imageloader_no_synth_small.tif").string();
+        ProbeResult small_probe;
+        Check(DoProbe(session, small_path,
+                MakeSyntheticPyramidTiff(128, 128, 16, false), small_probe),
+            "small strip TIFF probe succeeds");
+        Check(small_probe.desc.level_count == 1,
+            "small stripped TIFF stays single level");
+        std::filesystem::remove(small_path);
     }
 
     {
