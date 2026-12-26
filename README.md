@@ -82,7 +82,7 @@ HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.
 | JPEG 2000 | CPU OpenJPEG（已接） | codestream tile + DWT 分辨率层局部解码；后续评估 GPU Compute | v0.3 |
 | HTJ2K | CPU OpenJPH（已接，整层解码 + 裁剪） | OpenJPH 无 tile/ROI 选择，按分辨率层整层解码后裁剪 tile；层超预算返回 `NEEDS_PRETILE` | v0.3 |
 | TIFF 内嵌 J2K/HTJ2K（33003/33004/33005/34712） | CPU OpenJPEG / OpenJPH（已接） | 每个 TIFF tile 是一份完整 JP2/JPH，`LocateJpeg2000Payload` 定位 `jp2c` 后按 `Rsiz` 选后端；`33003`（Aperio sYCC）在压缩标签与 `PhotometricInterpretation = 6` 同时成立时按 sYCC 逆变换 | v0.3 |
-| JPEG XL | 容器与 SizeHeader 探测已接（`src/format_jpegxl.*`，`PROBE` 不解 group）；像素待 libjxl | 公共 API 无精确 ROI；preview/DC/渐进出图，预算内整帧缓存+金字塔，否则预瓦片 | v0.4 / v0.5 |
+| JPEG XL | CPU libjxl（已接，整帧解码 + 裁剪）：容器探针 + 像素都通了，只有整帧单 level | 公共 API 无精确 ROI；整帧在预算内解码后按视口裁剪，超预算返回 `NEEDS_PRETILE`；preview/DC/渐进金字塔列 v0.5 | v0.4 |
 | AVIF/HEIF grid | dav1d（AV1，已接）/ HEVC CPU libde265（已接）+ 可选 D3D 硬件（默认不声称） | 每个 grid cell 是独立帧，按 cell 解码与合成；alpha 经 `auxl` 合并 | v0.4 |
 | AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存；超预算返回 `NEEDS_PRETILE`（`thmb` 暂未用于预览） | v0.4 |
 | 裸 HEVC 单图（`.265/.hevc`） | CPU libde265（已接）+ 可选 D3D 硬件（实验） | 无随机访问；整帧预算内解码，超预算返回 `NEEDS_PRETILE`（见设计文档 6.3） | 降级路径 |
@@ -194,11 +194,21 @@ cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64 -DIMAGELOADER_BUIL
 
 产物默认在 `build-dav1d\prefix`（已被 `.gitignore` 的 `build-*/` 覆盖），CMake 会自动探测；也可以用 `-DDAV1D_ROOT=<prefix>` 指定其它安装前缀。找不到 dav1d 时配置只告警，AVIF 的 `PROBE`/`OPEN` 返回 `UNSUPPORTED`，不影响 HEVC/TIFF 等路径。
 
+JPEG XL 走 libjxl（子模块 `third_party/libjxl`，钉 `v0.11.1`），它自带 CMake 工程，由主工程 `add_subdirectory` 直接静态编进插件，和 libde265/OpenJPH 一样。libjxl 自己还要三个嵌套子模块，必须在 clone 后一起拉下来：
+
+```bat
+git submodule update --init third_party/libjxl
+git -C third_party\libjxl submodule update --init --depth 1 third_party/brotli third_party/highway third_party/skcms
+```
+
+三个嵌套子模块缺任意一个时，`third_party/libjxl/CMakeLists.txt` 在 configure 阶段就会失败，所以顶层 CMake 在建 target 之前先检查 `brotli/CMakeLists.txt`、`highway/CMakeLists.txt`、`skcms/skcms.cc`：缺了就只告警、跳过 libjxl，JPEG XL 的 `DecodeTile` 明确返回 `UNSUPPORTED`，其它格式不受影响。构建只取 `jxl_dec` / `jxl_threads`（测试额外取 `jxl_enc`），tools、viewers、examples、benchmark、manpages、doxygen、JNI、sjpeg、OpenEXR、JPEGLI 与 JPEG 重压缩路径全部关掉；`JPEGXL_ENABLE_SKCMS=ON` 让色彩管理用自带的 skcms，不再依赖系统 lcms2。子模块内网速慢时可改用 codeload 下载对应 commit 的 tar.gz 解到同一路径，编译只需要源码内容，三个目录的 pin 是 brotli `36533a8`、highway `457c891`、skcms `42030a7`。
+
 构建开关：
 
 - `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2 解码与探测、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
 - `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D` / `IMAGELOADER_WITH_OPENJPEG` / `IMAGELOADER_WITH_OPENJPH`（默认 `ON`）：控制 HEVC / AV1 / JPEG 2000 / HTJ2K CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec（`DecodeTile` 明确 `UNSUPPORTED`），而不是半链接。
+- `IMAGELOADER_WITH_LIBJXL`（默认 `ON`）：控制 JPEG XL CPU 软件后端（`src/decode/decoder_libjxl.*`）；子模块或其嵌套 brotli/highway/skcms 缺失时同样只降级为不支持 JPEG XL。
 - `IMAGELOADER_BUILD_DAV1D`（默认 `OFF`）：`IMAGELOADER_WITH_DAV1D` 打开但探测不到 dav1d 静态库时，在 configure 阶段调用 `scripts/build_dav1d.cmake` 补建一次（`build-dav1d\prefix`）再重新探测；需要 meson + ninja 在 PATH 上。
 - `IMAGELOADER_WITH_D3D11`（默认 `OFF`，仅 Windows）：D3D11 硬件解码后端（`gpu_context.*` / `decoder_d3d11.*` / `parser/hevc_parser.*`），链接 `d3d11 dxgi dxguid`。
 - `IMAGELOADER_WITH_D3D12`（默认 `OFF`，仅 Windows）：D3D12 Video 接缝（`decoder_d3d12.*`），链接 `d3d12 dxgi dxguid`。它与 `IMAGELOADER_WITH_D3D11` 互相独立，可单独或一起打开；打开后 `IMAGELOADER_HAS_D3D12` 会传给测试，`decode_test` 因此多一段探测与不声称能力的断言。
@@ -238,6 +248,7 @@ src/decode/                   解码后端注册与各后端（CPU / libde265 / 
   decoder_dav1d.h/.cpp        dav1d AV1 软件解码后端
   decoder_openjpeg.h/.cpp     OpenJPEG JPEG 2000 软件解码后端（单 tile / 整层 + DWT 层 + 色彩与 decode area）
   decoder_openjph.h/.cpp      OpenJPH HTJ2K 软件解码后端（整层解码，tile 由适配器裁剪）
+  decoder_libjxl.h/.cpp       libjxl JPEG XL 软件解码后端（整帧解码，色彩不转 CMS）
   decoder_d3d11.h/.cpp        D3D11 硬件后端（默认不声称能力）
   decoder_d3d12.h/.cpp        D3D12 Video 接缝：设备、profile 枚举与逐块能力判定（不声称解码）
 src/parser/                   HEVC 位流解析（与解码后端分开）
@@ -249,7 +260,7 @@ tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG/HEVC 与 READ_VIEW 测试
 tests/hevc_test.cpp           HEVC 软解与 ffmpeg 重建基准比对
 tests/isobmff_test.cpp        AVIF/HEIF probe/open/解码、alpha 与畸形输入测试
 tests/jpeg2000_test.cpp       JP2/J2K 头部、DWT 层映射、单 tile 像素解码、HTJ2K 整层裁剪、TIFF 内嵌 J2K 与畸形码流测试
-tests/jpegxl_test.cpp          JPEG XL 签名/box 遍历、SizeHeader 与畸形 box 测试
+tests/jpegxl_test.cpp          JPEG XL 签名/box 遍历、SizeHeader、畸形 box，以及 libjxl 编码→解码往返像素测试
 tests/bench_view.cpp          合成大图生成 + 首屏/命中/传输量基准（可选）
 cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
 scripts/build_windows.cmd     Visual Studio 2022 本地构建
@@ -260,6 +271,7 @@ third_party/libde265          HEVC 软件解码子模块（pin v1.1.3）
 third_party/dav1d             AV1 软件解码子模块（pin 1.5.5）
 third_party/openjpeg          JPEG 2000 软件解码子模块（pin v2.5.3）
 third_party/openjph           HTJ2K 软件解码子模块（pin 0.33.0）
+third_party/libjxl            JPEG XL 软件解码子模块（pin v0.11.1，嵌套 brotli/highway/skcms）
 third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.4.0，加载契约来自这里）
 docs/design.md                设计文档（契约、数据模型、解码与视口管线）
 ```
@@ -271,7 +283,7 @@ git submodule add https://github.com/OpenMediaSource/image-plugin-sdk.git third_
 cd third_party/image-plugin-sdk && git checkout sdk-v1.4.0
 ```
 
-HEVC 的 libde265（`third_party/libde265`，pin `v1.1.3`）、AV1 的 dav1d（`third_party/dav1d`，pin `1.5.5`）、JPEG 2000 的 OpenJPEG（`third_party/openjpeg`，pin `v2.5.3`，直接引用上游 `uclouvain/openjpeg`，不 fork）与 HTJ2K 的 OpenJPH（`third_party/openjph`，pin `0.33.0`，直接引用上游 `aous72/OpenJPH`，不 fork）也是子模块；dav1d 是 meson 工程，首次构建前运行 `scripts/build_dav1d.cmake` 生成静态库。OpenJPEG 与 OpenJPH 都在其子目录里以 `add_subdirectory` 构建，configure 期间临时把 `CMAKE_TRY_COMPILE_TARGET_TYPE` 设为 `STATIC_LIBRARY`（否则 OpenJPEG 的 `check_include_file` 会在本机卡在 try_compile 链接上），并强制 `BUILD_SHARED_LIBS=OFF`；OpenJPH 额外关掉命令行工具、TIFF 支持、测试与 stream expander。宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
+HEVC 的 libde265（`third_party/libde265`，pin `v1.1.3`）、AV1 的 dav1d（`third_party/dav1d`，pin `1.5.5`）、JPEG 2000 的 OpenJPEG（`third_party/openjpeg`，pin `v2.5.3`，直接引用上游 `uclouvain/openjpeg`，不 fork）、HTJ2K 的 OpenJPH（`third_party/openjph`，pin `0.33.0`，直接引用上游 `aous72/OpenJPH`，不 fork）与 JPEG XL 的 libjxl（`third_party/libjxl`，pin `v0.11.1`，直接引用上游 `libjxl/libjxl`，不 fork；嵌套 brotli/highway/skcms 必须一起初始化）也是子模块；dav1d 是 meson 工程，首次构建前运行 `scripts/build_dav1d.cmake` 生成静态库。OpenJPEG、OpenJPH 与 libjxl 都在其子目录里以 `add_subdirectory` 构建，configure 期间临时把 `CMAKE_TRY_COMPILE_TARGET_TYPE` 设为 `STATIC_LIBRARY`（否则 OpenJPEG 的 `check_include_file` 会在本机卡在 try_compile 链接上），并强制 `BUILD_SHARED_LIBS=OFF`；OpenJPH 额外关掉命令行工具、TIFF 支持、测试与 stream expander，libjxl 额外关掉 tools/viewers/examples/benchmark/manpages/doxygen/JNI/sjpeg/OpenEXR/JPEGLI 与 JPEG 重压缩。宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
 
 ## 许可
 

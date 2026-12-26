@@ -5,6 +5,7 @@
 #include "decoder_cpu.h"
 #include "decoder_dav1d.h"
 #include "decoder_hevc_cpu.h"
+#include "decoder_libjxl.h"
 #include "decoder_openjpeg.h"
 #include "decoder_openjph.h"
 #ifdef IMAGELOADER_HAS_D3D11
@@ -54,6 +55,10 @@ namespace imageloader
         // decode one tile instead of a whole resolution level.
         if (Htj2kSoftwareDecoderAvailable())
             Add(CreateOpenJphBackend());
+        // JPEG XL is a single-codestream format with no hardware profile on the
+        // D3D paths, so this is the only backend that claims it (§13.8).
+        if (JpegXlSoftwareDecoderAvailable())
+            Add(CreateLibJxlBackend());
     }
 
     void BackendSet::Add(std::shared_ptr<IDecodeBackend> backend)

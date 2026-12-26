@@ -388,6 +388,10 @@ if(IMAGELOADER_WITH_DAV1D)
     endif()
 endif()
 
+# zlib backs TIFF Deflate. Probed before the libjxl block on purpose: the
+# bundled brotli runs its own find_package(ZLIB) and caches ZLIB_LIBRARY /
+# ZLIB_INCLUDE_DIR as NOTFOUND when it cannot see one, which would silently
+# leave TIFF Deflate disabled for the rest of this configure.
 find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
     target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_ZLIB=1)
@@ -395,6 +399,69 @@ if(ZLIB_FOUND)
     message(STATUS "imageloader: zlib found, TIFF Deflate enabled")
 else()
     message(STATUS "imageloader: zlib not found, TIFF Deflate disabled")
+endif()
+
+# JPEG XL still images. libjxl ships its own CMake build, so unlike dav1d it is
+# compiled straight into the plugin from the submodule, the same shape as
+# libde265 and OpenJPH. libjxl's configure step needs its nested brotli, highway
+# and skcms submodules on disk; without them the target is skipped and JPEG XL
+# reports UNSUPPORTED rather than failing at link time.
+set(IMAGELOADER_LIBJXL_DIR "${IMAGELOADER_THIRD_PARTY}/libjxl")
+option(IMAGELOADER_WITH_LIBJXL "Build the libjxl JPEG XL software decoder" ON)
+if(IMAGELOADER_WITH_LIBJXL AND EXISTS "${IMAGELOADER_LIBJXL_DIR}/CMakeLists.txt")
+    if(NOT EXISTS "${IMAGELOADER_LIBJXL_DIR}/third_party/brotli/CMakeLists.txt"
+            OR NOT EXISTS "${IMAGELOADER_LIBJXL_DIR}/third_party/highway/CMakeLists.txt"
+            OR NOT EXISTS "${IMAGELOADER_LIBJXL_DIR}/third_party/skcms/skcms.cc")
+        message(WARNING
+            "third_party/libjxl is missing its nested brotli/highway/skcms "
+            "submodules (git submodule update --init --recursive "
+            "third_party/libjxl); JPEG XL support disabled")
+    else()
+        # Only the decoder and its thread pool are wanted: tools, viewers,
+        # examples, benchmark, docs and the JPEG recompression paths all pull
+        # extra dependencies that a plugin does not need.
+        set(_imageloader_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
+        set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_STATIC ON CACHE BOOL "" FORCE)
+        set(JPEGXL_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_BUNDLE_LIBPNG OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_TOOLS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_DEVTOOLS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_BENCHMARK OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_MANPAGES OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_DOXYGEN OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_JNI OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_SJPEG OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_OPENEXR OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_VIEWERS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_FUZZERS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_PLUGINS OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_JPEGLI OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_JPEGLI_LIBJPEG OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_INSTALL_JPEGLI_LIBJPEG OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_TRANSCODE_JPEG OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_COVERAGE OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_TCMALLOC OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_ENABLE_SIZELESS_VECTORS OFF CACHE BOOL "" FORCE)
+        # The bundled colour management keeps the build self-contained; a system
+        # lcms2 would add another configure-time dependency.
+        set(JPEGXL_ENABLE_SKCMS ON CACHE BOOL "" FORCE)
+        set(JPEGXL_FORCE_SYSTEM_BROTLI OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_FORCE_SYSTEM_HWY OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_FORCE_SYSTEM_LCMS2 OFF CACHE BOOL "" FORCE)
+        set(JPEGXL_FORCE_SYSTEM_GTEST OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${IMAGELOADER_LIBJXL_DIR}"
+            "${CMAKE_CURRENT_BINARY_DIR}/libjxl" EXCLUDE_FROM_ALL)
+        set(BUILD_SHARED_LIBS "${_imageloader_saved_build_shared_libs}" CACHE BOOL "" FORCE)
+
+        target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_LIBJXL=1)
+        target_link_libraries(imageloader_core PRIVATE jxl_dec jxl_threads)
+        set(IMAGELOADER_HAVE_LIBJXL_BUILT ON)
+        message(STATUS "imageloader: libjxl JPEG XL decoder enabled")
+    endif()
+elseif(IMAGELOADER_WITH_LIBJXL)
+    message(WARNING "third_party/libjxl is not checked out; JPEG XL support disabled")
 endif()
 
 # --- Plugin shared library ---
@@ -471,6 +538,15 @@ if(IMAGELOADER_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_link_libraries(imageloader_jpegxl_test PRIVATE imageloader_core ImagePluginSdk)
+    if(IMAGELOADER_HAVE_LIBJXL_BUILT)
+        # The round-trip case encodes its own fixture. libjxl has no separate
+        # jxl_enc target: the encoder lives in the full `jxl` library next to the
+        # decoder, so the test links that (imageloader_core already brings
+        # jxl_dec, and the linker only pulls the encoder objects it still needs).
+        target_compile_definitions(imageloader_jpegxl_test PRIVATE
+            IMAGELOADER_HAVE_LIBJXL=1)
+        target_link_libraries(imageloader_jpegxl_test PRIVATE jxl jxl_threads)
+    endif()
     add_test(NAME imageloader_jpegxl_test COMMAND imageloader_jpegxl_test)
 endif()
 

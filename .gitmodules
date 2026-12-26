@@ -13,3 +13,6 @@
 [submodule "third_party/openjph"]
 	path = third_party/openjph
 	url = https://github.com/aous72/OpenJPH.git
+[submodule "third_party/libjxl"]
+	path = third_party/libjxl
+	url = https://github.com/libjxl/libjxl

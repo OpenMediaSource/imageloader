@@ -661,7 +661,19 @@ enum
   - `jxll` 读级别（只接受 5/10，其余明确 `UNSUPPORTED`）；`jxlc` 取单段 codestream；`jxlp` 按序号（`index & 0x7FFFFFFF`，最高位是“最后一段”标记）排序拼成 codestream，要求序号从 0 连续且恰好一位标记为最后，`jxlc` 与 `jxlp` 混用直接拒绝；
   - SizeHeader 按 18181-1 位序解析：`small` 形式存“尺寸/8 减一”（`(u(5)+1)*8`），一般形式是 2 位选择器 + 9/13/18/30 位的偏置值（`u(n)+1`）；`ratio != 0` 时宽度按 18181-1 的固定比例表与 floor 规则导出（1:1、12:10、4:3、3:2、16:9、5:4、2:1）。
 - 适配器把 JPEG XL 建模为“单块、无随机访问”：只有一层（全分辨率），`LevelInfo.flags` 置 `IVP_LOAD_LEVEL_NO_RANDOM_ACCESS`、`SourceFlags` 置 `SINGLE_BLOCK | NO_RANDOM_ACCESS`，`Container()` 报 `IVP_LOAD_CONTAINER_JPEGXL`。`DecodeTile` 把 `jxlp` 的各段拼成一份码流后交给 `IDecodeBackend`（codec 为 `IVP_LOAD_CODEC_JPEG_XL`），像素预算或码流预算不足时返回 `OUT_OF_MEMORY`（会话层映射 `NEEDS_PRETILE`）；没有 libjxl 后端时明确 `UNSUPPORTED`，不返回假数据。
-- **尚未做**：libjxl 后端（整帧与 DC/预览出图）、`jxlp` 之外的 `jxli` 帧索引（多帧/动图仍不进入像素路径）、ImageMetadata 的位深/alpha/preview 字段（当前层格式按 8 位 RGBA 声明，实际位深由后端在出像素时确认）、预算内内存金字塔。测试为 `tests/jpegxl_test.cpp`（合成 SizeHeader 与畸形 box；不依赖 libjxl）。
+**落地状态（第二步：libjxl 整帧像素解码，v0.4）**
+
+- `src/decode/decoder_libjxl.*` 认领 `IVP_LOAD_CODEC_JPEG_XL`，`Kind()=CPU`（JPEG XL 在 D3D11/D3D12 上没有 decoder profile，这条路径不存在硬件回退，失败即坏码流）；`JpegXlSoftwareDecoderAvailable()` 反映 libjxl 是否编进本构建，`IMAGELOADER_WITH_LIBJXL=OFF` 或子模块缺失时工厂返回空、`DecodeTile` 仍是明确的 `UNSUPPORTED`。
+- 解码一次一条码流、只出一帧：`JxlDecoderSubscribeEvents(BASIC_INFO | FULL_IMAGE)`、`JxlDecoderSetInput` + `JxlDecoderCloseInput`（输入已完整，`NEED_MORE_INPUT` 视为码流被截断）、`JxlThreadParallelRunner` 用默认工作线程数（WSI 单线程慢一个量级）。`have_animation` 直接 `UNSUPPORTED`。
+- 输出恒为交错 RGBA：`JxlPixelFormat{4, UINT8|UINT16, NATIVE_ENDIAN, 0}`，`target_format` 只决定采样宽度（`IsSixteenBitFormat` 分派）；`JxlDecoderSetUnpremultiplyAlpha(TRUE)` 保证出直通 alpha（与 JP2/HEVC 路径一致），`JxlDecoderSetKeepOrientation(FALSE)` 让 `irot`/`imir` 之后是正立帧。
+- 色彩不做 CMS 转换：不调用 `JxlDecoderSetOutputColorProfile`（0.11.1 没有 `JxlDecoderSetOutputColorProfile(dec, enc, target, channels)` 那种带目标的形态，且不装 CMS 时它只对 XYB 生效、对非 XYB 是空操作），样本留在码流自己的编码里，与 JP2 `colr`、HEVC 的处理保持一致；XYB（VarDCT）由 libjxl 自己的默认渲染给出 sRGB。
+- 预算沿用 §6.3 的整帧规则：声明几何非零时按“四倍声明块”放宽，上限仍是 `kDefaultMaxTilePixels`，超了返回 `OUT_OF_MEMORY`（会话层 `NEEDS_PRETILE`）；`JxlDecoderImageOutBufferSize` 给出的大小必须与 `w*h*bpp` 完全相等，几何与 SizeHeader 不一致返回 `PLUGIN_ERROR`。`resolution_reduction != 0` 明确 `UNSUPPORTED`——DC/预览金字塔还没做，不能静默返回整帧。
+- CMake：`add_subdirectory(third_party/libjxl)` 静态编入（与 libde265/OpenJPH 同形），强制 `BUILD_SHARED_LIBS=OFF`、`JPEGXL_STATIC=ON`、`JPEGXL_ENABLE_SKCMS=ON`，关掉 tools/devtools/examples/benchmark/manpages/doxygen/JNI/sjpeg/OpenEXR/viewers/fuzzers/plugins/JPEGLI/JPEGLI_LIBJPEG/TRANSCODE_JPEG/tcmalloc/coverage；只链 `jxl_dec` + `jxl_threads`。libjxl 的嵌套子模块 brotli/highway/skcms 缺一个 configure 就会失败，所以顶层先检查 `brotli/CMakeLists.txt`、`highway/CMakeLists.txt`、`skcms/skcms.cc` 再决定是否建 target。
+- 测试 `tests/jpegxl_test.cpp`：探测用例仍是合成 SizeHeader / 畸形 box；像素用例用同一个库的 `jxl_enc` 编出无损码流（Modular、`uses_original_profile`、sRGB 编码），套 `jxlc` 容器后走适配器 `DecodeTile`，RGBA8 与 RGBA16 各一次逐字节比对，因此不需要外部 `.jxl` 夹具，也不需要 `cjxl`。
+- **已发现待修**：`ParseSizeHeader` 在 libjxl 真实码流上给出错误几何——libjxl 编出的 40×24 码流被读成 81×121 且 `ratio=4`（`FF 0A 05 08 58 …`，按规范位序解析得到 `small=0`、`ysize-1=80`、`ratio=4`，而 libjxl 自己解出 40×24）。既有合成夹具是按同一套假设造出来的，因此测不出这个问题；后端不做几何放宽（那会把“读错尺寸”变成静默错误图），所以 `TestDecodeRoundTrip` 暂时在 `main` 里停用，等解析器按真实码流修正后再打开。
+- **尚未做**：DC/预览与渐进出图（`resolution_reduction`）、预算内内存金字塔、`jxli` 帧索引（多帧/动图）、ImageMetadata 的位深/alpha/preview 字段、group-selective。
+测试为 `tests/jpegxl_test.cpp`（合成 SizeHeader 与畸形 box；不依赖 libjxl）。
+
 
 ### 13.5 AVIF/HEIF 解码方案
 
