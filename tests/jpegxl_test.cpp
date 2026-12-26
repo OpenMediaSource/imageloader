@@ -96,22 +96,26 @@ namespace
         return reader;
     }
 
-    // JPEG XL writes its header MSB-first, like every other bit-packed format in
-    // this plugin, so the fixtures are assembled with the same reader semantics.
+    // JPEG XL packs its header LSB-first: the bit written first becomes the least
+    // significant bit of the byte, and inside a value the first bit is the least
+    // significant one. The writer below mirrors that order, so a fixture means
+    // what the format means. `TestRealBitOrder` pins the same thing against bytes
+    // libjxl actually produced, because fixtures written by the same code that
+    // reads them cannot catch a shared mistake in the bit order.
     struct BitWriter
     {
         std::vector<uint8_t> bytes;
-        uint32_t acc = 0;
+        uint8_t acc = 0;
         int bits = 0;
 
         void Write(uint32_t value, int count)
         {
-            for (int i = count - 1; i >= 0; --i)
+            for (int i = 0; i < count; ++i)
             {
-                acc = (acc << 1) | ((value >> i) & 1u);
+                acc = static_cast<uint8_t>(acc | (((value >> i) & 1u) << bits));
                 if (++bits == 8)
                 {
-                    bytes.push_back(static_cast<uint8_t>(acc));
+                    bytes.push_back(acc);
                     acc = 0;
                     bits = 0;
                 }
@@ -122,7 +126,7 @@ namespace
         {
             if (bits != 0)
             {
-                bytes.push_back(static_cast<uint8_t>(acc << (8 - bits)));
+                bytes.push_back(acc);
                 acc = 0;
                 bits = 0;
             }
@@ -276,6 +280,27 @@ namespace
         CheckEqual(info.width, kExpectedHeight * 16 / 9, "aspect-ratio width");
     }
 
+    // The bytes libjxl writes for a 40x24 lossless RGBA8 image (`small=1`,
+    // `ysize/8-1=2`, `ratio=0`, `xsize/8-1=4`). Read MSB-first the same bytes
+    // come out as `small=0`, `ysize-1=80`, `ratio=4` — 81 high and 121 wide,
+    // i.e. a plausible geometry instead of an error. This vector is checked in
+    // rather than regenerated so the guard also works in a build without libjxl.
+    void TestRealBitOrder()
+    {
+        const std::vector<uint8_t> codestream = {
+            0xFF, 0x0A, 0x05, 0x08, 0x58, 0x09, 0x08, 0x08,
+            0x10, 0x00, 0x1D, 0x05, 0x4B, 0x18, 0x9B, 0x9C};
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        std::string error;
+        Probe(codestream, "jxl_libjxl.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "libjxl codestream probe", error);
+        CheckEqual(info.width, 40, "libjxl codestream width");
+        CheckEqual(info.height, 24, "libjxl codestream height");
+        CheckEqual(static_cast<uint32_t>(info.codestream.size()), 1,
+            "libjxl codestream range count");
+    }
+
     void TestContainer()
     {
         const std::vector<uint8_t> codestream = MakeCodestream();
@@ -382,6 +407,66 @@ namespace
     }
 
 #ifdef IMAGELOADER_HAVE_LIBJXL
+    // libjxl only writes a bare codestream while the codestream fits level 5. A
+    // 16-bit frame with alpha needs level 10, and the encoder then has to emit a
+    // container so the level can be declared (`MustUseContainer()` in
+    // `encode_internal.h`). Both shapes are stripped back to the codestream here,
+    // so the adapter is always driven through its `jxlc` path.
+    std::vector<uint8_t> StripContainer(const std::vector<uint8_t>& bytes)
+    {
+        static const uint8_t kSignature[12] = {
+            0x00, 0x00, 0x00, 0x0C, 'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A};
+        if (bytes.size() < sizeof(kSignature) ||
+            std::memcmp(bytes.data(), kSignature, sizeof(kSignature)) != 0)
+            return bytes;
+
+        std::vector<uint8_t> codestream;
+        size_t offset = sizeof(kSignature);
+        while (offset + 8 <= bytes.size())
+        {
+            const auto be32 = [&bytes](size_t at)
+            {
+                return (static_cast<uint32_t>(bytes[at]) << 24) |
+                    (static_cast<uint32_t>(bytes[at + 1]) << 16) |
+                    (static_cast<uint32_t>(bytes[at + 2]) << 8) |
+                    static_cast<uint32_t>(bytes[at + 3]);
+            };
+            const uint32_t size32 = be32(offset);
+            const char* type = reinterpret_cast<const char*>(bytes.data() + offset + 4);
+            size_t header = 8;
+            uint64_t box_size = size32;
+            if (size32 == 1)
+            {
+                if (offset + 16 > bytes.size())
+                    break;
+                box_size = (static_cast<uint64_t>(be32(offset + 8)) << 32) |
+                    be32(offset + 12);
+                header = 16;
+            }
+            else if (size32 == 0)
+            {
+                box_size = bytes.size() - offset;
+            }
+            if (box_size < header || offset + box_size > bytes.size())
+                break;
+            const size_t payload = offset + header;
+            const size_t payload_size = static_cast<size_t>(box_size) - header;
+            if (std::memcmp(type, "jxlc", 4) == 0)
+            {
+                codestream.insert(codestream.end(), bytes.begin() + payload,
+                    bytes.begin() + payload + payload_size);
+            }
+            else if (std::memcmp(type, "jxlp", 4) == 0 && payload_size > 4)
+            {
+                // The first four payload bytes are the part index.
+                codestream.insert(codestream.end(), bytes.begin() + payload + 4,
+                    bytes.begin() + payload + payload_size);
+            }
+            offset += static_cast<size_t>(box_size);
+        }
+        return codestream.empty() ? bytes : codestream;
+    }
+
     // Lossless so the decode can be compared byte for byte: a lossy VarDCT encode
     // would only pin a tolerance and would not tell a broken channel shuffle from
     // ordinary compression error.
@@ -467,7 +552,33 @@ namespace
             }
         }
         JxlEncoderDestroy(encoder);
-        return out;
+        return StripContainer(out);
+    }
+
+    // A size that is not a multiple of eight forces the general SizeHeader form —
+    // the 2-bit selector plus biased width — on real encoder output. Only the
+    // header is read; the pixels are never decoded, so the fixture can be small.
+    void TestRealGeneralFormGeometry()
+    {
+        const uint32_t width = 601;
+        const uint32_t height = 401;
+        std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0x40);
+        std::string error;
+        const std::vector<uint8_t> codestream = EncodeLossless(width, height,
+            pixels.data(), pixels.size(), false, error);
+        if (codestream.empty())
+        {
+            std::printf("FAIL general form encode failed (%s)\n", error.c_str());
+            ++g_failures;
+            return;
+        }
+        IvpStatus status = IVP_STATUS_OK;
+        JpegXlInfo info;
+        error.clear();
+        Probe(codestream, "jxl_libjxl_general.jxl", status, info, error);
+        CheckStatus(status, IVP_STATUS_OK, "libjxl general form probe", error);
+        CheckEqual(info.width, width, "libjxl general form width");
+        CheckEqual(info.height, height, "libjxl general form height");
     }
 
     // Drives the real backend through the adapter: the container is walked by
@@ -616,17 +727,18 @@ int main()
     TestBareCodestream();
     TestGeneralForm();
     TestAspectRatio();
+    TestRealBitOrder();
     TestContainer();
     TestPartialCodestreams();
     TestRejections();
 #ifdef IMAGELOADER_HAVE_LIBJXL
-    // Blocked on the SizeHeader parser: a libjxl-produced 40x24 codestream is
-    // read as 81x121 with ratio 4 by `ParseSizeHeader`, so the adapter declares
-    // the wrong geometry and the backend's cross-check trips. The fixtures below
-    // were built from that same assumption, so they cannot catch it. Re-enable
-    // once the parser reads real codestreams (see docs/design.md §13.4).
-    // TestDecodeRoundTrip(false);
-    // TestDecodeRoundTrip(true);
+    // The adapter's geometry and the backend's pixels are checked together: the
+    // SizeHeader parse feeds Level(0), the backend cross-checks its own output
+    // against it, and a misparse shows up as a failed cross-check rather than as
+    // a silently wrong image.
+    TestDecodeRoundTrip(false);
+    TestDecodeRoundTrip(true);
+    TestRealGeneralFormGeometry();
 #endif
     TestAdapterWithoutBackend();
 

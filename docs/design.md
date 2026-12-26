@@ -659,7 +659,7 @@ enum
   - 识别裸 codestream（`FF 0A`）与容器（12 字节签名 box `JXL ` + `0D 0A 87 0A`）；
   - box 遍历按每个 box 自己的长度推进（`size32 == 1` 读 64 位 XLBox、`size32 == 0` 表示到文件尾），长度一律先对文件剩余字节校验，box 数受 4096 上限约束；
   - `jxll` 读级别（只接受 5/10，其余明确 `UNSUPPORTED`）；`jxlc` 取单段 codestream；`jxlp` 按序号（`index & 0x7FFFFFFF`，最高位是“最后一段”标记）排序拼成 codestream，要求序号从 0 连续且恰好一位标记为最后，`jxlc` 与 `jxlp` 混用直接拒绝；
-  - SizeHeader 按 18181-1 位序解析：`small` 形式存“尺寸/8 减一”（`(u(5)+1)*8`），一般形式是 2 位选择器 + 9/13/18/30 位的偏置值（`u(n)+1`）；`ratio != 0` 时宽度按 18181-1 的固定比例表与 floor 规则导出（1:1、12:10、4:3、3:2、16:9、5:4、2:1）。
+  - SizeHeader 按 18181-1 位序解析：位流是**字节内 LSB 优先**（先读到的位是值的最低位），`small` 形式存“尺寸/8 减一”（`(u(5)+1)*8`），一般形式是 2 位选择器 + 9/13/18/30 位的偏置值（`u(n)+1`）；`ratio != 0` 时宽度按 18181-1 的固定比例表与 floor 规则导出（1:1、12:10、4:3、3:2、16:9、5:4、2:1）。
 - 适配器把 JPEG XL 建模为“单块、无随机访问”：只有一层（全分辨率），`LevelInfo.flags` 置 `IVP_LOAD_LEVEL_NO_RANDOM_ACCESS`、`SourceFlags` 置 `SINGLE_BLOCK | NO_RANDOM_ACCESS`，`Container()` 报 `IVP_LOAD_CONTAINER_JPEGXL`。`DecodeTile` 把 `jxlp` 的各段拼成一份码流后交给 `IDecodeBackend`（codec 为 `IVP_LOAD_CODEC_JPEG_XL`），像素预算或码流预算不足时返回 `OUT_OF_MEMORY`（会话层映射 `NEEDS_PRETILE`）；没有 libjxl 后端时明确 `UNSUPPORTED`，不返回假数据。
 **落地状态（第二步：libjxl 整帧像素解码，v0.4）**
 
@@ -669,8 +669,8 @@ enum
 - 色彩不做 CMS 转换：不调用 `JxlDecoderSetOutputColorProfile`（0.11.1 没有 `JxlDecoderSetOutputColorProfile(dec, enc, target, channels)` 那种带目标的形态，且不装 CMS 时它只对 XYB 生效、对非 XYB 是空操作），样本留在码流自己的编码里，与 JP2 `colr`、HEVC 的处理保持一致；XYB（VarDCT）由 libjxl 自己的默认渲染给出 sRGB。
 - 预算沿用 §6.3 的整帧规则：声明几何非零时按“四倍声明块”放宽，上限仍是 `kDefaultMaxTilePixels`，超了返回 `OUT_OF_MEMORY`（会话层 `NEEDS_PRETILE`）；`JxlDecoderImageOutBufferSize` 给出的大小必须与 `w*h*bpp` 完全相等，几何与 SizeHeader 不一致返回 `PLUGIN_ERROR`。`resolution_reduction != 0` 明确 `UNSUPPORTED`——DC/预览金字塔还没做，不能静默返回整帧。
 - CMake：`add_subdirectory(third_party/libjxl)` 静态编入（与 libde265/OpenJPH 同形），强制 `BUILD_SHARED_LIBS=OFF`、`JPEGXL_STATIC=ON`、`JPEGXL_ENABLE_SKCMS=ON`，关掉 tools/devtools/examples/benchmark/manpages/doxygen/JNI/sjpeg/OpenEXR/viewers/fuzzers/plugins/JPEGLI/JPEGLI_LIBJPEG/TRANSCODE_JPEG/tcmalloc/coverage；只链 `jxl_dec` + `jxl_threads`。libjxl 的嵌套子模块 brotli/highway/skcms 缺一个 configure 就会失败，所以顶层先检查 `brotli/CMakeLists.txt`、`highway/CMakeLists.txt`、`skcms/skcms.cc` 再决定是否建 target。
-- 测试 `tests/jpegxl_test.cpp`：探测用例仍是合成 SizeHeader / 畸形 box；像素用例用同一个库的 `jxl_enc` 编出无损码流（Modular、`uses_original_profile`、sRGB 编码），套 `jxlc` 容器后走适配器 `DecodeTile`，RGBA8 与 RGBA16 各一次逐字节比对，因此不需要外部 `.jxl` 夹具，也不需要 `cjxl`。
-- **已发现待修**：`ParseSizeHeader` 在 libjxl 真实码流上给出错误几何——libjxl 编出的 40×24 码流被读成 81×121 且 `ratio=4`（`FF 0A 05 08 58 …`，按规范位序解析得到 `small=0`、`ysize-1=80`、`ratio=4`，而 libjxl 自己解出 40×24）。既有合成夹具是按同一套假设造出来的，因此测不出这个问题；后端不做几何放宽（那会把“读错尺寸”变成静默错误图），所以 `TestDecodeRoundTrip` 暂时在 `main` 里停用，等解析器按真实码流修正后再打开。
+- 测试 `tests/jpegxl_test.cpp`：探测用例是合成 SizeHeader / 畸形 box，另有一条**真实位序黄金向量**（libjxl 为 40×24 无损 RGBA8 写出的 `FF 0A 05 08 …`，硬编码在测试里，不依赖 libjxl 是否编入）；像素用例用同一个库的 `jxl_enc` 编出无损码流（Modular、`uses_original_profile`、sRGB 编码），套 `jxlc` 容器后走适配器 `DecodeTile`，RGBA8 与 RGBA16 各一次逐字节比对，因此不需要外部 `.jxl` 夹具，也不需要 `cjxl`。16 位帧需要 level 10，libjxl 会因此写出容器（`MustUseContainer()`），测试先用 `StripContainer` 把 `jxlc`/`jxlp` 载荷取回来再装自己的容器，两条用例都走 `jxlc` 路径。
+- **已修（位序）**：`ParseSizeHeader` 一度在真实码流上给出错误几何——libjxl 的 40×24 码流被读成 81 宽、121 高且 `ratio=4`。根因不是尺寸公式，而是**取位方向**：18181-1 的位流是字节内 LSB 优先，而当时复用了给 HEVC/AV1 用的 MSB 优先 `BitReader`（`src/parser/bit_reader.h`）。同一串 `FF 0A 05 08 …` 按 LSB 读得 `small=1`、`ysize/8-1=2`、`ratio=0`、`xsize/8-1=4`，正好 40×24；按 MSB 读得 `small=0`、`ysize-1=80`、`ratio=4`，于是 121×81——一个“看起来合理”的几何而不是错误。修法是新增 `src/parser/bit_reader_lsb.h`（`LsbBitReader`，API 与 MSB 版同形）并只让 JPEG XL 使用它，HEVC/AV1 的读取器保持不动。测试同步做到位：合成夹具的 `BitWriter` 改为 LSB 打包，新增真实位序黄金向量，`TestDecodeRoundTrip` 的 RGBA8/RGBA16 两条用例恢复启用——夹具由同一套代码读写，只有真实码流向量能守住这个坑。
 - **尚未做**：DC/预览与渐进出图（`resolution_reduction`）、预算内内存金字塔、`jxli` 帧索引（多帧/动图）、ImageMetadata 的位深/alpha/preview 字段、group-selective。
 测试为 `tests/jpegxl_test.cpp`（合成 SizeHeader 与畸形 box；不依赖 libjxl）。
 
@@ -815,7 +815,8 @@ src/decode/decoder_hevc.cpp/.h     HEVC CPU/系统后端（按许可策略可选
 src/decode/decoder_d3d11.cpp/.h    Windows D3D11 Video 硬件解码（基线）
 src/decode/decoder_d3d12.cpp/.h    Windows D3D12 Video：设备/profile/逐块能力探测接缝（解码提交待补，见 §7.2.3）
 src/decode/decoder_nv.cpp/.h       NVDEC/NVJPEG 可选后端
-src/parser/bit_reader.cpp/.h       MSB-first 位读取与 NAL 切分
+src/parser/bit_reader.cpp/.h       MSB-first 位读取与 NAL 切分（HEVC/AV1）
+src/parser/bit_reader_lsb.h        LSB-first 位读取（JPEG XL 专用，字节内先读位是最低位）
 src/parser/hevc_headers.cpp/.h     无 DXVA 依赖的 SPS/PPS 解析（始终编译）
 src/parser/hevc_parser.cpp/.h      HEVC 访问单元解析与 DXVA 参数填充
 src/parser/av1_parser.cpp/.h       AV1 序列/帧头解析（D3D11 AV1 硬件路径的前置，未落地）
@@ -846,7 +847,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 | JPEG 2000 头与索引 | `src/format_jpeg2000.*` | JP2 box / 裸 codestream 识别、`SIZ`/`COD` 解析、SOT tile-part 索引；DWT 分辨率层映射为契约层（尺寸与 tile 同比减半，`footprint = 2^r`），`PROBE`/`OPEN` 只读 marker 头。像素路径已接 OpenJPEG（见下一行），无后端时 `DecodeTile` 明确 `UNSUPPORTED`（见 §13.3 落地状态） |
 | JPEG 2000 像素 | `src/decode/decoder_openjpeg.*` | OpenJPEG 后端（`Kind=CPU`，只声称 `IVP_LOAD_CODEC_JPEG2000`）：适配器拼“主头 + 该 tile 的 tile-part + `EOC`”迷你码流，`opj_get_decoded_tile` 按 `tile_index` 取单 tile、`opj_set_decoded_resolution_factor` 按层降分辨率；`DecodeBlockRequest` 为此新增 `resolution_reduction`/`tile_index` 两个 wavelet 专用字段；分量 1/2/3/4、位深 ≤16、子采样上采样与 `RGBA8`/`RGBA16` 输出见 §7.3.3 |
 | HTJ2K 像素 | `src/decode/decoder_openjph.*` | OpenJPH 后端（`Kind=CPU`，只声称 `IVP_LOAD_CODEC_HTJ2K`）：无 tile/ROI 选择，故适配器按 `(level, format)` 缓存“整层缩小图”（`restrict_input_resolution(r, r)`），tile 由 `(tx,ty)` 裁剪得到；层像素超 `max_pixels` 或码流超 `kMaxSingleImageBytes` 时 `OUT_OF_MEMORY` → 会话层 `NEEDS_PRETILE`，不静默整幅解码；只支持 4:4:4 与位深 ≤16，见 §7.3.4 |
-| JPEG XL 头与容器 | `src/format_jpegxl.*` | 签名 box / 裸 codestream `FF 0A` 识别、box 遍历（length 校验 + `jxll` 级别 + `jxlc`/`jxlp` 取码流）、SizeHeader 按 18181-1 位序解析（`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 按固定比例表导出宽度）；建模为单层单块无随机访问，`PROBE`/`OPEN` 不解 group，无 libjxl 后端时 `DecodeTile` 明确 `UNSUPPORTED`（见 §13.4 落地状态） |
+| JPEG XL 头与容器 | `src/format_jpegxl.*` | 签名 box / 裸 codestream `FF 0A` 识别、box 遍历（length 校验 + `jxll` 级别 + `jxlc`/`jxlp` 取码流）、SizeHeader 按 18181-1 的 LSB-first 位序解析（`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 按固定比例表导出宽度；不得复用 HEVC/AV1 的 MSB 读取器）；建模为单层单块无随机访问，`PROBE`/`OPEN` 不解 group，无 libjxl 后端时 `DecodeTile` 明确 `UNSUPPORTED`（见 §13.4 落地状态） |
 | 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据；相邻层混合（`LOD_BLEND`，按 `log2(footprint)` 加权、预乘 alpha 混合）；采样直接写宿主输出缓冲（按宿主 stride，行尾 padding 不动） |
 | 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
 | 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（P1-9）；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码；`view_id` 代次（单调递增）落地：过期视口丢块并报 `PARTIAL`，排队中的预取随新代次提前结束 |

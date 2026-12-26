@@ -5,6 +5,12 @@
 // turn a compressed block into NAL/OBU spans. Both parsers walk syntax
 // elements bit by bit, so the reader is shared instead of duplicated.
 //
+// MSB-first is what HEVC and AV1 (and the JPEG 2000 packet header) use. Formats
+// that pack the opposite way must **not** reuse this class: JPEG XL reads from
+// the least significant bit of each byte and takes the first bit read as the
+// least significant bit of the value, so it uses `bit_reader_lsb.h`. Using the
+// wrong direction does not fail loudly, it returns plausible-looking numbers.
+//
 // It never reads past the end: every accessor clamps and clears Valid(), which
 // is how a malformed block becomes a parse failure rather than an out-of-bounds
 // read (design §9: reject before allocating). Callers must check Valid() after

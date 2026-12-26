@@ -4,7 +4,7 @@
 #include <cstring>
 #include <utility>
 
-#include "bit_reader.h"
+#include "bit_reader_lsb.h"
 #include "decoder_backend.h"
 #include "imageloader/loader_contract.h"
 #include "pixel_format.h"
@@ -136,9 +136,10 @@ namespace imageloader
         }
 
         // SizeHeader's U32 elements pick a bit width with a two-bit selector and
-        // store the value biased by one (`BitsOffset(n, 1)` in 18181-1). Reading
-        // only the first distribution would misparse every image wider than 512.
-        uint32_t ReadSizeValue(BitReader& bits)
+        // store the value biased by one (`U32(BitsOffset(n,1), ...)` in 18181-1).
+        // Reading only the first distribution would misparse every image wider
+        // than 512.
+        uint32_t ReadSizeValue(LsbBitReader& bits)
         {
             const uint32_t selector = bits.ReadBits(2);
             static const int kWidths[4] = {9, 13, 18, 30};
@@ -149,6 +150,13 @@ namespace imageloader
         // SizeHeader (18181-1 A.4): the only header field PROBE needs, because
         // geometry alone decides the level table and the tile grid. The `small`
         // form stores multiples of eight; the general form stores the size itself.
+        //
+        // The codestream is LSB-first: the bit read first is the least
+        // significant bit of the value, so this must not be the MSB-first reader
+        // the HEVC/AV1 parsers share. Parsing `FF 0A 05 08 ...` (what libjxl
+        // writes for a 40x24 lossless image) the other way round happens to
+        // succeed and yields 121x81 with ratio 3:2 — a wrong geometry, not an
+        // error.
         IvpStatus ParseSizeHeader(const std::vector<uint8_t>& prefix,
             uint32_t& width, uint32_t& height, std::string& error)
         {
@@ -158,7 +166,7 @@ namespace imageloader
                 error = "JPEG XL codestream does not start with its signature";
                 return IVP_STATUS_PLUGIN_ERROR;
             }
-            BitReader bits(prefix.data() + 2, prefix.size() - 2);
+            LsbBitReader bits(prefix.data() + 2, prefix.size() - 2);
             const bool small = bits.ReadFlag();
             uint64_t height_value = 0;
             if (small)

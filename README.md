@@ -125,9 +125,9 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - 视口输出直写宿主缓冲：`RenderView` 按宿主 stride 采样落笔（`IVP_LOAD_CAP_SHARED_OUTPUT` 已置位，shared arena 无需二次拷贝），行尾 padding 不写，被新代次取代时未采样行清零并报 `PARTIAL`。
 - `INFO` 如实描述后端：`backend_active` 是最近一次成功解码实际用的后端，`hardware_fallbacks` 只统计“非 CPU 后端尝试后失败”，`IVP_LOAD_CAP_HARDWARE_DECODE` 由已注册后端推导——当前是 CPU-only 构建，故该位为 0。
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
-- JPEG XL 只做到容器与头部：`format_jpegxl.*` 认签名 box（`JXL ` + `0D 0A 87 0A`）与裸 codestream（`FF 0A`），box 遍历按各自长度推进并校验（`lbox==1` 读 64 位 XLBox、`lbox==0` 到文件尾），`jxlc` 与 `jxlp`（按序号拼接、要求最后一段标记唯一）取出 codestream，`jxll` 只接受 5/10；SizeHeader 按 18181-1 位序解析（`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 非 0 时按固定比例表导出宽度）。`PROBE`/`OPEN` 不解任何 group，源按单层单块无随机访问建模，超预算返回 `NEEDS_PRETILE`；**像素解码要等 libjxl 后端**，在此之前 `READ_TILE`/`READ_VIEW` 明确返回不支持。
+- JPEG XL 只做到容器与头部：`format_jpegxl.*` 认签名 box（`JXL ` + `0D 0A 87 0A`）与裸 codestream（`FF 0A`），box 遍历按各自长度推进并校验（`lbox==1` 读 64 位 XLBox、`lbox==0` 到文件尾），`jxlc` 与 `jxlp`（按序号拼接、要求最后一段标记唯一）取出 codestream，`jxll` 只接受 5/10；SizeHeader 按 18181-1 位序解析（位流字节内 **LSB 优先**，用 `bit_reader_lsb.h`，不能复用 HEVC/AV1 的 MSB 读取器；`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 非 0 时按固定比例表导出宽度）。`PROBE`/`OPEN` 不解任何 group，源按单层单块无随机访问建模，超预算返回 `NEEDS_PRETILE`；**像素解码要等 libjxl 后端**，在此之前 `READ_TILE`/`READ_VIEW` 明确返回不支持。
 
-尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的像素解码（容器与 SizeHeader 已接，缺 libjxl 后端）、J2K 的 ICC（`colr` method 2）色彩管理、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的 DC/预览金字塔与 ImageMetadata（位深/alpha/preview，像素解码已由 libjxl 后端提供）、J2K 的 ICC（`colr` method 2）色彩管理、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
@@ -253,6 +253,7 @@ src/decode/                   解码后端注册与各后端（CPU / libde265 / 
   decoder_d3d12.h/.cpp        D3D12 Video 接缝：设备、profile 枚举与逐块能力判定（不声称解码）
 src/parser/                   HEVC 位流解析（与解码后端分开）
   bit_reader.h/.cpp           MSB-first 位读取与 NAL 切分
+  bit_reader_lsb.h            LSB-first 位读取（JPEG XL 专用）
   hevc_headers.h/.cpp         无 DXVA 依赖的 SPS/PPS 解析（始终编译）
   hevc_parser.h/.cpp          HEVC 访问单元与 DXVA 参数填充（仅 D3D11 构建）
 tests/contract_test.cpp       契约编号与版本一致性校验（headless）
@@ -260,7 +261,7 @@ tests/decode_test.cpp         TIFF/BigTIFF/PNG/JPEG/HEVC 与 READ_VIEW 测试
 tests/hevc_test.cpp           HEVC 软解与 ffmpeg 重建基准比对
 tests/isobmff_test.cpp        AVIF/HEIF probe/open/解码、alpha 与畸形输入测试
 tests/jpeg2000_test.cpp       JP2/J2K 头部、DWT 层映射、单 tile 像素解码、HTJ2K 整层裁剪、TIFF 内嵌 J2K 与畸形码流测试
-tests/jpegxl_test.cpp          JPEG XL 签名/box 遍历、SizeHeader、畸形 box，以及 libjxl 编码→解码往返像素测试
+tests/jpegxl_test.cpp          JPEG XL 签名/box 遍历、SizeHeader、真实码流位序黄金向量、畸形 box，以及 libjxl 编码→解码往返像素测试
 tests/bench_view.cpp          合成大图生成 + 首屏/命中/传输量基准（可选）
 cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
 scripts/build_windows.cmd     Visual Studio 2022 本地构建
