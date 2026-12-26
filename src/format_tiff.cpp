@@ -28,6 +28,9 @@ namespace imageloader
         constexpr uint64_t kSyntheticStripBudget = 64ull * 1024ull * 1024ull;
         constexpr uint32_t kSyntheticMaxShift = 3;
         constexpr uint32_t kSyntheticMinDimension = 256;
+        // SVS writes a short text header and OME-TIFF repeats the whole XML on
+        // every page, so the description tag is read with its own ceiling.
+        constexpr uint64_t kMaxDescriptionBytes = 1024ull * 1024ull;
 
         uint16_t Read16(const uint8_t* p, bool big_endian)
         {
@@ -85,6 +88,41 @@ namespace imageloader
             }
         }
 
+        bool Contains(const std::string& text, const char* needle)
+        {
+            return text.find(needle) != std::string::npos;
+        }
+
+        size_t SkipSpace(const std::string& text)
+        {
+            size_t i = 0;
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\t' ||
+                                          text[i] == '\r' || text[i] == '\n'))
+                ++i;
+            return i;
+        }
+
+        bool StartsWithNoCase(const std::string& text, const char* prefix)
+        {
+            const size_t start = SkipSpace(text);
+            size_t i = 0;
+            while (prefix[i] != '\0')
+            {
+                if (start + i >= text.size())
+                    return false;
+                char a = text[start + i];
+                char b = prefix[i];
+                if (a >= 'A' && a <= 'Z')
+                    a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z')
+                    b = static_cast<char>(b - 'A' + 'a');
+                if (a != b)
+                    return false;
+                ++i;
+            }
+            return true;
+        }
+
         bool IsUintType(uint16_t type)
         {
             return type == 1 || type == 3 || type == 4 || type == 13 ||
@@ -134,6 +172,10 @@ namespace imageloader
             std::vector<uint16_t> extra_samples;
             std::vector<uint16_t> color_map;
             std::vector<uint8_t> jpeg_tables;
+            // ImageDescription (tag 270): SVS writes its scanner header here and
+            // OME-TIFF repeats the whole XML, so it is also how the pages of a
+            // WSI file are told apart.
+            std::string description;
             TiffEntry offsets_entry;
             TiffEntry counts_entry;
             bool has_counts = false;
@@ -145,6 +187,9 @@ namespace imageloader
             // offsets and no byte counts, so it must never reach the index code.
             uint32_t synthetic_shift = 0;
             uint32_t source_level = 0;
+            // Set when the directory came from a SubIFD, i.e. it is a reduced
+            // level of the same page rather than another page of the file.
+            bool from_sub_ifd = false;
         };
 
         class TiffAdapter : public FormatAdapter
@@ -197,6 +242,7 @@ namespace imageloader
             bool ParseIfd(uint64_t offset, int depth, std::set<uint64_t>& visited,
                 std::string& error);
             void AppendSyntheticLevels();
+            void ClassifyPages();
             bool BuildLevel(const std::map<uint16_t, TiffEntry>& entries,
                 TiffLevel& level, std::string& error);
             bool ReadUints(const TiffEntry& entry, std::vector<uint64_t>& out,
@@ -229,6 +275,9 @@ namespace imageloader
             uint32_t source_flags_ = 0;
             std::vector<TiffLevel> levels_;
             uint32_t ifd_count_ = 0;
+            // Directories reached through the IFD chain: SubIFDs are levels of one
+            // page, chain entries are separate pages (SVS/OME-TIFF use both).
+            uint32_t page_count_ = 0;
             mutable std::mutex index_mutex_;
         };
 
@@ -465,6 +514,23 @@ namespace imageloader
                     return false;
             }
 
+            auto desc_it = entries.find(270);
+            if (desc_it != entries.end() &&
+                desc_it->second.ByteCount() <= kMaxDescriptionBytes)
+            {
+                std::vector<uint8_t> raw;
+                if (!ReadBytes(desc_it->second, raw, error))
+                    return false;
+                level.description.assign(raw.begin(), raw.end());
+                while (!level.description.empty() &&
+                    (level.description.back() == '\0' ||
+                        level.description.back() == '\r' ||
+                        level.description.back() == '\n'))
+                {
+                    level.description.pop_back();
+                }
+            }
+
             uint64_t rows_per_strip = 0;
             if (!GetOne(278, rows_per_strip, present))
                 return false;
@@ -648,6 +714,7 @@ namespace imageloader
                 const bool usable = BuildLevel(entries, level, error);
                 if (usable)
                 {
+                    level.from_sub_ifd = depth > 0;
                     levels_.push_back(std::move(level));
                 }
                 else if (!error.empty())
@@ -655,6 +722,8 @@ namespace imageloader
                     // A malformed directory makes the whole index untrustworthy.
                     return false;
                 }
+                if (depth == 0)
+                    ++page_count_;
 
                 auto sub_it = entries.find(330);
                 if (sub_it != entries.end() && depth < 8)
@@ -702,6 +771,9 @@ namespace imageloader
                     error = "TIFF contains no readable image directories";
                 return false;
             }
+            ClassifyPages();
+            if (page_count_ > 1)
+                source_flags_ |= IVP_LOAD_SOURCE_MULTI_PAGE;
             std::stable_sort(levels_.begin(), levels_.end(),
                 [](const TiffLevel& a, const TiffLevel& b) {
                     const uint64_t pa = static_cast<uint64_t>(a.info.width) * a.info.height;
@@ -722,6 +794,82 @@ namespace imageloader
                 AppendSyntheticLevels();
             }
             return true;
+        }
+
+        void TiffAdapter::ClassifyPages()
+        {
+            if (levels_.empty())
+                return;
+            bool svs = false;
+            bool ome = false;
+            for (const TiffLevel& level : levels_)
+            {
+                if (Contains(level.description, "Aperio") ||
+                    Contains(level.description, "|AppMag"))
+                {
+                    svs = true;
+                }
+                if (Contains(level.description, "<OME ") ||
+                    Contains(level.description, "<OME>"))
+                {
+                    ome = true;
+                }
+            }
+            // A plain multi-page TIFF is a document scan: every page is a level
+            // the host may want, so nothing is filtered without a WSI marker.
+            if (!svs && !ome)
+                return;
+
+            size_t largest = 0;
+            uint64_t largest_area = 0;
+            for (size_t i = 0; i < levels_.size(); ++i)
+            {
+                const uint64_t area = static_cast<uint64_t>(levels_[i].info.width) *
+                    levels_[i].info.height;
+                if (area > largest_area)
+                {
+                    largest_area = area;
+                    largest = i;
+                }
+            }
+
+            std::set<std::pair<uint32_t, uint32_t>> seen_sizes;
+            std::vector<TiffLevel> kept;
+            kept.reserve(levels_.size());
+            for (size_t i = 0; i < levels_.size(); ++i)
+            {
+                TiffLevel& level = levels_[i];
+                if (i == largest)
+                {
+                    // The baseline image is never filtered away, whatever its
+                    // description says.
+                    seen_sizes.insert({level.info.width, level.info.height});
+                    kept.push_back(std::move(level));
+                    continue;
+                }
+                if (svs)
+                {
+                    // SVS adds a slide label and a macro shot as ordinary pages.
+                    // Keeping them would hand the host a "coarsest level" whose
+                    // content is a barcode label instead of tissue.
+                    if (StartsWithNoCase(level.description, "label") ||
+                        StartsWithNoCase(level.description, "macro") ||
+                        StartsWithNoCase(level.description, "thumbnail"))
+                    {
+                        continue;
+                    }
+                }
+                if (ome && !seen_sizes.insert({level.info.width, level.info.height})
+                                .second)
+                {
+                    // OME-TIFF writes one IFD per plane, so a planed RGB level
+                    // repeats at the same geometry. Channels cannot be merged
+                    // through this contract yet, so the first plane wins.
+                    continue;
+                }
+                kept.push_back(std::move(level));
+            }
+            levels_ = std::move(kept);
         }
 
         void TiffAdapter::AppendSyntheticLevels()

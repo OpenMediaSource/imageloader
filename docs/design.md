@@ -611,6 +611,19 @@ stripped TIFF 的行带是文件里唯一可寻址单位，因此缩小视图过
 - **契约语义**：合成层不写 `IVP_LOAD_LEVEL_NATIVE_PYRAMID`，也不置 `IVP_LOAD_SOURCE_NATIVE_PYRAMID`——它们不是文件里的层；`EnsureTileIndex` 对合成层直接返回成功，`GetTileLocation` 明确报「synthetic TIFF level has no file location」。宿主看到 `level_count > 1` 仍可按 8.2 选层，`READ_VIEW` 因此能落到 1/2、1/4、1/8 层。
 - **限制**：行带过大（单条超预算）或整幅只有一条行带的文件不会生成金字塔，仍走 13.6 的降级/`NEEDS_PRETILE`；合成层每次 `READ_VIEW` 都要回源解码对应行带，命中依赖 tile cache，不做持久化（与 13.1「首版不持久化自建金字塔」一致）。
 
+#### 13.2.2 SVS / OME-TIFF 的页与层语义
+
+多页 TIFF 有两种目录来源，语义不同：IFD 链上的每个目录是**一页**（SVS 的基线、缩小图、label、macro 都是页），SubIFD（tag 330）是**同一页的缩小层**。`ParseIfd` 现在分别计数（`page_count_` 与 `TiffLevel::from_sub_ifd`），页数大于 1 时置 `IVP_LOAD_SOURCE_MULTI_PAGE`；层表仍按像素数降序，SubIFD 层继续标 `IVP_LOAD_LEVEL_NATIVE_PYRAMID`。
+
+`ClassifyPages` 在有 WSI 标记时过滤页：
+
+- **判定**：任一层 `ImageDescription`（tag 270，≤1 MiB 有界读取）含 `Aperio` 或 `|AppMag` 即视为 Aperio SVS；含 `<OME ` 或 `<OME>` 即视为 OME-TIFF。两者都没有的普通多页 TIFF（文档扫描）**不过滤**，每页仍是一层。
+- **SVS**：`ImageDescription` 以 `label`、`macro`、`thumbnail` 开头的页是载玻片标签与宏观照，不是金字塔层，直接移出层表——否则缩小到极端比例时宿主会挑中 387 px 的标签图当“最粗层”，画面变成条码标签。面积最大的页无论描述如何都保留，避免把整幅基线误删。
+- **OME-TIFF**：OME 每写一个 plane 就写一个 IFD，所以一个 planed RGB 层会以相同几何重复 3 次。同一 `(width, height)` 只保留第一页，其余移出层表；通道合并需要契约提供通道概念，本版只出首通道。
+- 过滤只影响 `PROBE`/`OPEN` 报出的层表，`DecodeTile` 仍按保留层的 `TileOffsets`/`StripOffsets` 原样取块。
+
+**未做**（需要契约或更多格式工作）：Aperio `MPP`/`AppMag` 与 OME `PhysicalSizeX` 的物理尺度（`IvpLoadSourceDesc` 无对应字段，要先改 SDK）、真正的通道合并、`TiffData` 把 IFD 严格映射到 `<Image>`/`<Channel>`、DICOM WSI 分片（见 §18.2 P2-2）。
+
 ### 13.3 JPEG 2000 解码方案
 
 **容器与码流**
@@ -896,7 +909,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 | 编号 | 差距 | 落点 |
 | --- | --- | --- |
 | P2-1 ◐ | JPEG 2000/HTJ2K 缺位：`source.cpp` 原先直接返回不支持 | 已完成第一步（容器与分级探测）：`src/format_jpeg2000.*` 解析 JP2 box / 裸 codestream、`SIZ`/`COD` 与 SOT tile-part 索引，DWT 分辨率层映射成契约层（`RESOLUTION_LEVELS` + `footprint = 2^r`），`PROBE`/`OPEN` 不解像素。已完成第二步（OpenJPEG 像素）：`third_party/openjpeg`（v2.5.3 子模块）+ `src/decode/decoder_openjpeg.*` 以 CPU 后端注册，适配器拼“主头 + 该 tile 的 tile-part + `EOC`”迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 按整幅 grid 返回，不可用于单 tile），按层设 `opj_set_decoded_resolution_factor`；`DecodeBlockRequest` 为此加 `resolution_reduction`/`tile_index`；16 位夹具与 ffmpeg `rgb48be` 逐通道比对（max ≤ 2）、level 0/3/6 尺寸与重复一致性已进 `ctest`（5/5）。已完成第三步（HTJ2K 像素）：`third_party/openjph`（`0.33.0` 子模块）+ `src/decode/decoder_openjph.*` 只声称 `IVP_LOAD_CODEC_HTJ2K`，因 OpenJPH 无 tile/ROI 选择，适配器改为“整层缩小图解码（`restrict_input_resolution`）+ 按 `(tx,ty)` 裁剪 + 同层缓存”，层像素/码流超预算返回 `OUT_OF_MEMORY` → 会话层 `NEEDS_PRETILE`；`j2k_ht.jph` 可逆夹具 12 tile 拼回整幅与源逐通道完全一致（容差 0），见 §7.3.4。已完成第四步（TIFF 内嵌 J2K/HTJ2K）：`LocateJpeg2000Payload` 在内存里按 box 长度定位 `jp2c` 并读 `SIZ`，`TiffAdapter::DecodeJpeg2000Tile` 把每个 TIFF tile 当单 tile 码流交给 OpenJPEG/OpenJPH（按 `Rsiz` 选后端），校验码流宽高与 TIFF tile 尺寸一致；`tiff_j2k.tif`（33005）12 个 tile 拼回整幅与源完全一致，`tiff_j2k_ycbcr.tif`（33003，样本本身是 RGB）按“标签 + photometric 一致才做 sYCC”的规则严格相等。已完成第五步（色彩/调色板/区域）：`colr`（enumCS 16/17/18）、`cdef`（Typ 1 alpha，Typ 2 拒绝）、`pclr`/`cmap`（单索引展开）解析进 `Jpeg2000Header` 并经 `DecodeBlockRequest` 透传，sYCC 按 T.800 附录 E 逆变换（`j2k_rgb16.jp2` 改标 enumCS 18 后与测试内独立算出的期望值逐通道差 0），视口裁剪走 `DecodeRegion` → `opj_set_decode_area`（全层窗口解码与整 tile 裁剪逐字节一致），最粗层 tile 不足 1 样本时改走整层解码 + 裁剪（`kWholeImageTile`）。剩余：ICC（method 2）、DICOM WSI 分片、JPEG XL。契约无需再改：`sdk-v1.4.0` 已给出 `IVP_LOAD_CONTAINER_JPEG2000 = 4`、`IVP_LOAD_CODEC_JPEG2000 = 11`、`HTJ2K = 12`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS = 0x4`、`IVP_LOAD_LEVEL_PREVIEW_AVAILABLE = 0x20`（旧文本称「4 空缺 / 11、12 空缺」已过时） |
-| P2-2 ◐ | SVS/OME-TIFF/DICOM WSI 的层语义与内嵌 J2K | TIFF 内嵌 J2K/HTJ2K 像素已接（`format_tiff` 33004/33005/34712：每 tile 一份 JP2/JPH，`LocateJpeg2000Payload` 定位码流后按 `Rsiz` 路由后端；33003 已按 sYCC 解，仅当 photometric 声明 YCbCr 时生效）；仍缺：SVS 专有层标签与 OME-TIFF 多分辨率语义对齐、`format_dicom.*` 分片 |
+| P2-2 ◐ | SVS/OME-TIFF/DICOM WSI 的层语义与内嵌 J2K | SVS/OME-TIFF 层语义已做（§13.2.2）：IFD 链页与 SubIFD 层分开计数、页数 > 1 置 `IVP_LOAD_SOURCE_MULTI_PAGE`；`ClassifyPages` 依 `ImageDescription` 识别 Aperio（`Aperio`/`|AppMag`）并丢弃 `label`/`macro`/`thumbnail` 页（最大页永不丢），识别 `<OME ` 并把同几何的 plane 页折叠为一层；普通多页 TIFF 不过滤。TIFF 内嵌 J2K/HTJ2K 像素已接（`format_tiff` 33004/33005/34712：每 tile 一份 JP2/JPH，`LocateJpeg2000Payload` 定位码流后按 `Rsiz` 路由后端；33003 已按 sYCC 解，仅当 photometric 声明 YCbCr 时生效）；仍缺：`format_dicom.*` 分片（Part 10 + Image Pixel Module + TILED_FULL/SPARSE + 帧=瓦片）、Aperio `MPP`/OME `PhysicalSizeX` 的物理尺度（需先给 SDK 加字段）、真正的通道合并 |
 | P2-3 ✅ | stripped TIFF 无自建内存金字塔 | 已完成：`format_tiff.cpp` 为单 IFD、非 tiled、`tiles_x = 1` 的行带文件追加 1/2、1/4、1/8 三级内存层（`kSyntheticMaxShift = 3`、`kSyntheticMinDimension = 256`、`kSyntheticStripBudget = 64 MiB`），层几何取「整幅宽 × (行带高 >> shift)」，`DecodeSyntheticTile` 按输出行带定位源行带、逐条走源级 `DecodeTile` 并做 `2^shift × 2^shift` 盒式均值，右/下边缘按实际覆盖缩小除数；合成层不带 `IVP_LOAD_LEVEL_NATIVE_PYRAMID`/`IVP_LOAD_SOURCE_NATIVE_PYRAMID`，`EnsureTileIndex` 直接成功、`GetTileLocation` 明确报无文件位置，tiled/planar/行带超预算/小图不生成。测试：`decode_test` 用 1027×1027（strip 16 行、奇数边）验证级数 3、半级/四级几何与 `tiles_y`、半级与边缘块等于 2×2 盒式均值（容差 1）、四级等于 4×4 均值、越界瓦片拒绝，以及 `READ_VIEW` 四分之一视口落到 level 2；tiled 1024² 与 128² 仍单层。详见 §13.2.1 |
 | P2-4 ◐ | JPEG XL/AVIF/HEIF/WebP 与 `NEEDS_PRETILE` 路径 | AVIF/HEIF 与 dav1d 已完成（P1-8）；JPEG XL 容器与 SizeHeader 探测已完成（`format_jpegxl.*`，`PROBE` 不解 group，`jxlp` 按序号拼接，无 libjxl 后端时 `UNSUPPORTED`）；剩余 `decoder_libjxl.cpp`、ImageMetadata 位深/alpha/preview 字段、WebP 与 `thmb` 预览 |
 

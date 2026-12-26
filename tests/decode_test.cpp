@@ -733,6 +733,180 @@ namespace
         return worst;
     }
 
+    struct TiffPage
+    {
+        uint32_t width = 512;
+        uint32_t height = 512;
+        uint32_t rows_per_strip = 16;
+        std::string description;
+    };
+
+    // Multi-page classic TIFF: pages are chained through the next-IFD pointer, so
+    // every offset has to be written after its payload is placed. `BuildClassicTiff`
+    // only emits a single directory, hence this builder.
+    std::vector<uint8_t> BuildMultiPageTiff(const std::vector<TiffPage>& pages)
+    {
+        std::vector<uint8_t> out;
+        out.push_back('I');
+        out.push_back('I');
+        Put16(out, 42);
+        const size_t first_ifd_pos = out.size();
+        Put32(out, 0);
+        uint32_t first_ifd = 0;
+        size_t previous_link = 0;
+        auto patch32 = [&](size_t pos, uint32_t value) {
+            out[pos] = static_cast<uint8_t>(value);
+            out[pos + 1] = static_cast<uint8_t>(value >> 8);
+            out[pos + 2] = static_cast<uint8_t>(value >> 16);
+            out[pos + 3] = static_cast<uint8_t>(value >> 24);
+        };
+        for (const TiffPage& page : pages)
+        {
+            std::vector<uint32_t> offsets;
+            std::vector<uint32_t> counts;
+            for (uint32_t y0 = 0; y0 < page.height; y0 += page.rows_per_strip)
+            {
+                const uint32_t rows = std::min(page.rows_per_strip, page.height - y0);
+                offsets.push_back(static_cast<uint32_t>(out.size()));
+                for (uint32_t y = 0; y < rows; ++y)
+                    for (uint32_t x = 0; x < page.width; ++x)
+                    {
+                        const auto p = SynthPatternPixel(x, y0 + y);
+                        out.insert(out.end(), p.begin(), p.end());
+                    }
+                counts.push_back(static_cast<uint32_t>(out.size()) - offsets.back());
+            }
+
+            struct Entry
+            {
+                uint16_t tag;
+                uint16_t type;
+                uint32_t count;
+                uint32_t value;
+                std::vector<uint8_t> ext;
+            };
+            std::vector<Entry> entries;
+            std::vector<uint8_t> bits;
+            Put16(bits, 8);
+            Put16(bits, 8);
+            Put16(bits, 8);
+            std::vector<uint8_t> off_bytes;
+            std::vector<uint8_t> count_bytes;
+            for (uint32_t v : offsets)
+                Put32(off_bytes, v);
+            for (uint32_t v : counts)
+                Put32(count_bytes, v);
+            std::vector<uint8_t> desc(page.description.begin(),
+                page.description.end());
+            entries.push_back({256, 4, 1, page.width, {}});
+            entries.push_back({257, 4, 1, page.height, {}});
+            entries.push_back({258, 3, 3, 0, bits});
+            entries.push_back({259, 3, 1, 1, {}});
+            entries.push_back({262, 3, 1, 2, {}});
+            if (!desc.empty())
+                entries.push_back({270, 2, static_cast<uint32_t>(desc.size()), 0, desc});
+            entries.push_back({273, 4, static_cast<uint32_t>(offsets.size()),
+                offsets.size() == 1 ? offsets[0] : 0,
+                offsets.size() == 1 ? std::vector<uint8_t>{} : off_bytes});
+            entries.push_back({277, 3, 1, 3, {}});
+            entries.push_back({278, 4, 1, page.rows_per_strip, {}});
+            entries.push_back({279, 4, static_cast<uint32_t>(counts.size()),
+                counts.size() == 1 ? counts[0] : 0,
+                counts.size() == 1 ? std::vector<uint8_t>{} : count_bytes});
+            entries.push_back({284, 3, 1, 1, {}});
+            std::sort(entries.begin(), entries.end(),
+                [](const Entry& a, const Entry& b) { return a.tag < b.tag; });
+
+            const uint32_t ifd_offset = static_cast<uint32_t>(out.size());
+            if (first_ifd == 0)
+            {
+                first_ifd = ifd_offset;
+            }
+            else
+            {
+                patch32(previous_link, ifd_offset);
+            }
+            const uint32_t ifd_bytes = 2 +
+                static_cast<uint32_t>(entries.size()) * 12u + 4u;
+            uint32_t aux_cursor = ifd_offset + ifd_bytes;
+            std::vector<uint8_t> aux;
+            for (Entry& e : entries)
+            {
+                if (e.ext.empty())
+                    continue;
+                if (e.ext.size() <= 4)
+                {
+                    // Short values stay in the 4-byte field.
+                    uint32_t value = 0;
+                    for (size_t i = 0; i < e.ext.size(); ++i)
+                        value |= static_cast<uint32_t>(e.ext[i]) << (8u * i);
+                    e.value = value;
+                    e.ext.clear();
+                    continue;
+                }
+                e.value = aux_cursor;
+                aux.insert(aux.end(), e.ext.begin(), e.ext.end());
+                aux_cursor += static_cast<uint32_t>(e.ext.size());
+            }
+            Put16(out, static_cast<uint16_t>(entries.size()));
+            for (const Entry& e : entries)
+            {
+                Put16(out, e.tag);
+                Put16(out, e.type);
+                Put32(out, e.count);
+                if (e.type == 3 && e.count == 1)
+                {
+                    Put16(out, static_cast<uint16_t>(e.value));
+                    Put16(out, 0);
+                }
+                else
+                {
+                    Put32(out, e.value);
+                }
+            }
+            previous_link = out.size();
+            Put32(out, 0);
+            out.insert(out.end(), aux.begin(), aux.end());
+        }
+        patch32(first_ifd_pos, first_ifd);
+        return out;
+    }
+
+    // Aperio SVS: the baseline pyramid plus a slide label and a macro shot, all
+    // chained as ordinary pages.
+    std::vector<uint8_t> MakeSvsTiff()
+    {
+        const std::string aperio =
+            "Aperio Image Library v12.0.15\r\n512x512 -> 512x512 - "
+            "|AppMag = 20|MPP = 0.4990";
+        return BuildMultiPageTiff({{512, 512, 16, aperio},
+            {256, 256, 16, ""}, {64, 64, 16, "label 64x64"},
+            {64, 48, 16, "macro 64x48"}});
+    }
+
+    // OME-TIFF with a planed RGB image: each channel is its own page at the same
+    // geometry, so the pyramid repeats once per channel.
+    std::vector<uint8_t> MakeOmeTiff()
+    {
+        const std::string ome =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<OME xmlns=\"http://www.openmicroscopy.org/Schemas/OME/2016-06\">"
+            "<Image ID=\"Image:0\"><Pixels ID=\"Pixels:0\" SizeX=\"512\" "
+            "SizeY=\"512\" SizeC=\"3\" SizeZ=\"1\" SizeT=\"1\" "
+            "PhysicalSizeX=\"0.499\" PhysicalSizeXUnit=\"um\" Type=\"uint8\" "
+            "Interleaved=\"false\"/></Image></OME>";
+        return BuildMultiPageTiff({{512, 512, 16, ome}, {512, 512, 16, ome},
+            {512, 512, 16, ome}, {256, 256, 16, ome}, {256, 256, 16, ome},
+            {256, 256, 16, ome}});
+    }
+
+    std::vector<uint8_t> MakePlainMultiPageTiff()
+    {
+        return BuildMultiPageTiff(
+            {{256, 192, 16, "page 1"}, {192, 144, 16, "page 2"},
+                {128, 96, 16, "page 3"}});
+    }
+
     std::vector<uint8_t> MakePaletteTiff()
     {
         TiffSpec spec;
@@ -2984,6 +3158,69 @@ int main()
         Check(small_probe.desc.level_count == 1,
             "small stripped TIFF stays single level");
         std::filesystem::remove(small_path);
+    }
+
+    {
+        const auto temp = [](const char* name) {
+            return (std::filesystem::temp_directory_path() / name).string();
+        };
+        // SVS: the label and macro pages are not pyramid levels. Keeping them
+        // would make the coarsest level a barcode label instead of tissue.
+        ProbeResult svs;
+        const std::string svs_path = temp("imageloader_svs.tif");
+        Check(DoProbe(session, svs_path, MakeSvsTiff(), svs),
+            "SVS probe succeeds");
+        Check(svs.desc.level_count == 2, "SVS drops the label and macro pages");
+        Check(svs.levels[0].width == 512 && svs.levels[0].height == 512 &&
+                svs.levels[1].width == 256 && svs.levels[1].height == 256,
+            "SVS keeps the baseline and the reduced page");
+        Check((svs.levels[1].flags & IVP_LOAD_LEVEL_NATIVE_PYRAMID) != 0,
+            "SVS reduced page is a native pyramid level");
+        Check((svs.desc.flags & IVP_LOAD_SOURCE_MULTI_PAGE) != 0,
+            "SVS reports multiple pages");
+        uint32_t svs_handle = 0;
+        IvpLoadInstanceDesc svs_inst{};
+        const std::vector<uint8_t> svs_file = MakeSvsTiff();
+        Check(OpenTempFile(session, svs_path, svs_file, svs_handle, svs_inst),
+            "SVS open succeeds");
+        std::vector<uint8_t> svs_pixels;
+        IvpBufferDesc svs_desc{};
+        std::string svs_err;
+        Check(ReadTileGeneric(session, svs_handle, 1, 0, 0, IVP_FORMAT_RGB8,
+                svs_pixels, svs_desc, svs_err,
+                static_cast<size_t>(256) * 16 * 3) == IVP_STATUS_OK,
+            "SVS reduced level decodes");
+        const auto svs_first = SynthPatternPixel(0, 0);
+        Check(svs_desc.width == 256 && svs_desc.height == 16 &&
+                svs_pixels[0] == svs_first[0] && svs_pixels[1] == svs_first[1] &&
+                svs_pixels[2] == svs_first[2],
+            "SVS reduced level pixels");
+        CloseHandle(session, svs_handle);
+        std::filesystem::remove(svs_path);
+
+        // OME-TIFF: a planed RGB image repeats every level once per channel, so
+        // the pages of one geometry must collapse to a single level.
+        ProbeResult ome;
+        const std::string ome_path = temp("imageloader_ome.tif");
+        Check(DoProbe(session, ome_path, MakeOmeTiff(), ome),
+            "OME-TIFF probe succeeds");
+        Check(ome.desc.level_count == 2, "OME-TIFF collapses repeated planes");
+        Check(ome.levels[0].width == 512 && ome.levels[1].width == 256,
+            "OME-TIFF keeps one page per level");
+        Check((ome.desc.flags & IVP_LOAD_SOURCE_MULTI_PAGE) != 0,
+            "OME-TIFF reports multiple pages");
+        std::filesystem::remove(ome_path);
+
+        // A plain multi-page TIFF is a document scan: every page stays a level and
+        // the file is still reported as multi-page.
+        ProbeResult plain;
+        const std::string plain_path = temp("imageloader_multipage.tif");
+        Check(DoProbe(session, plain_path, MakePlainMultiPageTiff(), plain),
+            "plain multi-page probe succeeds");
+        Check(plain.desc.level_count == 3, "plain multi-page keeps every page");
+        Check((plain.desc.flags & IVP_LOAD_SOURCE_MULTI_PAGE) != 0,
+            "plain multi-page reports multiple pages");
+        std::filesystem::remove(plain_path);
     }
 
     {
