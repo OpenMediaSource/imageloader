@@ -72,7 +72,7 @@ Windows 首版优先；后端选择按运行期探测，任何硬件失败都可
 
 HEVC 的位流解析与解码管线（`src/parser/` 下的 `bit_reader.*` / `hevc_parser.*` + 真实的 `DecoderBeginFrame/SubmitDecoderBuffers/DecoderEndFrame`）已写完并在测试机上用 ffmpeg 生成的静帧逐字段核对过，但**本机 Intel HD 530 的驱动接受提交后不解码**（全 `S_OK`、输出全 0，同机 ffmpeg 的 d3d11va 也初始化失败），因此 `SupportsPixels(HEVC)` 收在 `IMAGELOADER_D3D11_EXPERIMENTAL_DECODE` 之后、**默认不声称**。AV1 的 D3D11 硬件路径同样暂不声称：本机没有支持 AV1 的适配器，`av1_parser` 没写；但 AV1 的软件解码已由 dav1d 提供，见下。细节见 `docs/design.md` §7.2.2。
 
-HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。裸 `.265/.hevc`（Annex B）单图已接入：`PROBE`/`OPEN` 在有界头里读 SPS（不整文件读取、不解像素），整块解码经后端接缝。AV1 的 CPU 后端 `src/decode/decoder_dav1d.*` 消费静态 dav1d（子模块 `third_party/dav1d`，钉 `1.5.5`，构建选项 `IMAGELOADER_WITH_DAV1D` 默认 ON，库由 `scripts/build_dav1d.cmd` 构建到 `build-dav1d/prefix` 或用 `-DDAV1D_ROOT=...` 指定）。HEIF/AVIF 容器已接入：`PROBE`/`OPEN` 只解析 ISOBMFF 头、item 表与 grid/alpha 关系，不解像素；grid 每个 cell 按 level tile 映射，非 grid 整帧受预算约束；`auxl` alpha 与主图合并；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图与非 alpha 辅助项明确返回不支持，`thmb` 仅解析不用于降级。AVIF/HEIF 测试为 `imageloader_isobmff_test`，见 §7.3.1、§7.3.2 与 §13.5。
+HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.*` 用 libde265（子模块 `third_party/libde265`，钉 `v1.1.3`，构建选项 `IMAGELOADER_WITH_LIBDE265` 默认 ON）以 `IVP_LOAD_BACKEND_CPU` 注册在硬件之后，硬件不声称或失败时由它解码，`hardware_fallbacks` 不因软解而增加。它与 ffmpeg 的重建逐通道偏差平均 0.18、最大 1（`imageloader_hevc_test`）。裸 `.265/.hevc`（Annex B）单图已接入：`PROBE`/`OPEN` 在有界头里读 SPS（不整文件读取、不解像素），整块解码经后端接缝。AV1 的 CPU 后端 `src/decode/decoder_dav1d.*` 消费静态 dav1d（子模块 `third_party/dav1d`，钉 `1.5.5`，构建选项 `IMAGELOADER_WITH_DAV1D` 默认 ON，库由 `scripts/build_dav1d.cmake` 构建到 `build-dav1d/prefix` 或用 `-DDAV1D_ROOT=...` 指定）。HEIF/AVIF 容器已接入：`PROBE`/`OPEN` 只解析 ISOBMFF 头、item 表与 grid/alpha 关系，不解像素；grid 每个 cell 按 level tile 映射，非 grid 整帧受预算约束；`auxl` alpha 与主图合并；`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图与非 alpha 辅助项明确返回不支持，`thmb` 仅解析不用于降级。AVIF/HEIF 测试为 `imageloader_isobmff_test`，见 §7.3.1、§7.3.2 与 §13.5。
 
 | 格式/codec | 解码路径 | 随机访问与大图策略 | 阶段 |
 | --- | --- | --- | --- |
@@ -145,6 +145,22 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 
 需要 CMake 3.16+ 与 C++17 编译器；Windows 用 Visual Studio 2022，Linux arm64 用 `cmake/aarch64-linux-gnu.cmake` 交叉编译。SDK 子模块未检出时配置阶段直接报错并给出修复命令。
 
+### 构建环境（Windows x64，本机实测）
+
+下列组合已跑通 `configure` → `build` → `ctest`（6/6 通过），可作为复现基线：
+
+| 组件 | 版本 / 位置 | 说明 |
+|------|-------------|------|
+| Windows | 10 专业版 19045 x64 | 插件与测试均为 x64 静态 CRT 构建 |
+| CMake | 3.26.0-rc1（`D:\CMake\install\bin\cmake.exe`） | 生成器 `Visual Studio 17 2022`，`-A x64` |
+| Visual Studio | 2022 17.13.35913.81（`D:\VStudio\install`） | MSVC 14.43.34808；插件与 dav1d 统一静态 `/MT`，绿色包不依赖 VC++ 运行库 |
+| Ninja | 1.11.1（`D:\Ninja\ninja-win\ninja.exe`） | 仅供第三方 meson 工程（dav1d）使用 |
+| Python | 3.12.0（`D:\Python\install\python.exe`） | 提供 meson |
+| meson | 1.13.1（`D:\Python\install\Scripts\meson.exe`） | dav1d 构建驱动，`--vsenv` 自动激活上述 VS |
+| nasm | 未安装 | dav1d 自动关闭汇编（`-Denable_asm=false`），功能完整、无 SIMD 优化 |
+
+第三方编解码器（OpenJPEG、OpenJPH、libde265、dav1d）都以静态库链进 `imageloader_core`，产物不额外依赖 DLL；`dav1d` 用 `b_vscrt=mt` 构建，保证绿色包不依赖 VC++ 运行库。
+
 ```bat
 git clone https://github.com/OpenMediaSource/imageloader.git
 cd imageloader
@@ -164,19 +180,26 @@ cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64
 cmake --build build-win-x64 --config Release --target imageloader_plugin
 ```
 
-AVIF/AV1 需要先构建 dav1d 静态库（meson/ninja；Windows 下用）：
+AVIF/AV1 需要先构建 dav1d 静态库。dav1d 上游只有 meson 工程，仓库用 `scripts/build_dav1d.cmake` 作为 CMake 入口驱动 meson + ninja，两种用法等价：
 
 ```bat
-scripts\build_dav1d.cmd
+rem 1) 单独构建，产物落在 build-dav1d\prefix
+cmake -P scripts\build_dav1d.cmake
+
+rem 2) 由主工程在 configure 阶段补建（一条命令可复现）
+cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64 -DIMAGELOADER_BUILD_DAV1D=ON
 ```
 
-产物默认在 `build-dav1d\prefix`，CMake 会自动探测；也可以 `-DDAV1D_ROOT=<prefix>` 指定其它安装前缀。找不到 dav1d 时配置只告警，AVIF 的 `PROBE`/`OPEN` 返回 `UNSUPPORTED`，不影响 HEVC/TIFF 等路径。
+脚本依次做四件事：探测 `meson`（PATH 上没有就退回 `python -m mesonbuild.mesonmain`）与 `ninja`，缺失即带安装提示失败；`meson setup build-dav1d\obj third_party\dav1d --prefix=build-dav1d\prefix --default-library=static --buildtype=release --vsenv -Db_vscrt=mt -Denable_asm=<true|false> -Denable_tools/tests/examples/docs=false`（`--vsenv` 让 meson 自己激活 Visual Studio，不需要开发者命令提示符；缺 nasm 时 `-Denable_asm=false`）；`meson compile`；`meson install`。可覆盖的变量：`DAV1D_SOURCE_DIR`、`DAV1D_BUILD_DIR`、`DAV1D_INSTALL_PREFIX`、`DAV1D_ENABLE_ASM`（`AUTO`/`ON`/`OFF`，`AUTO` 在缺 nasm 时关汇编）、`DAV1D_USE_VSENV`。
+
+产物默认在 `build-dav1d\prefix`（已被 `.gitignore` 的 `build-*/` 覆盖），CMake 会自动探测；也可以用 `-DDAV1D_ROOT=<prefix>` 指定其它安装前缀。找不到 dav1d 时配置只告警，AVIF 的 `PROBE`/`OPEN` 返回 `UNSUPPORTED`，不影响 HEVC/TIFF 等路径。
 
 构建开关：
 
 - `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2 解码与探测、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
 - `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D` / `IMAGELOADER_WITH_OPENJPEG` / `IMAGELOADER_WITH_OPENJPH`（默认 `ON`）：控制 HEVC / AV1 / JPEG 2000 / HTJ2K CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec（`DecodeTile` 明确 `UNSUPPORTED`），而不是半链接。
+- `IMAGELOADER_BUILD_DAV1D`（默认 `OFF`）：`IMAGELOADER_WITH_DAV1D` 打开但探测不到 dav1d 静态库时，在 configure 阶段调用 `scripts/build_dav1d.cmake` 补建一次（`build-dav1d\prefix`）再重新探测；需要 meson + ninja 在 PATH 上。
 - `IMAGELOADER_WITH_D3D11`（默认 `OFF`，仅 Windows）：D3D11 硬件解码后端（`gpu_context.*` / `decoder_d3d11.*` / `parser/hevc_parser.*`），链接 `d3d11 dxgi dxguid`。
 - `IMAGELOADER_WITH_D3D12`（默认 `OFF`，仅 Windows）：D3D12 Video 接缝（`decoder_d3d12.*`），链接 `d3d12 dxgi dxguid`。它与 `IMAGELOADER_WITH_D3D11` 互相独立，可单独或一起打开；打开后 `IMAGELOADER_HAS_D3D12` 会传给测试，`decode_test` 因此多一段探测与不声称能力的断言。
 - 源码用 `src/*.cpp` 的 `CONFIGURE_DEPENDS` glob 收集，新增解码/格式/视口阶段的文件不需要改 `CMakeLists.txt`。
@@ -230,7 +253,7 @@ tests/jpegxl_test.cpp          JPEG XL 签名/box 遍历、SizeHeader 与畸形 
 tests/bench_view.cpp          合成大图生成 + 首屏/命中/传输量基准（可选）
 cmake/aarch64-linux-gnu.cmake Linux arm64 交叉编译工具链
 scripts/build_windows.cmd     Visual Studio 2022 本地构建
-scripts/build_dav1d.cmd       dav1d 静态库构建（AVIF/AV1 需要）
+scripts/build_dav1d.cmake       dav1d 静态库构建（AVIF/AV1 需要）
 .github/workflows/ci.yml      三平台编译门禁 + 契约测试
 third_party/stb               JPEG/PNG 解码支持与许可证
 third_party/libde265          HEVC 软件解码子模块（pin v1.1.3）
@@ -248,7 +271,7 @@ git submodule add https://github.com/OpenMediaSource/image-plugin-sdk.git third_
 cd third_party/image-plugin-sdk && git checkout sdk-v1.4.0
 ```
 
-HEVC 的 libde265（`third_party/libde265`，pin `v1.1.3`）、AV1 的 dav1d（`third_party/dav1d`，pin `1.5.5`）、JPEG 2000 的 OpenJPEG（`third_party/openjpeg`，pin `v2.5.3`，直接引用上游 `uclouvain/openjpeg`，不 fork）与 HTJ2K 的 OpenJPH（`third_party/openjph`，pin `0.33.0`，直接引用上游 `aous72/OpenJPH`，不 fork）也是子模块；dav1d 是 meson 工程，首次构建前运行 `scripts/build_dav1d.cmd` 生成静态库。OpenJPEG 与 OpenJPH 都在其子目录里以 `add_subdirectory` 构建，configure 期间临时把 `CMAKE_TRY_COMPILE_TARGET_TYPE` 设为 `STATIC_LIBRARY`（否则 OpenJPEG 的 `check_include_file` 会在本机卡在 try_compile 链接上），并强制 `BUILD_SHARED_LIBS=OFF`；OpenJPH 额外关掉命令行工具、TIFF 支持、测试与 stream expander。宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
+HEVC 的 libde265（`third_party/libde265`，pin `v1.1.3`）、AV1 的 dav1d（`third_party/dav1d`，pin `1.5.5`）、JPEG 2000 的 OpenJPEG（`third_party/openjpeg`，pin `v2.5.3`，直接引用上游 `uclouvain/openjpeg`，不 fork）与 HTJ2K 的 OpenJPH（`third_party/openjph`，pin `0.33.0`，直接引用上游 `aous72/OpenJPH`，不 fork）也是子模块；dav1d 是 meson 工程，首次构建前运行 `scripts/build_dav1d.cmake` 生成静态库。OpenJPEG 与 OpenJPH 都在其子目录里以 `add_subdirectory` 构建，configure 期间临时把 `CMAKE_TRY_COMPILE_TARGET_TYPE` 设为 `STATIC_LIBRARY`（否则 OpenJPEG 的 `check_include_file` 会在本机卡在 try_compile 链接上），并强制 `BUILD_SHARED_LIBS=OFF`；OpenJPH 额外关掉命令行工具、TIFF 支持、测试与 stream expander。宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
 
 ## 许可
 

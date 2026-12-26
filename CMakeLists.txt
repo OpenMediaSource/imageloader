@@ -319,31 +319,58 @@ elseif(IMAGELOADER_WITH_OPENJPH)
         "third_party/openjph is missing (git submodule update --init); HTJ2K decoding disabled")
 endif()
 
-# AV1 decoding for AVIF/HEIF grid cells. dav1d has a meson build rather than a
-# CMake one, so the plugin consumes an installed static library (see
-# scripts/build_dav1d.cmd). Missing dav1d keeps the container parser and HEVC
-# path working, while AVIF reports UNSUPPORTED instead of failing at link time.
+# AV1 decoding for AVIF/HEIF grid cells. dav1d only ships a meson build, so the
+# plugin consumes an installed static library and scripts/build_dav1d.cmake is
+# the CMake entry point that drives meson+ninja for it. Missing dav1d keeps the
+# container parser and HEVC path working, while AVIF reports UNSUPPORTED instead
+# of failing at link time.
 set(IMAGELOADER_DAV1D_DIR "${IMAGELOADER_THIRD_PARTY}/dav1d")
+set(IMAGELOADER_DAV1D_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix")
 set(DAV1D_ROOT "" CACHE PATH "Prefix containing dav1d include/ and lib/")
 option(IMAGELOADER_WITH_DAV1D "Build the dav1d AV1 software decoder backend" ON)
-if(IMAGELOADER_WITH_DAV1D)
+option(IMAGELOADER_BUILD_DAV1D
+    "Build third_party/dav1d into build-dav1d/prefix when no library is found (runs scripts/build_dav1d.cmake at configure time)"
+    OFF)
+
+macro(_imageloader_find_dav1d)
     find_path(IMAGELOADER_DAV1D_INCLUDE_DIR NAMES dav1d/dav1d.h
         HINTS
             "${DAV1D_ROOT}/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix/include"
+            "${IMAGELOADER_DAV1D_PREFIX}/include"
             "${IMAGELOADER_DAV1D_DIR}/include"
     )
     find_file(IMAGELOADER_DAV1D_LIBRARY NAMES libdav1d.a dav1d.lib libdav1d.lib
         HINTS
             "${DAV1D_ROOT}/lib"
-            "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix/lib"
+            "${IMAGELOADER_DAV1D_PREFIX}/lib"
     )
     if(NOT IMAGELOADER_DAV1D_LIBRARY)
         find_library(IMAGELOADER_DAV1D_LIBRARY NAMES dav1d
             HINTS
                 "${DAV1D_ROOT}/lib"
-                "${CMAKE_CURRENT_SOURCE_DIR}/build-dav1d/prefix/lib"
+                "${IMAGELOADER_DAV1D_PREFIX}/lib"
         )
+    endif()
+endmacro()
+
+if(IMAGELOADER_WITH_DAV1D)
+    _imageloader_find_dav1d()
+    if(IMAGELOADER_BUILD_DAV1D
+            AND NOT (IMAGELOADER_DAV1D_INCLUDE_DIR AND IMAGELOADER_DAV1D_LIBRARY))
+        message(STATUS "imageloader: building dav1d via scripts/build_dav1d.cmake")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" -P
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_dav1d.cmake"
+            RESULT_VARIABLE _dav1d_build_result)
+        if(NOT _dav1d_build_result EQUAL 0)
+            message(WARNING
+                "scripts/build_dav1d.cmake failed (${_dav1d_build_result}); "
+                "AVIF/AV1 support disabled")
+        endif()
+        # The probe results are cached, so forget them before looking again.
+        unset(IMAGELOADER_DAV1D_INCLUDE_DIR CACHE)
+        unset(IMAGELOADER_DAV1D_LIBRARY CACHE)
+        _imageloader_find_dav1d()
     endif()
     if(IMAGELOADER_DAV1D_INCLUDE_DIR AND IMAGELOADER_DAV1D_LIBRARY)
         target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_DAV1D=1)
@@ -355,8 +382,9 @@ if(IMAGELOADER_WITH_DAV1D)
         message(STATUS "imageloader: dav1d AV1 software decoder enabled")
     else()
         message(WARNING
-            "dav1d not found (build with scripts/build_dav1d.cmd and pass -DDAV1D_ROOT=...); "
-            "AVIF/AV1 support disabled")
+            "dav1d not found (run cmake -P scripts/build_dav1d.cmake,"
+            " or configure with -DIMAGELOADER_BUILD_DAV1D=ON,"
+            " or pass -DDAV1D_ROOT=...); AVIF/AV1 support disabled")
     endif()
 endif()
 

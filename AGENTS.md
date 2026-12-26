@@ -47,7 +47,7 @@ ImageViewer 宿主
 - AV1：本机没有支持 AV1 解码的适配器，没写 `av1_parser`，D3D11 的 `SupportsPixels(AV1)` 恒 false。硬件 AV1 先有可测硬件（RTX 30 系 / Intel Xe 及以上）再接；AV1 的 CPU 解码已由 `src/decode/decoder_dav1d.*` 提供（见下）。
 - D3D12 后端（`IMAGELOADER_WITH_D3D12=ON`，与 `IMAGELOADER_WITH_D3D11` 互相独立、注册在 D3D11 之后）目前只是**能力探测接缝**（`src/decode/decoder_d3d12.*`）：建无界面 D3D12 设备、`QueryInterface` 取 `ID3D12VideoDevice`、`D3D12_FEATURE_VIDEO_DECODE_PROFILE_COUNT/PROFILES` 枚举驱动真实 profile、`D3D12_FEATURE_VIDEO_DECODE_SUPPORT` 按 `(profile, 宽, 高, NV12)` 逐块问可行性，结果经 `ProbeD3d12(w,h)` 以纯整数结构体暴露（头文件不碰 d3d12 头）。**解码提交（decoder heap、命令列表、屏障、回读）没写，所以 `SupportsPixels` 对任何 codec 都返回 false**，一个块也不声称、不计回退，`DecodePixels` 直接调用时返回 `UNSUPPORTED` 并说明缺什么——不要为了让 INFO 好看把它改成 true，那正是 §7.1 的假成功。本机 Intel HD 530 驱动不暴露 `ID3D12VideoDevice`（`E_NOINTERFACE`），`ProbeD3d12` 如实报 `device_available == false`，整条路径等同不存在；D3D12 的真实解码验证要等有 D3D12 Video 能力的机器，`decode_test` 的断言只校验“自洽 + 不声称”，不假设这台机器有。设备被移除（`GetDeviceRemovedReason` 失败）时释放并允许下次重建，创建失败则在同进程内不再重试（免得每个块都去建一次设备）。
 - HEVC 的软件兜底是 `src/decode/decoder_hevc_cpu.*`（libde265 子模块，`Kind()=CPU`，只声称 HEVC）：它是 HEVC 唯一可用的解码路径，任何改动都要让 `imageloader_hevc_test` 继续与 ffmpeg 的重建一致（当前通道平均偏差 0.18、最大 1）。裸 `.265/.hevc`（Annex B）单图由 `src/format_hevc.*` 接入（`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS，像素经 `BackendSet::DecodePixels(HEVC)`）；SPS/PPS 解析在无 DXVA 依赖、始终编译的 `src/parser/hevc_headers.*`，不要让不依赖硬件的代码重新包含 `hevc_parser.h`。`third_party/libde265` 是上游代码，只钉版本、不改进子模块；它的告警在 CMake 目标上用 `/w` 关掉。libde265 为 LGPL-3.0 静态链入，发布需按 LGPL 给出可替换途径（P3 的 LICENSE 汇总）。
-- AV1 的软件兜底是 `src/decode/decoder_dav1d.*`（dav1d 子模块 + `scripts/build_dav1d.cmd` 生成的静态库，`Kind()=CPU`，只声称 AV1，`Av1SoftwareDecoderAvailable()` 反映是否编译进来）：每次解码新建 context，支持 4:0:0/4:2:0/4:2:2/4:4:4 与 8/10/12 bit，输出 RGBA8/RGBA16；色彩矩阵支持 BT.601/BT.709/BT.2020-NCL/identity，limited/full range 区分换算；**未标注矩阵时按 BT.601**（匹配 ffmpeg/常见未标记静图）。`third_party/dav1d` 只钉版本、不改子模块；未找到 dav1d 时 CMake 只告警，AVIF 明确返回 `UNSUPPORTED`，不留半链接。
+- AV1 的软件兜底是 `src/decode/decoder_dav1d.*`（dav1d 子模块 + `scripts/build_dav1d.cmake` 生成的静态库，`Kind()=CPU`，只声称 AV1，`Av1SoftwareDecoderAvailable()` 反映是否编译进来）：每次解码新建 context，支持 4:0:0/4:2:0/4:2:2/4:4:4 与 8/10/12 bit，输出 RGBA8/RGBA16；色彩矩阵支持 BT.601/BT.709/BT.2020-NCL/identity，limited/full range 区分换算；**未标注矩阵时按 BT.601**（匹配 ffmpeg/常见未标记静图）。`third_party/dav1d` 只钉版本、不改子模块；未找到 dav1d 时 CMake 只告警，AVIF 明确返回 `UNSUPPORTED`，不留半链接。
 - HEIF/AVIF 容器在 `src/format_isobmff.*`：`PROBE`/`OPEN` 只解析 ISOBMFF（`ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`），不解像素；支持非 grid 单帧、grid（cell 映射为 level tile，边缘按输出尺寸裁剪）、`auxl` alpha 合并、`iloc` v0/v1、`hvcC`/`av1C`。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha/缺失/重复辅助项、grid 载荷尾随字节与尺寸不匹配必须明确拒绝；`thmb` 首版只解析、不用于预览。所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。测试 fixture 为 `tests/data/avif_still.avif`、`tests/data/avif_grid_alpha.avif`，以及复用 `hevc_still.265` 构造的 HEIF。
 - 后端可用性走 `IDecodeBackend::Available()`：`BackendSet::Ordered()` 排序前剔除不可用后端，`HasAcceleratedCodec(codec)` 供 INFO 按本源各层 codec 判定 `IVP_LOAD_CAP_HARDWARE_DECODE`，`CanDecodePixels(codec)` 供单块适配器在 `OPEN` 前判断本构建是否有可用像素后端；新增后端要同时实现这些，不要绕过它们直接置能力位。
 - 畸形容器必须被有界拒绝，而不是先分配再失败：`FileReader::ReadVector` 先校验 `offset/size` 再 `resize`；TIFF 的目录链/SubIFD 用 visited 集合与 `depth < 8` 限深，`tiles_x*tiles_y*planes` 受 `kMaxIndexEntries` 约束，标签读取受 `kMaxTagBytes`、瓦片载荷受 `kMaxCompressedTileBytes`/`kMaxTilePayloadBytes` 约束。新增解析路径时沿用这些上限，不要在 `resize`/`assign` 之后再校验长度。
@@ -116,7 +116,7 @@ tests/data/avif_grid_alpha.avif   2x2 AVIF grid + alpha grid fixture
 tests/bench_view.cpp             大图视口基准（IMAGELOADER_BUILD_BENCH=ON）
 cmake/aarch64-linux-gnu.cmake    Linux arm64 交叉工具链
 scripts/build_windows.cmd        Visual Studio 2022 本地构建
-scripts/build_dav1d.cmd          dav1d 静态库构建（AVIF/AV1 需要）
+scripts/build_dav1d.cmake        dav1d 静态库构建入口（`cmake -P`，内部驱动 meson + ninja；AVIF/AV1 需要）
 .github/workflows/ci.yml         三平台编译门禁 + 测试
 third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.4.0；契约头 include/imageloader/loader_contract.h 在这里）
 third_party/libde265             HEVC 软件解码子模块（pin v1.1.3）
@@ -207,7 +207,8 @@ D3D11 的设备与接缝已经落地（`src/gpu_context.*`、`src/decode/decoder
 
 ```powershell
 # 首次构建 AVIF/AV1 前生成 dav1d 静态库（默认输出 build-dav1d\prefix）
-scripts\build_dav1d.cmd
+cmake -P scripts\build_dav1d.cmake
+# 等价：配置时加 -DIMAGELOADER_BUILD_DAV1D=ON，由主工程在 configure 阶段补建
 
 # 配置 + 构建 + 契约测试（Windows）
 scripts\build_windows.cmd -Arch x64 -Tests
