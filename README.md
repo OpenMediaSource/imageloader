@@ -86,6 +86,7 @@ HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.
 | AVIF/HEIF grid | dav1d（AV1，已接）/ HEVC CPU libde265（已接）+ 可选 D3D 硬件（默认不声称） | 每个 grid cell 是独立帧，按 cell 解码与合成；alpha 经 `auxl` 合并 | v0.4 |
 | AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存；超预算返回 `NEEDS_PRETILE`（`thmb` 暂未用于预览） | v0.4 |
 | 裸 HEVC 单图（`.265/.hevc`） | CPU libde265（已接）+ 可选 D3D 硬件（实验） | 无随机访问；整帧预算内解码，超预算返回 `NEEDS_PRETILE`（见设计文档 6.3） | 降级路径 |
+| DICOM WSI（Part 10，TILED_FULL/TILED_SPARSE） | 未压缩 / 封装 JPEG baseline / JPEG 2000 / HTJ2K（复用既有后端） | 一个文件算一层，帧按共享/逐帧位置映射成瓦片；无原生金字塔，多文件金字塔留后续 | v0.4 |
 | JPEG / PNG / WebP | CPU | 无原生分块，受限降级（见设计文档 6.3） | 降级路径 |
 
 BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG 2000 按 decode area + resolution factor 只解视口相关 tile。JPEG XL 与非 grid AVIF/HEIF 没有可用的通用 ROI：插件不会每帧静默整帧解码，超预算时用 `APPROXIMATE`（DRAFT）或 `NEEDS_PRETILE`（NORMAL/HIGH）明确回报；group-selective 与离线预瓦片列在 v0.5 评估。HEVC 专利许可策略需在发布前单独确认。
@@ -116,6 +117,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - JPEG 2000 像素由 `src/decode/decoder_openjpeg.*` 解（子模块 `third_party/openjpeg`，钉 `v2.5.3`，构建选项 `IMAGELOADER_WITH_OPENJPEG` 默认 ON）：适配器把“主头 + 该 tile 的 tile-part + `EOC`”拼成迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 会按整幅 grid 返回，不能用于单 tile），并按层设 `opj_set_decoded_resolution_factor` 直接解出缩小图；分量 1/2/3/4 映射灰度/灰度+alpha/RGB/RGBA，子采样按比例上采样，>8 位输出 `RGBA16`。色彩按 `colr` 处理（enumCS 16/17/18 → sRGB/灰度/sYCC，sYCC 走 T.800 附录 E 逆矩阵），`cdef` 指定 alpha 分量，`pclr`/`cmap` 展开索引调色板；`DecodeRegion` 把视口窗口交给 `opj_set_decode_area`，最粗层 tile 不足 2 像素时改走整层解码后裁剪。子模块缺失或无后端时 `DecodeTile` 明确返回 `UNSUPPORTED`，不返回假数据。HTJ2K（`jph `）像素路径已接入 OpenJPH。
 - HTJ2K 像素由 `src/decode/decoder_openjph.*` 解（子模块 `third_party/openjph`，钉 `0.33.0`，构建选项 `IMAGELOADER_WITH_OPENJPH` 默认 ON）：OpenJPH 的公共 API 只能整条码流解码并按 `restrict_input_resolution` 降分辨率，**没有 tile/ROI 选择**（单 tile 迷你码流会被它判为码流不完整），所以适配器按 `(level, format)` 缓存“该分辨率层的整幅缩小图”，同层各 tile 直接从缓存裁剪；层像素数超 `max_pixels`（默认 64 M）或码流超 512 MiB 时返回 `OUT_OF_MEMORY`，会话层映射成 `NEEDS_PRETILE`。分量 1/2/3/4、位深 ≤16、4:4:4 有明确支持面，非 4:4:4 明确报不支持。
 - TIFF 内嵌 J2K/HTJ2K（`Compression` 33003/33004/33005/34712）由同一对后端解：WSI 风格 TIFF 的每个 tile 存的是一份**完整 JP2 文件**，`LocateJpeg2000Payload` 在内存里按 box 长度跳过 `ftyp`/`jp2h` 等、定位 `jp2c` 负载，再从 `SIZ Rsiz` 判断是否 HT，交给对应后端（`tile_index = 0`、无层降采样，因为每块就是一条单 tile 码流）；码流声明的宽高必须与 TIFF 的 tile 尺寸一致。Aperio `33003` 的 tile 存 sYCC，只有压缩标签与 `PhotometricInterpretation = 6` 同时成立才做 sYCC→RGB，否则按 RGB 解。
+- DICOM WSI：`format_dicom.*` 认 128 字节 preamble + `DICM`（`Source::Open` 的头部探针随之从 16 字节扩到 132 字节），按显式/隐式 VR 读文件元组取 `(0002,0010)` 传输语法，支持 `1.2.840.10008.1.2`（隐式 LE）、`.1.2.1`（显式 LE）、`.4.50`（JPEG baseline）、`.4.90/.4.91`（JPEG 2000）与 `.4.201/.4.202/.4.203`（HTJ2K），其余带 UID 明确拒绝（BE、Deflated、RLE、JPEG lossless/extended、JPEG-LS、多分量）。**一个 DICOM 文件算一层**（金字塔每层一个文件，契约 `OPEN` 单路径无法聚合多文件），帧按 `(5200,9230)` → `(0048,021A)` → `(0048,021E)/(0048,021F)` 的共享/逐帧位置映射成瓦片：`TILED_FULL` 按行主序直映射，`TILED_SPARSE` 反查 tile 坐标、缺帧空洞在 `READ_TILE` 补全 0。未压缩帧按 `Rows/Columns/SamplesPerPixel/BitsAllocated` 直读（8 位展宽 `×257` 到 16 位通道，16 位左对齐直通）；封装帧复用 `DecodeBlockRequest` 接缝走 J2K/HTJ2K 后端，一帧就是整幅图所以用 `kWholeImageTile`（不是 TIFF 的 `tile_index=0`），边缘瓦片按真实尺寸裁剪。容器报 `IVP_LOAD_CONTAINER_UNKNOWN`（契约无 DICOM 常量，与裸 HEVC 同先例），不置任何 source/level flag，单文件不冒充原生金字塔。详见 `docs/design.md` §13.2.3。
 - `READ_VIEW` 支持选层、源裁剪、最近邻/双线性/AREA 采样、旋转/翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、`OUT_OF_BOUNDS`、可选元数据与 `NO_CACHE`；AREA 对越界采样按透明黑计权，混合使用预乘 alpha，`DRAFT` 报告 `APPROXIMATE`。
 - 视口缩放落在两层之间时，按 `log2(footprint)` 权重混合相邻层并置 `IVP_LOAD_INFO_LOD_BLEND`（`NEAREST`/`DRAFT` 不混合），避免出现放大过的粗层。
 - `READ_TILE` 与 `READ_VIEW` 输出各有默认 256 MiB 负载预算；`PREFETCH` 只把 `(level,tx,ty)` 列表排进会话工作池并立即返回（`deferred`），按 CPU 预算的 1/4（下限 8 MiB）估算截断，超过预算的尾部直接丢弃，`CLOSE` 会等该句柄的在途预取结束再释放文件。
@@ -149,7 +151,7 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 
 ### 构建环境（Windows x64，本机实测）
 
-下列组合已跑通 `configure` → `build` → `ctest`（6/6 通过），可作为复现基线：
+下列组合已跑通 `configure` → `build` → `ctest`（7/7 通过），可作为复现基线：
 
 | 组件 | 版本 / 位置 | 说明 |
 |------|-------------|------|
@@ -207,7 +209,7 @@ git -C third_party\libjxl submodule update --init --depth 1 third_party/brotli t
 
 构建开关：
 
-- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2 解码与探测、瓦片访问与 `READ_VIEW`。
+- `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`、`imageloader_jpegxl_test`、`imageloader_dicom_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2/JXL/DICOM 解码与探测、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
 - `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D` / `IMAGELOADER_WITH_OPENJPEG` / `IMAGELOADER_WITH_OPENJPH`（默认 `ON`）：控制 HEVC / AV1 / JPEG 2000 / HTJ2K CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec（`DecodeTile` 明确 `UNSUPPORTED`），而不是半链接。
 - `IMAGELOADER_WITH_LIBJXL`（默认 `ON`）：控制 JPEG XL CPU 软件后端（`src/decode/decoder_libjxl.*`）；子模块或其嵌套 brotli/highway/skcms 缺失时同样只降级为不支持 JPEG XL。

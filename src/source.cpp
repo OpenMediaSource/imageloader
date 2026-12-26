@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "decoder_backend.h"
+#include "format_dicom.h"
 #include "format_hevc.h"
 #include "format_isobmff.h"
 #include "format_jpeg2000.h"
@@ -50,7 +51,7 @@ namespace imageloader
             error = "source file is too small to identify a container";
             return IVP_STATUS_UNSUPPORTED;
         }
-        uint8_t head[16] = {};
+        uint8_t head[132] = {};
         const size_t head_size = static_cast<size_t>(std::min<uint64_t>(
             file_size, sizeof(head)));
         if (!reader->ReadAt(0, head, head_size, error))
@@ -143,6 +144,14 @@ namespace imageloader
         {
             error = "WebP container detected but its decoder is not built";
             return IVP_STATUS_UNSUPPORTED;
+        }
+        else if (head_size >= 132 && std::memcmp(head + 128, "DICM", 4) == 0)
+        {
+            // DICOM Part 10: the magic sits behind a 128-byte preamble, so this is
+            // the only branch whose probe reaches past the first bytes. The
+            // contract has no DICOM container id (bare HEVC streams report UNKNOWN
+            // for the same reason), and one file is one pyramid level.
+            status = CreateDicomAdapter(shared, backends.get(), adapter, error);
         }
         else
         {

@@ -548,6 +548,17 @@ if(IMAGELOADER_BUILD_TESTS)
         target_link_libraries(imageloader_jpegxl_test PRIVATE jxl jxl_threads)
     endif()
     add_test(NAME imageloader_jpegxl_test COMMAND imageloader_jpegxl_test)
+
+    # DICOM WSI: Part 10 parsing and the frame-to-tile mapping need no decoder
+    # library, and the encapsulated cases report whatever backend was built in.
+    add_executable(imageloader_dicom_test tests/dicom_test.cpp)
+    target_include_directories(imageloader_dicom_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_dicom_test PRIVATE imageloader_core ImagePluginSdk)
+    target_compile_definitions(imageloader_dicom_test PRIVATE
+        IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME imageloader_dicom_test COMMAND imageloader_dicom_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------
