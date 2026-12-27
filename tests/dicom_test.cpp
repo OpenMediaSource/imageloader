@@ -2,6 +2,7 @@
 // TILED_FULL and TILED_SPARSE, uncompressed frames, and encapsulated JPEG 2000 /
 // HTJ2K frames routed through the existing decode backends.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -457,6 +458,71 @@ namespace
         Check(matches, what);
     }
 
+    // Builds a one-frame, one-tile source whose pixel bytes are supplied verbatim,
+    // which is the only way to control a YCbCr layout: the generic builder writes
+    // whatever TilePixel returns, independently per sample.
+    std::vector<uint8_t> MakeRawFrameSlide(const SlideSpec& spec,
+        const std::vector<uint8_t>& frame)
+    {
+        std::vector<uint8_t> dataset;
+        AppendPixelModule(dataset, spec);
+        std::vector<uint8_t> pixels = frame;
+        if (pixels.size() % 2 != 0)
+            pixels.push_back(0);
+        AppendPixelData(dataset, spec.bits == 8 ? "OB" : "OW", pixels);
+        return MakePart10(spec.transfer_uid, dataset);
+    }
+
+    struct Rgb8
+    {
+        double r = 0;
+        double g = 0;
+        double b = 0;
+    };
+
+    // The full-range BT.601 matrix written out independently, in floating point, so
+    // the expectations below do not just repeat the adapter's integer arithmetic.
+    Rgb8 YbrExpected(uint32_t y, uint32_t cb, uint32_t cr)
+    {
+        const double cb_delta = static_cast<double>(cb) - 128.0;
+        const double cr_delta = static_cast<double>(cr) - 128.0;
+        Rgb8 rgb;
+        rgb.r = static_cast<double>(y) + 1.402 * cr_delta;
+        rgb.g = static_cast<double>(y) - 0.344136 * cb_delta - 0.714136 * cr_delta;
+        rgb.b = static_cast<double>(y) + 1.772 * cb_delta;
+        return rgb;
+    }
+
+    // The conversion rounds per channel, so a two-step tolerance keeps the check
+    // meaningful without pinning one rounding rule.
+    void CheckPixelNear(const std::vector<uint8_t>& pixels,
+        const IvpBufferDesc& desc, uint32_t x, uint32_t y, const Rgb8& expected,
+        const char* what)
+    {
+        if (desc.format != IVP_FORMAT_RGBA8)
+        {
+            Check(false, what);
+            return;
+        }
+        const uint8_t* row = pixels.data() + static_cast<size_t>(y) * desc.stride;
+        const double actual[3] = { static_cast<double>(row[x * 4 + 0]),
+            static_cast<double>(row[x * 4 + 1]),
+            static_cast<double>(row[x * 4 + 2]) };
+        const double want[3] = { expected.r, expected.g, expected.b };
+        bool matches = true;
+        for (int c = 0; c < 3; ++c)
+        {
+            const double clamped = std::clamp(want[c], 0.0, 255.0);
+            if (std::abs(actual[c] - clamped) > 2.0)
+            {
+                std::printf("  pixel (%u,%u) channel %d: got %.0f, expected %.1f\n",
+                    x, y, c, actual[c], clamped);
+                matches = false;
+            }
+        }
+        Check(matches, what);
+    }
+
     void TestUncompressedFull()
     {
         SlideSpec spec;
@@ -509,6 +575,133 @@ namespace
 
         Check(ReadTile(session, instance.handle, 2, 0, pixels, desc, error) ==
                 IVP_STATUS_INVALID_ARGUMENT, "full: tile outside the grid");
+        CloseHandle(session, instance.handle);
+    }
+
+    // YBR_FULL is one Y Cb Cr triple per pixel; the adapter has to run the BT.601
+    // matrix back to RGB on the way out because every backend and the host expect
+    // RGB tiles.
+    void TestYbrFull()
+    {
+        SlideSpec spec;
+        spec.rows = 2;
+        spec.columns = 4;
+        spec.total_columns = 4;
+        spec.total_rows = 2;
+        spec.frames = 1;
+        spec.photometric = "YBR_FULL";
+        const std::vector<uint8_t> frame = {
+            128, 128, 128, 235, 128, 128, 16, 128, 128, 128, 164, 128,
+            128, 128, 164, 100, 180, 90, 255, 128, 128, 0, 128, 128,
+        };
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_dicom_ybr444.dcm").string();
+        imageloader::Session session;
+
+        ProbeResult probe;
+        Check(DoProbe(session, path, MakeRawFrameSlide(spec, frame), probe),
+            "ybr444: probe succeeds");
+        CheckEqual(probe.desc.level_count, 1, "ybr444: one level");
+        CheckEqual(probe.desc.width, 4, "ybr444: width");
+        CheckEqual(probe.desc.height, 2, "ybr444: height");
+        if (!probe.levels.empty())
+        {
+            CheckEqual(probe.levels[0].format, IVP_FORMAT_RGBA8,
+                "ybr444: level format is RGB");
+            CheckEqual(probe.levels[0].compression, IVP_LOAD_CODEC_TIFF_NONE,
+                "ybr444: codec is uncompressed");
+        }
+
+        IvpLoadInstanceDesc instance{};
+        std::string error;
+        Check(OpenFile(session, path, MakeRawFrameSlide(spec, frame), instance,
+                  error) == IVP_STATUS_OK, "ybr444: open succeeds");
+        if (instance.handle == 0)
+            return;
+        std::vector<uint8_t> pixels;
+        IvpBufferDesc desc{};
+        Check(ReadTile(session, instance.handle, 0, 0, pixels, desc, error) ==
+                IVP_STATUS_OK, "ybr444: read tile");
+        CheckEqual(desc.width, 4, "ybr444: tile width");
+        CheckEqual(desc.height, 2, "ybr444: tile height");
+        // The four left pixels carry no chroma offset, so they must come back as
+        // exact greys; the right ones exercise each matrix term.
+        CheckPixelNear(pixels, desc, 0, 0, YbrExpected(128, 128, 128),
+            "ybr444: neutral grey");
+        CheckPixelNear(pixels, desc, 1, 0, YbrExpected(235, 128, 128),
+            "ybr444: white level");
+        CheckPixelNear(pixels, desc, 2, 0, YbrExpected(16, 128, 128),
+            "ybr444: black level");
+        CheckPixelNear(pixels, desc, 3, 0, YbrExpected(128, 164, 128),
+            "ybr444: Cb pushes blue");
+        CheckPixelNear(pixels, desc, 0, 1, YbrExpected(128, 128, 164),
+            "ybr444: Cr pushes red");
+        CheckPixelNear(pixels, desc, 1, 1, YbrExpected(100, 180, 90),
+            "ybr444: combined offsets");
+        CheckPixelNear(pixels, desc, 2, 1, YbrExpected(255, 128, 128),
+            "ybr444: clipped white");
+        CheckPixelNear(pixels, desc, 3, 1, YbrExpected(0, 128, 128),
+            "ybr444: clipped black");
+        CloseHandle(session, instance.handle);
+    }
+
+    // YBR_FULL_422 is the 4:2:2 layout real scanners write: each pair of adjacent
+    // pixels shares one Cb/Cr pair stored after both luma samples, so a row takes
+    // two bytes per pixel rather than three.
+    void TestYbrFull422()
+    {
+        SlideSpec spec;
+        spec.rows = 2;
+        spec.columns = 4;
+        spec.total_columns = 4;
+        spec.total_rows = 2;
+        spec.frames = 1;
+        spec.photometric = "YBR_FULL_422";
+        const std::vector<uint8_t> frame = {
+            // Row 0: a grey pair, then a pair that shares one blue offset.
+            100, 200, 128, 128, 128, 128, 164, 128,
+            // Row 1: a pair that shares one red offset, then black next to white.
+            128, 128, 128, 164, 16, 235, 128, 128,
+        };
+        const std::string path = (std::filesystem::temp_directory_path() /
+            "imageloader_dicom_ybr422.dcm").string();
+        imageloader::Session session;
+
+        ProbeResult probe;
+        Check(DoProbe(session, path, MakeRawFrameSlide(spec, frame), probe),
+            "ybr422: probe succeeds");
+        CheckEqual(probe.desc.level_count, 1, "ybr422: one level");
+        // Four columns, two rows, two bytes per pixel: the frame is 16 bytes, so
+        // the parser must not expect the three samples SamplesPerPixel reports.
+        CheckEqual(probe.desc.pixel_count, 8, "ybr422: pixel count");
+
+        IvpLoadInstanceDesc instance{};
+        std::string error;
+        Check(OpenFile(session, path, MakeRawFrameSlide(spec, frame), instance,
+                  error) == IVP_STATUS_OK, "ybr422: open succeeds");
+        if (instance.handle == 0)
+            return;
+        std::vector<uint8_t> pixels;
+        IvpBufferDesc desc{};
+        Check(ReadTile(session, instance.handle, 0, 0, pixels, desc, error) ==
+                IVP_STATUS_OK, "ybr422: read tile");
+        CheckEqual(desc.size, 4u * 2u * 4u, "ybr422: tile byte size");
+        CheckPixelNear(pixels, desc, 0, 0, YbrExpected(100, 128, 128),
+            "ybr422: first luma of the pair");
+        CheckPixelNear(pixels, desc, 1, 0, YbrExpected(200, 128, 128),
+            "ybr422: second luma of the pair");
+        CheckPixelNear(pixels, desc, 2, 0, YbrExpected(128, 164, 128),
+            "ybr422: shared Cb on pixel 2");
+        CheckPixelNear(pixels, desc, 3, 0, YbrExpected(128, 164, 128),
+            "ybr422: shared Cb on pixel 3");
+        CheckPixelNear(pixels, desc, 0, 1, YbrExpected(128, 128, 164),
+            "ybr422: shared Cr on pixel 0");
+        CheckPixelNear(pixels, desc, 1, 1, YbrExpected(128, 128, 164),
+            "ybr422: shared Cr on pixel 1");
+        CheckPixelNear(pixels, desc, 2, 1, YbrExpected(16, 128, 128),
+            "ybr422: black of the last pair");
+        CheckPixelNear(pixels, desc, 3, 1, YbrExpected(235, 128, 128),
+            "ybr422: white of the last pair");
         CloseHandle(session, instance.handle);
     }
 
@@ -713,9 +906,32 @@ namespace
                 MakeUncompressedSlide(spec) });
         }
         {
+            // The chroma pair spans two adjacent columns, so an odd tile width has
+            // no row boundary to read a pair off.
             SlideSpec spec;
+            spec.rows = 2;
+            spec.columns = 3;
+            spec.total_columns = 3;
+            spec.total_rows = 2;
+            spec.frames = 1;
             spec.photometric = "YBR_FULL_422";
-            cases.push_back(Case{ "uncompressed YBR_FULL_422",
+            cases.push_back(Case{ "uncompressed YBR_FULL_422 with odd columns",
+                MakeRawFrameSlide(spec, std::vector<uint8_t>(2u * 2u * 4u, 128)) });
+        }
+        {
+            // RCT and ICT name a codestream's own transform and carry no meaning
+            // in an uncompressed frame.
+            SlideSpec spec;
+            spec.photometric = "YBR_RCT";
+            cases.push_back(Case{ "uncompressed YBR_RCT",
+                MakeUncompressedSlide(spec) });
+        }
+        {
+            // SamplesPerPixel has to agree with the photometric interpretation.
+            SlideSpec spec;
+            spec.samples = 1;
+            spec.photometric = "YBR_FULL";
+            cases.push_back(Case{ "YBR_FULL with SamplesPerPixel 1",
                 MakeUncompressedSlide(spec) });
         }
         {
@@ -783,6 +999,8 @@ int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestUncompressedFull();
+    TestYbrFull();
+    TestYbrFull422();
     TestSparse();
     TestHtJ2k();
     TestJpeg2000();

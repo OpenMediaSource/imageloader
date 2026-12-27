@@ -55,15 +55,52 @@ namespace imageloader
         // widened into the 16-bit space WriteRgba16 works in; a 16-bit sample is
         // already left-justified there, which is the range a viewer expects, so it
         // is passed through instead of being rescaled by BitsStored.
-        uint32_t ReadSample(const uint8_t* row, uint32_t x, uint32_t channel,
-            uint32_t samples, uint32_t bytes_per_sample)
+        uint32_t ReadFlatSample(const uint8_t* row, size_t index,
+            uint32_t bytes_per_sample)
         {
-            const size_t index = (static_cast<size_t>(x) * samples + channel) *
-                bytes_per_sample;
             if (bytes_per_sample == 1)
                 return static_cast<uint32_t>(row[index]) * 257u;
             return static_cast<uint32_t>(row[index]) |
                 (static_cast<uint32_t>(row[index + 1]) << 8);
+        }
+
+        uint32_t ReadSample(const uint8_t* row, uint32_t x, uint32_t channel,
+            uint32_t samples, uint32_t bytes_per_sample)
+        {
+            return ReadFlatSample(row,
+                (static_cast<size_t>(x) * samples + channel) * bytes_per_sample,
+                bytes_per_sample);
+        }
+
+        // Samples a pixel row actually stores. YBR_FULL_422 keeps one Cb/Cr pair
+        // per two horizontally adjacent pixels (Y1 Y2 Cb Cr), which is two
+        // samples per pixel even though SamplesPerPixel still reports three.
+        uint32_t StorageSamples(const std::string& photometric_text,
+            uint32_t samples)
+        {
+            return photometric_text == "YBR_FULL_422" ? 2u : samples;
+        }
+
+        // Full-range BT.601, the matrix JPEG and DICOM YCbCr share. Samples are
+        // already widened into 16-bit by ReadSample, so one integer form covers
+        // both depths once the centre matches the source (128*257 for 8-bit,
+        // 32768 for 16-bit); the 257 factor is folded into the coefficients by
+        // taking the chroma difference from the widened centre.
+        Rgba16 YbrToRgb(uint32_t y, uint32_t cb, uint32_t cr, int32_t center)
+        {
+            const int64_t cb_delta = static_cast<int64_t>(cb) - center;
+            const int64_t cr_delta = static_cast<int64_t>(cr) - center;
+            const int64_t red = static_cast<int64_t>(y) +
+                (1402 * cr_delta) / 1000;
+            const int64_t green = static_cast<int64_t>(y) -
+                (344 * cb_delta + 714 * cr_delta) / 1000;
+            const int64_t blue = static_cast<int64_t>(y) +
+                (1772 * cb_delta) / 1000;
+            Rgba16 pixel;
+            pixel.r = static_cast<uint16_t>(std::clamp<int64_t>(red, 0, 0xffff));
+            pixel.g = static_cast<uint16_t>(std::clamp<int64_t>(green, 0, 0xffff));
+            pixel.b = static_cast<uint16_t>(std::clamp<int64_t>(blue, 0, 0xffff));
+            return pixel;
         }
 
         // VRs whose explicit header carries two reserved bytes and then a 32-bit
@@ -235,7 +272,11 @@ namespace imageloader
         {
             kGreyscale,
             kRgb,
+            // YCbCr with one chroma pair per pixel.
             kYbr,
+            // YCbCr 4:2:2: one chroma pair per two horizontally adjacent pixels,
+            // stored as Y1 Y2 Cb Cr.
+            kYbr422,
         };
 
         struct TransferSyntax
@@ -773,7 +814,8 @@ namespace imageloader
             {
                 const uint64_t bytes_per_sample = bits_allocated_ / 8u;
                 const uint64_t frame_bytes = static_cast<uint64_t>(rows_) *
-                    columns_ * samples_ * bytes_per_sample;
+                    columns_ * StorageSamples(photometric_text_, samples_) *
+                    bytes_per_sample;
                 if (frame_bytes == 0 || frame_bytes > kMaxFrameBytes)
                 {
                     error = "DICOM frame size is out of range";
@@ -910,13 +952,41 @@ namespace imageloader
                 photometric_ = Photometric::kRgb;
             }
             else if (photometric_text_ == "YBR_FULL" ||
-                photometric_text_ == "YBR_FULL_422" ||
-                photometric_text_ == "YBR_RCT" || photometric_text_ == "YBR_ICT")
+                photometric_text_ == "YBR_FULL_422")
             {
-                // Compressed frames carry YCbCr, and every backend in the set
-                // returns RGB: the JPEG decoder converts, and JPEG 2000 applies
-                // the codestream's own RCT/ICT. Uncompressed YCbCr would need
-                // chroma upsampling here, which is not implemented.
+                // Uncompressed YCbCr is turned into RGB while a tile decodes, so
+                // both the interleaved 4:4:4 and the 4:2:2 layout are read here
+                // rather than rejected.
+                if (samples_ != 3)
+                {
+                    error = "DICOM " + photometric_text_ +
+                        " needs SamplesPerPixel 3, found " +
+                        std::to_string(samples_);
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                if (photometric_text_ == "YBR_FULL_422")
+                {
+                    if (!syntax_.encapsulated && columns_ % 2u != 0)
+                    {
+                        // The chroma pair spans two adjacent columns, so an odd
+                        // tile width cannot be read off a row boundary.
+                        error = "uncompressed YBR_FULL_422 needs an even Columns "
+                            "value";
+                        return IVP_STATUS_UNSUPPORTED;
+                    }
+                    photometric_ = Photometric::kYbr422;
+                }
+                else
+                {
+                    photometric_ = Photometric::kYbr;
+                }
+            }
+            else if (photometric_text_ == "YBR_RCT" ||
+                photometric_text_ == "YBR_ICT")
+            {
+                // These name a codestream's own colour transform, which the JPEG
+                // 2000 backend already applies; the values carry no meaning for
+                // an uncompressed frame.
                 if (!syntax_.encapsulated)
                 {
                     error = "uncompressed DICOM photometric interpretation " +
@@ -990,8 +1060,10 @@ namespace imageloader
             uint32_t format, DecodedTile& out, std::string& error)
         {
             const uint32_t bytes_per_sample = bits_allocated_ / 8u;
+            const uint32_t storage_samples = StorageSamples(photometric_text_,
+                samples_);
             const uint64_t frame_bytes = static_cast<uint64_t>(rows_) * columns_ *
-                samples_ * bytes_per_sample;
+                storage_samples * bytes_per_sample;
             if (payload.size() < frame_bytes)
             {
                 error = "DICOM frame is shorter than Rows x Columns declare";
@@ -1005,7 +1077,11 @@ namespace imageloader
             out.pixels.assign(static_cast<size_t>(out.stride) * height, 0);
             out.source_bytes = payload.size();
             const size_t source_row_bytes = static_cast<size_t>(columns_) *
-                samples_ * bytes_per_sample;
+                storage_samples * bytes_per_sample;
+            // ReadSample leaves an 8-bit sample widened by 257, so the YCbCr
+            // centre has to sit at the same scale for the conversion to land
+            // back on the right 16-bit value.
+            const int32_t ybr_center = bytes_per_sample == 1 ? 128 * 257 : 32768;
             for (uint32_t y = 0; y < height; ++y)
             {
                 const uint8_t* src = payload.data() + y * source_row_bytes;
@@ -1021,6 +1097,25 @@ namespace imageloader
                         pixel.r = static_cast<uint16_t>(v);
                         pixel.g = pixel.r;
                         pixel.b = pixel.r;
+                    }
+                    else if (photometric_ == Photometric::kYbr422)
+                    {
+                        // Y1 Y2 Cb Cr per pixel pair, so both pixels of a pair
+                        // share the two chroma samples that follow their luma.
+                        const size_t base = static_cast<size_t>(x / 2) * 4;
+                        pixel = YbrToRgb(
+                            ReadFlatSample(src, base + (x & 1u), bytes_per_sample),
+                            ReadFlatSample(src, base + 2, bytes_per_sample),
+                            ReadFlatSample(src, base + 3, bytes_per_sample),
+                            ybr_center);
+                    }
+                    else if (photometric_ == Photometric::kYbr)
+                    {
+                        pixel = YbrToRgb(
+                            ReadSample(src, x, 0, storage_samples, bytes_per_sample),
+                            ReadSample(src, x, 1, storage_samples, bytes_per_sample),
+                            ReadSample(src, x, 2, storage_samples, bytes_per_sample),
+                            ybr_center);
                     }
                     else
                     {

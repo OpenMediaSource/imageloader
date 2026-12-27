@@ -392,13 +392,70 @@ endif()
 # bundled brotli runs its own find_package(ZLIB) and caches ZLIB_LIBRARY /
 # ZLIB_INCLUDE_DIR as NOTFOUND when it cannot see one, which would silently
 # leave TIFF Deflate disabled for the rest of this configure.
+#
+# A system zlib is preferred when one exists, and the submodule covers the hosts
+# that ship none (Windows in particular). The bundled copy is compiled as a plain
+# static target off the submodule sources instead of running zlib's own
+# CMakeLists: that configure step renames the tracked zconf.h to
+# zconf.h.included and writes a generated one into the source tree, which would
+# leave third_party/zlib permanently dirty.
+option(IMAGELOADER_BUNDLED_ZLIB
+    "Build the zlib submodule when no system zlib is found" ON)
+# A cache entry holding a bare target name is left over from an earlier
+# configure of this tree; drop it so the probe below re-runs honestly.
+if(ZLIB_LIBRARY STREQUAL "zlibstatic" OR
+        ZLIB_LIBRARY STREQUAL "imageloader_zlib")
+    unset(ZLIB_LIBRARY CACHE)
+    unset(ZLIB_INCLUDE_DIR CACHE)
+endif()
 find_package(ZLIB QUIET)
+set(IMAGELOADER_ZLIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib")
+if(NOT ZLIB_FOUND AND IMAGELOADER_BUNDLED_ZLIB AND
+        EXISTS "${IMAGELOADER_ZLIB_DIR}/zlib.h")
+    add_library(imageloader_zlib STATIC
+        "${IMAGELOADER_ZLIB_DIR}/adler32.c"
+        "${IMAGELOADER_ZLIB_DIR}/compress.c"
+        "${IMAGELOADER_ZLIB_DIR}/crc32.c"
+        "${IMAGELOADER_ZLIB_DIR}/deflate.c"
+        "${IMAGELOADER_ZLIB_DIR}/gzclose.c"
+        "${IMAGELOADER_ZLIB_DIR}/gzlib.c"
+        "${IMAGELOADER_ZLIB_DIR}/gzread.c"
+        "${IMAGELOADER_ZLIB_DIR}/gzwrite.c"
+        "${IMAGELOADER_ZLIB_DIR}/inflate.c"
+        "${IMAGELOADER_ZLIB_DIR}/infback.c"
+        "${IMAGELOADER_ZLIB_DIR}/inftrees.c"
+        "${IMAGELOADER_ZLIB_DIR}/inffast.c"
+        "${IMAGELOADER_ZLIB_DIR}/trees.c"
+        "${IMAGELOADER_ZLIB_DIR}/uncompr.c"
+        "${IMAGELOADER_ZLIB_DIR}/zutil.c")
+    target_include_directories(imageloader_zlib PUBLIC "${IMAGELOADER_ZLIB_DIR}")
+    if(MSVC)
+        # Vendored C code, not held to this project's warning level.
+        target_compile_options(imageloader_zlib PRIVATE /W0)
+    endif()
+    set(IMAGELOADER_ZLIB_TARGET imageloader_zlib)
+    # Published so the nested brotli configure links the same copy instead of
+    # re-probing; the alias keeps it from adding an imported target that points
+    # at a target name as if it were a file.
+    set(ZLIB_INCLUDE_DIR "${IMAGELOADER_ZLIB_DIR}"
+        CACHE PATH "zlib headers used by TIFF Deflate" FORCE)
+    set(ZLIB_LIBRARY imageloader_zlib CACHE STRING
+        "zlib library used by TIFF Deflate" FORCE)
+    set(ZLIB_FOUND TRUE)
+    add_library(ZLIB::ZLIB ALIAS imageloader_zlib)
+    message(STATUS
+        "imageloader: zlib submodule built, TIFF Deflate enabled")
+elseif(ZLIB_FOUND)
+    set(IMAGELOADER_ZLIB_TARGET ZLIB::ZLIB)
+    message(STATUS "imageloader: system zlib found, TIFF Deflate enabled")
+else()
+    message(STATUS
+        "imageloader: no zlib (third_party/zlib missing, not fetched?),"
+        " TIFF Deflate disabled")
+endif()
 if(ZLIB_FOUND)
     target_compile_definitions(imageloader_core PRIVATE IMAGELOADER_HAVE_ZLIB=1)
-    target_link_libraries(imageloader_core PRIVATE ZLIB::ZLIB)
-    message(STATUS "imageloader: zlib found, TIFF Deflate enabled")
-else()
-    message(STATUS "imageloader: zlib not found, TIFF Deflate disabled")
+    target_link_libraries(imageloader_core PRIVATE ${IMAGELOADER_ZLIB_TARGET})
 endif()
 
 # JPEG XL still images. libjxl ships its own CMake build, so unlike dav1d it is
