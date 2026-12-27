@@ -726,9 +726,23 @@ namespace imageloader
             footprint > 1.0 + 1e-9)
         {
             const double weight = std::min(1.0, std::log2(footprint));
-            if (weight > 0.02)
+            const LevelInfo& fine = source.Level(chosen - 1);
+            // A blend pulls a window out of the finer level. When that level is
+            // one opaque block (JPEG XL's DC level, a single-tile J2K codestream)
+            // the "window" is the whole level, and at the ratios where a coarse
+            // level is chosen that is the full image — exactly the decode the
+            // coarse level was picked to avoid. So the pull is allowed only when
+            // the finer level is tiled (a window is then a fraction of it) or when
+            // its whole extent costs no more than this viewport.
+            const uint64_t fine_pixels =
+                static_cast<uint64_t>(fine.width) * fine.height;
+            const uint64_t view_pixels =
+                static_cast<uint64_t>(plan.out_width) * plan.out_height;
+            const bool fine_pull_bounded =
+                static_cast<uint64_t>(fine.tiles_x) * fine.tiles_y > 1 ||
+                fine_pixels <= view_pixels * 4;
+            if (weight > 0.02 && fine_pull_bounded)
             {
-                const LevelInfo& fine = source.Level(chosen - 1);
                 const double fx = static_cast<double>(fine.width) /
                     static_cast<double>(base.width);
                 const double fy = static_cast<double>(fine.height) /

@@ -25,6 +25,8 @@
 #include "file_reader.h"
 #include "format_jpegxl.h"
 #include "imageloader/loader_contract.h"
+#include "source.h"
+#include "view_renderer.h"
 
 #ifdef IMAGELOADER_HAVE_LIBJXL
 #include <jxl/encode.h>
@@ -467,11 +469,14 @@ namespace
         return codestream.empty() ? bytes : codestream;
     }
 
-    // Lossless so the decode can be compared byte for byte: a lossy VarDCT encode
-    // would only pin a tolerance and would not tell a broken channel shuffle from
-    // ordinary compression error.
-    std::vector<uint8_t> EncodeLossless(uint32_t width, uint32_t height,
-        const void* pixels, size_t bytes, bool sixteen_bit, std::string& error)
+    // `lossless` + `modular` pick the mode pair that goes together: modular for
+    // lossless (no DC step exists there), VarDCT for lossy (where the DC step the
+    // adapter advertises comes from). A lossless encode lets a decode be compared
+    // byte for byte, which is what tells a broken channel shuffle from ordinary
+    // compression error.
+    std::vector<uint8_t> EncodeImage(uint32_t width, uint32_t height,
+        const void* pixels, size_t bytes, bool sixteen_bit, bool lossless,
+        bool modular, float distance, std::string& error)
     {
         std::vector<uint8_t> out;
         JxlEncoder* encoder = JxlEncoderCreate(nullptr);
@@ -493,8 +498,9 @@ namespace
         info.alpha_exponent_bits = 0;
         info.orientation = JXL_ORIENT_IDENTITY;
         // Keep the samples in the frame's own RGB rather than XYB: XYB would put
-        // a lossy round trip in the way of an exact comparison.
-        info.uses_original_profile = JXL_TRUE;
+        // a lossy round trip in the way of an exact comparison. Lossless requires
+        // the original profile; VarDCT requires the opposite.
+        info.uses_original_profile = lossless ? JXL_TRUE : JXL_FALSE;
 
         JxlColorEncoding color{};
         color.color_space = JXL_COLOR_SPACE_RGB;
@@ -516,11 +522,15 @@ namespace
             && JxlEncoderUseContainer(encoder, JXL_FALSE) == JXL_ENC_SUCCESS
             && JxlEncoderSetBasicInfo(encoder, &info) == JXL_ENC_SUCCESS
             && JxlEncoderSetColorEncoding(encoder, &color) == JXL_ENC_SUCCESS
-            && JxlEncoderSetFrameLossless(frame, JXL_TRUE) == JXL_ENC_SUCCESS
+            && JxlEncoderSetFrameLossless(frame,
+                   lossless ? JXL_TRUE : JXL_FALSE) == JXL_ENC_SUCCESS
             && JxlEncoderFrameSettingsSetOption(frame, JXL_ENC_FRAME_SETTING_EFFORT,
                    1) == JXL_ENC_SUCCESS
             && JxlEncoderFrameSettingsSetOption(frame,
-                   JXL_ENC_FRAME_SETTING_MODULAR, 1) == JXL_ENC_SUCCESS;
+                   JXL_ENC_FRAME_SETTING_MODULAR, modular ? 1 : 0)
+                == JXL_ENC_SUCCESS;
+        if (ok && !lossless)
+            ok = JxlEncoderSetFrameDistance(frame, distance) == JXL_ENC_SUCCESS;
         if (ok)
         {
             ok = JxlEncoderAddImageFrame(frame, &format, pixels, bytes)
@@ -553,6 +563,13 @@ namespace
         }
         JxlEncoderDestroy(encoder);
         return StripContainer(out);
+    }
+
+    std::vector<uint8_t> EncodeLossless(uint32_t width, uint32_t height,
+        const void* pixels, size_t bytes, bool sixteen_bit, std::string& error)
+    {
+        return EncodeImage(width, height, pixels, bytes, sixteen_bit, true, true,
+            0.0f, error);
     }
 
     // A size that is not a multiple of eight forces the general SizeHeader form —
@@ -669,6 +686,197 @@ namespace
         Check(tile.source_bytes == codestream.size(), "round trip source bytes");
         Check(tile.decode_us != 0, "round trip decode timing");
     }
+
+    // Fixture shared by the DC cases: a 40x24 gradient with an opaque alpha, so a
+    // DC sample is the plain average of its 8x8 block (a varying alpha would put
+    // premultiplication in the way of an exact expectation).
+    std::vector<uint8_t> MakeGradient(uint32_t width, uint32_t height)
+    {
+        std::vector<uint8_t> source(static_cast<size_t>(width) * height * 4);
+        for (uint32_t y = 0; y < height; ++y)
+        {
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const size_t i = (static_cast<size_t>(y) * width + x) * 4;
+                source[i] = static_cast<uint8_t>(x * 6);
+                source[i + 1] = static_cast<uint8_t>(y * 10);
+                source[i + 2] = static_cast<uint8_t>((x + y) * 3);
+                source[i + 3] = 255;
+            }
+        }
+        return source;
+    }
+
+    // The DC step is a second, 1/8 level (design §13.4, N-5). Two encodes cover
+    // the two ways libjxl reaches it: a modular lossless codestream has no
+    // progressive step at all, so the backend decodes the frame and the shrink
+    // must be an exact box average; a VarDCT codestream does have one, and the
+    // flushed DC raster is then only approximately the block average, so the
+    // case pins geometry and the gradient's trend instead.
+    void TestDcLevel(bool lossy)
+    {
+        const uint32_t width = 40u;
+        const uint32_t height = 24u;
+        const char* label = lossy ? "VarDCT DC level decodes"
+                                 : "modular DC level decodes";
+        const std::vector<uint8_t> source = MakeGradient(width, height);
+        std::string error;
+        const std::vector<uint8_t> codestream = EncodeImage(width, height,
+            source.data(), source.size(), false, !lossy, !lossy, 1.0f, error);
+        if (codestream.empty())
+        {
+            std::printf("FAIL %s: encode failed (%s)\n", label, error.c_str());
+            ++g_failures;
+            return;
+        }
+
+        std::unique_ptr<FileReader> reader = OpenReader(TempPath("jxl_dc.jxl"),
+            MakeContainer(codestream));
+        if (reader == nullptr)
+            return;
+        BackendSet backends;
+        std::unique_ptr<FormatAdapter> adapter;
+        const IvpStatus created = CreateJpegXlAdapter(std::move(reader), &backends,
+            adapter, error);
+        CheckStatus(created, IVP_STATUS_OK, "DC adapter", error);
+        if (adapter == nullptr)
+            return;
+        CheckEqual(adapter->LevelCount(), 2, "DC level count");
+        CheckEqual(adapter->Level(1).width, width / 8, "DC level width");
+        CheckEqual(adapter->Level(1).height, height / 8, "DC level height");
+
+        DecodedTile tile;
+        const IvpStatus decoded = adapter->DecodeTile(1, 0, 0, IVP_FORMAT_RGBA8, 0,
+            tile, error);
+        CheckStatus(decoded, IVP_STATUS_OK, label, error);
+        if (decoded != IVP_STATUS_OK)
+            return;
+        CheckEqual(tile.width, width / 8, "DC tile width");
+        CheckEqual(tile.height, height / 8, "DC tile height");
+        CheckEqual(tile.format, IVP_FORMAT_RGBA8, "DC tile format");
+        Check(tile.pixels.size() ==
+                static_cast<size_t>(width / 8) * (height / 8) * 4,
+            "DC tile byte count");
+
+        if (tile.pixels.size() !=
+            static_cast<size_t>(width / 8) * (height / 8) * 4)
+            return;
+        if (!lossy)
+        {
+            bool exact = true;
+            for (uint32_t dy = 0; dy < height / 8 && exact; ++dy)
+            {
+                for (uint32_t dx = 0; dx < width / 8 && exact; ++dx)
+                {
+                    uint32_t sum[3] = {0, 0, 0};
+                    for (uint32_t y = dy * 8; y < dy * 8 + 8; ++y)
+                    {
+                        for (uint32_t x = dx * 8; x < dx * 8 + 8; ++x)
+                        {
+                            const size_t i = (static_cast<size_t>(y) * width + x) * 4;
+                            for (uint32_t c = 0; c < 3; ++c)
+                                sum[c] += source[i + c];
+                        }
+                    }
+                    const size_t o = (static_cast<size_t>(dy) * (width / 8) + dx) * 4;
+                    for (uint32_t c = 0; c < 3; ++c)
+                    {
+                        const uint32_t expected = (sum[c] + 32) / 64;
+                        if (tile.pixels[o + c] != expected)
+                            exact = false;
+                    }
+                    if (tile.pixels[o + 3] != 255)
+                        exact = false;
+                }
+            }
+            Check(exact, "lossless DC equals the 8x8 box average");
+        }
+        else
+        {
+            // Green runs 0..230 down the rows, so the first and last DC row must
+            // still differ by roughly 200: a smoothed, transposed or misaligned
+            // shrink collapses that.
+            const size_t dc_width = width / 8;
+            const size_t last_row = (static_cast<size_t>(height / 8) - 1) *
+                dc_width * 4;
+            Check(tile.pixels[last_row + 1] > tile.pixels[1] + 120,
+                "lossy DC keeps the vertical gradient");
+        }
+
+        // The full level is unaffected: the DC work must not have consumed or
+        // reshaped the codestream the adapter hands out.
+        DecodedTile full;
+        const IvpStatus full_status = adapter->DecodeTile(0, 0, 0,
+            IVP_FORMAT_RGBA8, 0, full, error);
+        CheckStatus(full_status, IVP_STATUS_OK, "full level after DC", error);
+        if (full_status == IVP_STATUS_OK)
+        {
+            CheckEqual(full.width, width, "full level width after DC");
+            CheckEqual(full.height, height, "full level height after DC");
+        }
+    }
+
+    // A zoomed-out viewport must land on the DC level, and the adjacent-level
+    // blend must not pull level 0 back in: for a single-block source that pull is
+    // a whole-frame decode, i.e. the cost the coarse level exists to avoid
+    // (design §8.2).
+    void TestDcViewportPlan()
+    {
+        const uint32_t width = 40;
+        const uint32_t height = 24;
+        const std::vector<uint8_t> source = MakeGradient(width, height);
+        std::string error;
+        const std::vector<uint8_t> codestream = EncodeImage(width, height,
+            source.data(), source.size(), false, false, false, 1.0f, error);
+        if (codestream.empty())
+        {
+            std::printf("FAIL DC viewport: encode failed (%s)\n", error.c_str());
+            ++g_failures;
+            return;
+        }
+        const std::string path = TempPath("jxl_dc_view.jxl");
+        WriteFile(path, MakeContainer(codestream));
+
+        std::shared_ptr<Source> opened;
+        const IvpStatus status = Source::Open(path, kDefaultCacheBytes, opened,
+            error);
+        CheckStatus(status, IVP_STATUS_OK, "DC viewport source opens", error);
+        if (opened == nullptr)
+            return;
+
+        // 2x2 out of 40x24 is 1/12 scale: beyond the DC level's own 1/8, which is
+        // exactly where the level-space footprint exceeds 1 and the blend would
+        // otherwise fire.
+        IvpLoadViewRequest request{};
+        request.struct_size = sizeof(request);
+        request.src_width = static_cast<float>(width);
+        request.src_height = static_cast<float>(height);
+        request.dst_width = 2;
+        request.dst_height = 2;
+        request.format = IVP_FORMAT_RGB8;
+        request.quality = IVP_LOAD_QUALITY_NORMAL;
+        ViewPlan plan;
+        CheckStatus(PlanView(*opened, request, plan, error), IVP_STATUS_OK,
+            "DC viewport plan", error);
+        CheckEqual(plan.level, 1, "zoomed-out viewport picks the DC level");
+        Check(plan.blend_weight == 0.0,
+            "single-block DC level does not blend in the full frame");
+        Check((plan.info_flags & IVP_LOAD_INFO_LOD_BLEND) == 0,
+            "DC viewport reports no LOD blend");
+
+        std::vector<uint8_t> pixels(static_cast<size_t>(plan.out_width) *
+            plan.out_height * 3);
+        IvpLoadViewInfo info{};
+        const std::function<bool()> none;
+        CheckStatus(RenderView(*opened, plan, nullptr, pixels.data(),
+                        static_cast<size_t>(plan.out_width) * 3, info, none, none,
+                        error),
+            IVP_STATUS_OK, "DC viewport renders", error);
+        Check((info.flags & IVP_LOAD_INFO_LOD_BLEND) == 0,
+            "rendered DC viewport reports no LOD blend");
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+    }
 #endif
 
     void TestAdapterWithoutBackend()
@@ -691,7 +899,9 @@ namespace
             return;
         CheckEqual(adapter->Container(), IVP_LOAD_CONTAINER_JPEGXL,
             "adapter container id");
-        CheckEqual(adapter->LevelCount(), 1, "adapter level count");
+        // Two levels: the full frame and the DC step (1/8). 128x200 is divisible
+        // by eight, so the DC level is 16x25 with no rounding to look at.
+        CheckEqual(adapter->LevelCount(), 2, "adapter level count");
         Check(adapter->IsSingleBlock(), "adapter is single block");
         Check((adapter->SourceFlags() & IVP_LOAD_SOURCE_NO_RANDOM_ACCESS) != 0,
             "adapter reports no random access");
@@ -701,6 +911,12 @@ namespace
         CheckEqual(adapter->Level(0).height, kExpectedHeight, "level height");
         Check((adapter->Level(0).flags & IVP_LOAD_LEVEL_NO_RANDOM_ACCESS) != 0,
             "level flags");
+        CheckEqual(adapter->Level(1).width, kExpectedWidth / 8, "DC level width");
+        CheckEqual(adapter->Level(1).height, kExpectedHeight / 8, "DC level height");
+        CheckEqual(adapter->Level(1).compression, IVP_LOAD_CODEC_JPEG_XL,
+            "DC level codec");
+        Check((adapter->Level(1).flags & IVP_LOAD_LEVEL_RESOLUTION_LEVELS) != 0,
+            "DC level is a resolution level");
 
         // Over-budget sources surface as OUT_OF_MEMORY, which the session maps to
         // NEEDS_PRETILE: JPEG XL has no tiles to fall back on.
@@ -739,6 +955,10 @@ int main()
     TestDecodeRoundTrip(false);
     TestDecodeRoundTrip(true);
     TestRealGeneralFormGeometry();
+    // N-5: the DC step as the second level, and the viewport that asks for it.
+    TestDcLevel(false);
+    TestDcLevel(true);
+    TestDcViewportPlan();
 #endif
     TestAdapterWithoutBackend();
 
@@ -750,3 +970,6 @@ int main()
     std::printf("imageloader jpegxl test: OK\n");
     return 0;
 }
+
+
+

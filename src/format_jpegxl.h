@@ -42,9 +42,11 @@ namespace imageloader
         JpegXlInfo& out, std::string& error);
 
     // JPEG XL has no native tiling or pyramid: the whole codestream is one
-    // opaquely compressed block, so the adapter exposes a single level and the
-    // pixel backend yields the whole frame (or the DC/preview level once the
-    // progressive path lands). Over-budget sources surface as NEEDS_PRETILE.
+    // opaquely compressed block, so every level covers the whole frame and there
+    // is no random access. Two levels exist: level 0 at full resolution and level
+    // 1 at the DC step (1/8), which the codestream already carries and which the
+    // backend reaches without entropy-decoding the AC groups. Over-budget sources
+    // surface as NEEDS_PRETILE on both.
     IvpStatus CreateJpegXlAdapter(std::shared_ptr<FileReader> file,
         BackendSet* backends, std::unique_ptr<FormatAdapter>& out,
         std::string& error);

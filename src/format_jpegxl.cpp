@@ -28,6 +28,10 @@ namespace imageloader
         constexpr size_t kMaxHeaderBytes = 4096;
         // Contract ceiling on a single level's width/height (design §9).
         constexpr uint32_t kMaxDimension = 1u << 30;
+        // JPEG XL's DC step keeps one sample per 8x8 block, so the 1/8 level is
+        // the only reduced resolution a codestream can produce without decoding
+        // the AC groups (§13.4).
+        constexpr uint32_t kDcFootprint = 8;
 
         constexpr uint32_t MakeType(char a, char b, char c, char d)
         {
@@ -415,19 +419,37 @@ namespace imageloader
                 : file_(std::move(file)), backends_(backends),
                 codestream_(info.codestream), codestream_bytes_(info.codestream_bytes)
             {
-                level_.width = info.width;
-                level_.height = info.height;
-                level_.tile_width = 0;
-                level_.tile_height = 0;
-                level_.tiles_x = 0;
-                level_.tiles_y = 0;
-                // The bit depth lives in the codestream's ImageMetadata, which is
-                // not parsed yet; 8-bit is the default form and the backend
-                // confirms the real one when it yields pixels.
-                level_.format = IVP_FORMAT_RGBA8;
-                level_.compression = IVP_LOAD_CODEC_JPEG_XL;
-                level_.codec_profile = 0;
-                level_.flags = IVP_LOAD_LEVEL_NO_RANDOM_ACCESS;
+                // Level 0 is the codestream's own geometry. The bit depth lives in
+                // the codestream's ImageMetadata, which is not parsed yet; 8-bit is
+                // the default form and the backend confirms the real one when it
+                // yields pixels.
+                LevelInfo full;
+                full.width = info.width;
+                full.height = info.height;
+                full.tile_width = 0;
+                full.tile_height = 0;
+                full.tiles_x = 0;
+                full.tiles_y = 0;
+                full.format = IVP_FORMAT_RGBA8;
+                full.compression = IVP_LOAD_CODEC_JPEG_XL;
+                full.codec_profile = 0;
+                full.flags = IVP_LOAD_LEVEL_NO_RANDOM_ACCESS;
+                levels_.push_back(full);
+
+                // Level 1 is the DC step: every 8x8 block keeps one sample, so the
+                // codestream already carries this resolution and reaching it never
+                // entropy-decodes the AC groups (§13.4). Not a preview frame — the
+                // codestream's own `PreviewHeader` is a separate, optional image —
+                // but it is the level a zoomed-out viewport should ask for.
+                if (info.width >= kDcFootprint && info.height >= kDcFootprint)
+                {
+                    LevelInfo dc = full;
+                    dc.width = (info.width + kDcFootprint - 1) / kDcFootprint;
+                    dc.height = (info.height + kDcFootprint - 1) / kDcFootprint;
+                    dc.flags |= IVP_LOAD_LEVEL_RESOLUTION_LEVELS;
+                    levels_.front().flags |= IVP_LOAD_LEVEL_RESOLUTION_LEVELS;
+                    levels_.push_back(dc);
+                }
             }
 
             uint32_t Container() const override
@@ -440,11 +462,13 @@ namespace imageloader
                     IVP_LOAD_SOURCE_NO_RANDOM_ACCESS;
             }
             const char* FormatName() const override { return "JPEG XL"; }
-            uint32_t LevelCount() const override { return 1; }
+            uint32_t LevelCount() const override
+            {
+                return static_cast<uint32_t>(levels_.size());
+            }
             const LevelInfo& Level(uint32_t index) const override
             {
-                (void)index;
-                return level_;
+                return levels_[index];
             }
             bool IsSingleBlock() const override { return true; }
             uint32_t PlaneCount(uint32_t level) const override
@@ -454,7 +478,7 @@ namespace imageloader
             }
             bool EnsureTileIndex(uint32_t level, std::string& error) override
             {
-                if (level != 0)
+                if (level >= levels_.size())
                 {
                     error = "level index out of range";
                     return false;
@@ -465,7 +489,7 @@ namespace imageloader
                 uint32_t ty, TileLocation& out, std::string& error) override
             {
                 (void)plane;
-                if (level != 0 || tx != 0 || ty != 0)
+                if (level >= levels_.size() || tx != 0 || ty != 0)
                 {
                     error = "single-block image only has tile (0, 0)";
                     return false;
@@ -484,21 +508,26 @@ namespace imageloader
             BackendSet* backends_ = nullptr;
             std::vector<JxlCodestreamRange> codestream_;
             uint64_t codestream_bytes_ = 0;
-            LevelInfo level_;
+            std::vector<LevelInfo> levels_;
         };
 
         IvpStatus JpegXlAdapter::DecodeTile(uint32_t level, uint32_t tx,
             uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error)
         {
-            if (level != 0 || tx != 0 || ty != 0)
+            if (level >= levels_.size() || tx != 0 || ty != 0)
             {
                 error = "single-block image only has tile (0, 0)";
                 return IVP_STATUS_INVALID_ARGUMENT;
             }
+            const LevelInfo& target_level = levels_[level];
             const uint64_t limit = max_pixels != 0 ? max_pixels
                                                    : kDefaultMaxTilePixels;
-            if (static_cast<uint64_t>(level_.width) * level_.height > limit)
+            // libjxl fills a full-resolution raster even for the DC step, so both
+            // levels are bounded by the codestream's own pixel count: the DC level
+            // saves decode work, never the buffer.
+            if (static_cast<uint64_t>(levels_.front().width) *
+                    levels_.front().height > limit)
             {
                 error = "JPEG XL image exceeds the full-decode pixel budget";
                 return IVP_STATUS_OUT_OF_MEMORY;
@@ -510,7 +539,7 @@ namespace imageloader
                 return IVP_STATUS_UNSUPPORTED;
             }
             const uint32_t target =
-                format == IVP_FORMAT_UNKNOWN ? level_.format : format;
+                format == IVP_FORMAT_UNKNOWN ? target_level.format : format;
             if (!IsSupportedOutputFormat(target))
             {
                 error = "requested output format is not supported";
@@ -539,15 +568,18 @@ namespace imageloader
             request.codec = IVP_LOAD_CODEC_JPEG_XL;
             request.data = bytes.data();
             request.size = bytes.size();
-            request.width = level_.width;
-            request.height = level_.height;
+            request.width = target_level.width;
+            request.height = target_level.height;
             request.target_format = target;
+            request.resolution_reduction =
+                level == 0 ? 0 : kJpegXlDcReduction;
             DecodedTile decoded;
             const IvpStatus status =
                 backends_->DecodePixels(request, decoded, error);
             if (status != IVP_STATUS_OK)
                 return status;
-            if (decoded.width != level_.width || decoded.height != level_.height ||
+            if (decoded.width != target_level.width ||
+                decoded.height != target_level.height ||
                 decoded.format != target)
             {
                 error = "decoded JPEG XL geometry or format disagrees with its "

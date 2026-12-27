@@ -53,6 +53,17 @@ namespace imageloader
         kWholeImageTile = 0xffffffffu,
     };
 
+    // `DecodeBlockRequest.resolution_reduction` value that only JPEG XL uses:
+    // the codestream's DC step, i.e. 1/8 of the frame. libjxl cannot hand back a
+    // 1/8 raster directly — `JxlDecoderFlushImage` fills the full-resolution
+    // output buffer with the upscaled DC image — so the backend decodes DC and
+    // box-averages it down. The buffer therefore stays full-frame sized: this
+    // saves decode work, not memory.
+    enum : uint32_t
+    {
+        kJpegXlDcReduction = 3,
+    };
+
     // One compressed block as the adapter located it. The format adapter owns
     // container semantics (where the block is, how planes and predictors work);
     // a backend only turns compressed bytes into samples or pixels, which is the
@@ -71,6 +82,9 @@ namespace imageloader
         // Wavelet codecs only: log2 of the DWT resolution reduction, i.e. decode
         // the block at 1/2^N of its full resolution. The adapter derives it from
         // the level index, so a zoomed-out viewport never decodes full-res data.
+        // JPEG XL reuses it for its one progressive step (`kJpegXlDcReduction`);
+        // there the declared width/height are the 1/8 block the caller wants, and
+        // the backend answers with exactly those dimensions.
         uint32_t resolution_reduction = 0;
         // Wavelet codecs only: which tile of the codestream this block is. Tile
         // decoders need it because the codestream keeps a single tile grid while
