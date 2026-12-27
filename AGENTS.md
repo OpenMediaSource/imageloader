@@ -29,8 +29,8 @@ ImageViewer 宿主
 - 每个 `Session` 持一个工作池（`src/thread_pool.*`，线程数 `clamp(hw-1,1,8)`）：`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（行带互不重叠、每带只写自己那段 `dst`），像素与线程数无关；`PREFETCH` 只排队不阻塞 `invoke`（按 `max(8 MiB, 预算/4)` 估算截断、超出预算的前缀静默丢弃），其后端 job 由 `JobTracker` 跟踪，`CLOSE` 会等该句柄的在途 job 释放文件后才删句柄。
 - 池内线程再调用池时退化为内联循环（`thread_local` 标记），避免自死锁；解码路径不得重新引入包住整块解码的全局锁——只锁索引表、缓存与 stb 全局失败原因这类真正共享的状态。
 - `IvpLoadViewRequest::view_id` 是宿主手势代次，`ViewGeneration` 单调记录（0 表示未指定、恒为最新）：`READ_VIEW` 开头的 `Begin` 让旧请求在 `decode_one` 与采样循环里被判为过期，丢掉的瓦片计入 `tiles_missing` 并返回 `IVP_LOAD_INFO_PARTIAL`；`PREFETCH` job 记住排队时的代次，新代次到达即提前结束。新增并发路径时沿用这套「代次检查」，不要用时间戳或请求 id 猜新旧。
-- TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/可选 Deflate、Predictor、Planar、调色板、JPEG tile/JPEGTables、内嵌 J2K/HTJ2K）与单块 JPEG/PNG 解码。单块 `PROBE`/`OPEN` 只解析 JPEG SOF / PNG IHDR+tRNS，不整文件解码；PNG `tRNS` 会报告 alpha 格式。
-- `READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现；AREA 对越界采样按透明黑计权，AREA 与双线性混合使用预乘 alpha，无 alpha 输出合成到黑底，`DRAFT` 报告 `APPROXIMATE`。`READ_TILE`/`READ_VIEW` 输出各有默认 256 MiB 预算。
+- TIFF/BigTIFF（tiled/stripped、未压缩/PackBits/LZW/Deflate、Predictor、Planar、调色板、JPEG tile/JPEGTables、内嵌 J2K/HTJ2K）与单块 JPEG/PNG 解码。Deflate 由 zlib 提供：`find_package(ZLIB)` 优先，找不到就编 `third_party/zlib` 子模块（`IMAGELOADER_BUNDLED_ZLIB` 默认 ON，Windows 恒走这条），两者都没有时 Deflate tile 报 `UNSUPPORTED`。单块 `PROBE`/`OPEN` 只解析 JPEG SOF / PNG IHDR+tRNS，不整文件解码；PNG `tRNS` 会报告 alpha 格式。
+- `READ_VIEW` 选层采样/旋转/翻转/裁剪/放大/越界/缓存统计已实现；AREA 对越界采样按透明黑计权，AREA 与双线性混合使用预乘 alpha，无 alpha 输出合成到黑底，`DRAFT` 允许比比例规则再粗一层（放大倍数 ≤ 2）并置 `APPROXIMATE`，若与 `NORMAL` 同层且 1:1 则不置位（两段式，见 design §8.5）。`READ_TILE`/`READ_VIEW` 输出各有默认 256 MiB 预算。
 - `READ_VIEW` 直接写宿主输出缓冲（`RenderView` 收 `dst + stride`，`CAP_SHARED_OUTPUT` 已置位）：不要再引入私有整幅缓冲或逐行 `memcpy`；行尾 padding 不写，被取代而提前退出时未采样的尾部行必须清零，别把 arena 旧内容当本帧返回。
 - INFO 的三个后端字段必须算出来、不能写死：`backend_active` = `SourceStats::last_backend`（`BackendSet::LastBackend()`）、`hardware_fallbacks` = `BackendSet::Fallbacks()`（只在“非 CPU 后端声称支持后失败”时 +1）、`IVP_LOAD_CAP_HARDWARE_DECODE` 由 `HasHardwareBackend()` 推导。宿主首选了未注册的后端按 §7.1 降级 CPU，不计回退。
 - 采样热路径是网格化的（P1-6）：每层已解码瓦片摊成稀疏网格，抽头只做索引；改 `view_renderer` 时不要退回逐抽头 `unordered_map` 查找与逐通道 switch。采样还按目标行带并行（P1-9）：行带只写自己那段 `dst`、只清自己未采样的行——不要改成共享累加器，也不要在两条带里写同一行。
@@ -52,10 +52,10 @@ ImageViewer 宿主
 - HEVC 的软件兜底是 `src/decode/decoder_hevc_cpu.*`（libde265 子模块，`Kind()=CPU`，只声称 HEVC）：它是 HEVC 唯一可用的解码路径，任何改动都要让 `imageloader_hevc_test` 继续与 ffmpeg 的重建一致（当前通道平均偏差 0.18、最大 1）。裸 `.265/.hevc`（Annex B）单图由 `src/format_hevc.*` 接入（`PROBE`/`OPEN` 只在 1 MiB 有界前缀里读 SPS，像素经 `BackendSet::DecodePixels(HEVC)`）；SPS/PPS 解析在无 DXVA 依赖、始终编译的 `src/parser/hevc_headers.*`，不要让不依赖硬件的代码重新包含 `hevc_parser.h`。`third_party/libde265` 是上游代码，只钉版本、不改进子模块；它的告警在 CMake 目标上用 `/w` 关掉。libde265 为 LGPL-3.0 静态链入，发布需按 LGPL 给出可替换途径（P3 的 LICENSE 汇总）。
 - AV1 的软件兜底是 `src/decode/decoder_dav1d.*`（dav1d 子模块 + `scripts/build_dav1d.cmake` 生成的静态库，`Kind()=CPU`，只声称 AV1，`Av1SoftwareDecoderAvailable()` 反映是否编译进来）：每次解码新建 context，支持 4:0:0/4:2:0/4:2:2/4:4:4 与 8/10/12 bit，输出 RGBA8/RGBA16；色彩矩阵支持 BT.601/BT.709/BT.2020-NCL/identity，limited/full range 区分换算；**未标注矩阵时按 BT.601**（匹配 ffmpeg/常见未标记静图）。`third_party/dav1d` 只钉版本、不改子模块；未找到 dav1d 时 CMake 只告警，AVIF 明确返回 `UNSUPPORTED`，不留半链接。
 - JPEG XL 的像素解码是 `src/decode/decoder_libjxl.*`（libjxl 子模块 `third_party/libjxl`，pin `v0.11.1`，直接引用上游、不 fork，`Kind()=CPU`，只声称 `JPEG_XL`，`JpegXlSoftwareDecoderAvailable()` 反映是否编译进来）：一次解码整条码流、一个帧，`JxlThreadParallelRunner` 走默认线程数，输出恒为交错 RGBA（`target_format` 只决定 `JXL_TYPE_UINT8/UINT16`），`UnpremultiplyAlpha=TRUE`、`KeepOrientation=FALSE`（`irot`/`imir` 后出正立帧）。**不接 CMS**：色彩留在码流自己的编码里，与 JP2/HEVC 路径一致；没有 CMS 时 libjxl 自己会把 XYB 无损/有损帧渲染成 sRGB，故意不调 `JxlDecoderSetOutputColorProfile`（不设 CMS 时它只对 XYB 生效，对非 XYB 是空操作，还会让调用方误以为做了色彩转换）。`have_animation` 返回 `UNSUPPORTED`；`resolution_reduction` 只接受 `0` 与 `kJpegXlDcReduction`（3 = DC 1/8），其余返回 `UNSUPPORTED`（除 DC 外没有更低分辨率层，不要静默返回整帧），几何与 SizeHeader 不一致返回 `PLUGIN_ERROR`，超 `kDefaultMaxTilePixels` 四倍弹性预算返回 `OUT_OF_MEMORY`。CMake 用 `add_subdirectory` + 强制 `BUILD_SHARED_LIBS=OFF`，只链 `jxl_dec`/`jxl_threads`（测试另链 `jxl_enc`），关 tools/viewers/examples/benchmark/manpages/doxygen/JNI/sjpeg/OpenEXR/JPEGLI/TRANSCODE_JPEG，`JPEGXL_ENABLE_SKCMS=ON`；**嵌套 brotli/highway/skcms 缺失时 configure 会失败**，所以顶层 CMake 先检查再决定是否 `add_subdirectory`，缺了就只告警、JPEG XL 明确 `UNSUPPORTED`。测试没有外部 `.jxl` 夹具：`tests/jpegxl_test.cpp` 用同一个库的编码器生成无损码流再解回来逐字节比对，因此不需要 `cjxl`，也不需要下载测试图。
-- HEIF/AVIF 容器在 `src/format_isobmff.*`：`PROBE`/`OPEN` 只解析 ISOBMFF（`ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`），不解像素；支持非 grid 单帧、grid（cell 映射为 level tile，边缘按输出尺寸裁剪）、`auxl` alpha 合并、`iloc` v0/v1、`hvcC`/`av1C`。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha/缺失/重复辅助项、grid 载荷尾随字节与尺寸不匹配必须明确拒绝；`thmb` 首版只解析、不用于预览。所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。测试 fixture 为 `tests/data/avif_still.avif`、`tests/data/avif_grid_alpha.avif`，以及复用 `hevc_still.265` 构造的 HEIF。
+- HEIF/AVIF 容器在 `src/format_isobmff.*`：`PROBE`/`OPEN` 只解析 ISOBMFF（`ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`），不解像素；支持非 grid 单帧、grid（cell 映射为 level tile，边缘按输出尺寸裁剪）、`auxl` alpha 合并、`iloc` v0/v1、`hvcC`/`av1C`。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha/缺失/重复辅助项、grid 载荷尾随字节与尺寸不匹配必须明确拒绝；`thmb` 已当预览层接入（level 1、`NO_RANDOM_ACCESS | PREVIEW_AVAILABLE`、源标志 `NATIVE_PYRAMID | PREVIEW_AVAILABLE`；缩略项解不出、不小于主图或宽高比偏差超 2% 就跳过，不判坏文件）。所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。测试 fixture 为 `tests/data/avif_still.avif`、`tests/data/avif_grid_alpha.avif`，以及复用 `hevc_still.265` 构造的 HEIF。
 - 后端可用性走 `IDecodeBackend::Available()`：`BackendSet::Ordered()` 排序前剔除不可用后端，`HasAcceleratedCodec(codec)` 供 INFO 按本源各层 codec 判定 `IVP_LOAD_CAP_HARDWARE_DECODE`，`CanDecodePixels(codec)` 供单块适配器在 `OPEN` 前判断本构建是否有可用像素后端；新增后端要同时实现这些，不要绕过它们直接置能力位。
 - 畸形容器必须被有界拒绝，而不是先分配再失败：`FileReader::ReadVector` 先校验 `offset/size` 再 `resize`；TIFF 的目录链/SubIFD 用 visited 集合与 `depth < 8` 限深，`tiles_x*tiles_y*planes` 受 `kMaxIndexEntries` 约束，标签读取受 `kMaxTagBytes`、瓦片载荷受 `kMaxCompressedTileBytes`/`kMaxTilePayloadBytes` 约束。新增解析路径时沿用这些上限，不要在 `resize`/`assign` 之后再校验长度。
-- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.4.0、契约版本 3）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
+- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，SDK 1.5.0、契约版本 3）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。
 - 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）；`third_party/stb` 随附 stb 许可证。
 
 ## 目录速览
@@ -74,7 +74,7 @@ src/source.h/.cpp                容器识别、索引、按句柄共享、缓�
 src/format_tiff.h/.cpp           TIFF/BigTIFF IFD/SubIFD 与块定位（不含熵解码；内嵌 J2K/HTJ2K 见 `DecodeJpeg2000Tile`）
 src/format_single.h/.cpp         单块 JPEG/PNG 头解析
 src/format_hevc.h/.cpp           裸 HEVC（Annex B）单图适配与有界头 SPS 探测
-src/format_isobmff.h/.cpp        AVIF/HEIF ISOBMFF、grid 与 alpha item 解析
+src/format_isobmff.h/.cpp        AVIF/HEIF ISOBMFF、grid/alpha item 与 `thmb` 预览层
 src/format_jpeg2000.h/.cpp       JP2/J2K/JPH box、SIZ/COD 与 SOT tile-part 索引（J2K 像素经 OpenJPEG、HT 像素经 OpenJPH 后端）
 src/format_jpegxl.h/.cpp         JPEG XL 容器 box 与 SizeHeader 探测、单块两层适配（全分辨率 + DC 1/8，像素走 libjxl 后端）
 src/format_dicom.h/.cpp          DICOM WSI（Part 10）解析、帧→瓦片映射与原生/封装帧解码（TILED_FULL/SPARSE）
@@ -103,7 +103,7 @@ src/parser/hevc_parser.h/.cpp         HEVC 访问单元解析与 DXVA_PicParams_
 tests/contract_test.cpp           opcode 编号与契约版本一致性（headless）
 tests/decode_test.cpp            TIFF/PNG/JPEG/HEVC/视口/采样 fixture
 tests/hevc_test.cpp              HEVC 软解与 ffmpeg 重建基准的逐通道比对（仅 libde265 构建）
-tests/isobmff_test.cpp           AVIF/HEIF probe/open/解码、alpha 与畸形输入测试
+tests/isobmff_test.cpp           AVIF/HEIF probe/open/解码、alpha、`thmb` 预览层与畸形输入测试
 tests/jpeg2000_test.cpp          JP2/J2K 头部、DWT 层映射、单 tile 像素解码、HTJ2K 整层裁剪、TIFF 内嵌 J2K 与畸形码流测试
 tests/jpegxl_test.cpp             JPEG XL 签名/box 遍历、SizeHeader（small/一般/aspect-ratio）、真实码流位序黄金向量、畸形 box，以及 libjxl 编码→解码往返像素测试
 tests/data/j2k_still.jp2         256x192 / tile 64 JP2 fixture（ffmpeg jpeg2000 编码）
@@ -124,12 +124,13 @@ cmake/aarch64-linux-gnu.cmake    Linux arm64 交叉工具链
 scripts/build_windows.cmd        Visual Studio 2022 本地构建
 scripts/build_dav1d.cmake        dav1d 静态库构建入口（`cmake -P`，内部驱动 meson + ninja；AVIF/AV1 需要）
 .github/workflows/ci.yml         三平台编译门禁 + 测试
-third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.4.0；契约头 include/imageloader/loader_contract.h 在这里）
+third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.5.0；契约头 include/imageloader/loader_contract.h 在这里）
 third_party/libde265             HEVC 软件解码子模块（pin v1.1.3）
 third_party/dav1d                AV1 软件解码子模块（pin 1.5.5）
 third_party/openjpeg             JPEG 2000 软件解码子模块（pin v2.5.3，直接引用上游 uclouvain/openjpeg）
 third_party/openjph              HTJ2K 软件解码子模块（pin 0.33.0，直接引用上游 aous72/OpenJPH）
 third_party/libjxl               JPEG XL 软件解码子模块（pin v0.11.1，直接引用上游 libjxl/libjxl；嵌套 brotli/highway/skcms 必须一起初始化）
+third_party/zlib                  zlib 子模块（pin v1.3.1，直接引用上游 madler/zlib；系统无 zlib 时供 TIFF Deflate）
 ```
 
 按 `docs/design.md` 第 17 节规划、尚未实现的源文件（解码后端加入 `src/decode/`，容器与视口加入 `src/`；两处 glob 都是 `CONFIGURE_DEPENDS`，会自动收进构建）：
@@ -190,8 +191,8 @@ D3D11 的设备与接缝已经落地（`src/gpu_context.*`、`src/decode/decoder
 - BigTIFF：解析 IFD/SubIFD、tile 偏移/长度、Predictor、PlanarConfiguration、JPEGTables；tile 是原生随机访问单位。
 - JPEG 2000 / HTJ2K：JP2/J2K/JPH 解析 + codestream tile/resolution level；CPU 用 OpenJPEG（已接，单 tile + resolution factor，按 tile 读字节）与 OpenJPH（已接，只声称 HTJ2K，无 tile 选择，整层解码后由适配器裁剪）；TIFF 内嵌 J2K/HTJ2K（33004/33005/34712）已接，靠 `LocateJpeg2000Payload` 从“每 tile 一份完整 JP2”里提出 `jp2c` 码流；`colr`/`cdef`/`pclr`/`cmap` 色彩与调色板处理、sYCC（含 33003）与 `DecodeRegion` → `opj_set_decode_area` 视口裁剪已接，ICC（`colr` method 2）未接。
 - JPEG XL：libjxl 公共 API 是顺序解码，无通用精确 ROI；用 preview/DC/渐进出图，预算内整帧缓存/内存金字塔，超预算需预处理；group-selective 列为 v0.5 评估。
-- AVIF/HEIF：ISOBMFF 解析 `meta`/`iloc`/`iref`/`iprp`；只有 grid 的 cell 是独立可随机访问帧；非 grid 整帧受预算限制。`src/format_isobmff.*` 已接入 `source.cpp`（`PROBE`/`OPEN` 不解像素），grid cell 映射到 level tile，支持 `auxl` alpha；AV1 走 dav1d、HEVC 走 libde265。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha 辅助项首版明确拒绝；`thmb` 只解析不用于降级。HEVC 专利策略仍需在发布前确认。
-- DICOM WSI：`src/format_dicom.*` 认 128 字节 preamble + `DICM`（`Source::Open` 头部探针相应从 16 字节扩到 132 字节）。**一个文件 = 一层**：契约 `OPEN` 只有单路径，金字塔每层各自一个文件，聚合多文件不在适配器职责内。帧→瓦片靠 `(5200,9230)` → `(0048,021A)` → `(0048,021E)/(0048,021F)`：`TILED_FULL` 行主序直映射，`TILED_SPARSE` 反查坐标（缺帧 tile `size == 0`，`DecodeTile` 补 0）。传输语法只放开隐式 LE（`1.2.840.10008.1.2`）、显式 LE（`.1.2.1`）、JPEG baseline（`.4.50`）、JPEG 2000（`.4.90/.4.91`）、HTJ2K（`.4.201/.4.202/.4.203`）；BE/Deflated/RLE/JPEG lossless·extended/JPEG-LS/多分量一律带 UID 拒绝。未压缩帧按 `Rows/Columns/SamplesPerPixel/BitsAllocated` 直读（8 位 `×257` 展宽到 16 位通道，16 位左对齐透传，不按 `BitsStored` 右移）。封装帧走同一 `DecodeBlockRequest` 接缝，但**必须 `tile_index = kWholeImageTile`**（一帧是整幅图，可能内含多 tile；写 `0` 会让 OpenJPEG 走 `opj_get_decoded_tile` 只解出左上角），边缘瓦片按真实宽高 `memcpy` 裁剪。容器报 `IVP_LOAD_CONTAINER_UNKNOWN`（契约无 DICOM 常量，与裸 HEVC 同先例），`SourceFlags()` 返 0，不冒充原生金字塔。序列/元素/帧数与单帧字节都有上限（`kMaxSequenceDepth`、`kMaxFrames`、`kMaxFrameBytes`），未定义长度 item 直接拒绝。测试在 `tests/dicom_test.cpp`（自建 Part 10 生成器：`TILED_FULL` 未压缩、`TILED_SPARSE` 缺帧补黑、HTJ2K 逐像素对 `j2k_ht_rgb8.raw`、JP2 几何、七类拒绝），`AppendPixelData` 必须用 12 字节长 VR 头写 `(7FE0,0010)` —— 6 帧 64×64×3 就超过 16 位长度上限。
+- AVIF/HEIF：ISOBMFF 解析 `meta`/`iloc`/`iref`/`iprp`；只有 grid 的 cell 是独立可随机访问帧；非 grid 整帧受预算限制。`src/format_isobmff.*` 已接入 `source.cpp`（`PROBE`/`OPEN` 不解像素），grid cell 映射到 level tile，支持 `auxl` alpha；AV1 走 dav1d、HEVC 走 libde265。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha 辅助项首版明确拒绝；`thmb` 已当预览层（level 1，缩小视口选它）。HEVC 专利策略仍需在发布前确认。
+- DICOM WSI：`src/format_dicom.*` 认 128 字节 preamble + `DICM`（`Source::Open` 头部探针相应从 16 字节扩到 132 字节）。**一个文件 = 一层**：契约 `OPEN` 只有单路径，金字塔每层各自一个文件，聚合多文件不在适配器职责内。帧→瓦片靠 `(5200,9230)` → `(0048,021A)` → `(0048,021E)/(0048,021F)`：`TILED_FULL` 行主序直映射，`TILED_SPARSE` 反查坐标（缺帧 tile `size == 0`，`DecodeTile` 补 0）。传输语法只放开隐式 LE（`1.2.840.10008.1.2`）、显式 LE（`.1.2.1`）、JPEG baseline（`.4.50`）、JPEG 2000（`.4.90/.4.91`）、HTJ2K（`.4.201/.4.202/.4.203`）；BE/Deflated/RLE/JPEG lossless·extended/JPEG-LS/多分量一律带 UID 拒绝。未压缩帧按 `Rows/Columns/SamplesPerPixel/BitsAllocated` 直读（8 位 `×257` 展宽到 16 位通道，16 位左对齐透传，不按 `BitsStored` 右移），光度解释 `MONOCHROME2`/`RGB` 直读，`YBR_FULL`（4:4:4）与 `YBR_FULL_422`（4:2:2，一行是 `Y1 Y2 Cb Cr`，两个像素共享一组色度、行宽按 2 样本/像素算、`Columns` 必须为偶数）在 `DecodeNativeFrame` 里按全范围 BT.601 整数矩阵转成 RGB；`YBR_RCT`/`YBR_ICT` 只认封装帧（那是码流自身的变换），未压缩时报不支持。封装帧走同一 `DecodeBlockRequest` 接缝，但**必须 `tile_index = kWholeImageTile`**（一帧是整幅图，可能内含多 tile；写 `0` 会让 OpenJPEG 走 `opj_get_decoded_tile` 只解出左上角），边缘瓦片按真实宽高 `memcpy` 裁剪。容器报 `IVP_LOAD_CONTAINER_UNKNOWN`（契约无 DICOM 常量，与裸 HEVC 同先例），`SourceFlags()` 返 0，不冒充原生金字塔。序列/元素/帧数与单帧字节都有上限（`kMaxSequenceDepth`、`kMaxFrames`、`kMaxFrameBytes`），未定义长度 item 直接拒绝。测试在 `tests/dicom_test.cpp`（自建 Part 10 生成器：`TILED_FULL` 未压缩、`TILED_SPARSE` 缺帧补黑、`YBR_FULL` 4:4:4 与 `YBR_FULL_422` 4:2:2 逐像素对浮点 BT.601 期望值、HTJ2K 逐像素对 `j2k_ht_rgb8.raw`、JP2 几何、九类拒绝），`AppendPixelData` 必须用 12 字节长 VR 头写 `(7FE0,0010)` —— 6 帧 64×64×3 就超过 16 位长度上限。
 - 第三方解码库按阶段用 CMake 选项启用；未启用格式要明确回报不支持，不留半链接状态。
 
 ## 代码约定（进入实现阶段后适用）
