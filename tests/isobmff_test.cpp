@@ -24,6 +24,7 @@
 #include "imageloader/loader_contract.h"
 #include "loader_session.h"
 #include "source.h"
+#include "view_renderer.h"
 
 namespace
 {
@@ -606,8 +607,68 @@ namespace
         return BuildIsomff(spec);
     }
 
-    IvpStatus OpenBytes(const std::string& path, const std::vector<uint8_t>& bytes,
-        std::shared_ptr<Source>& source, std::string& error)
+    // Master is a 2x2 grid twice the size of the HEVC fixture, and item 10 is a
+    // thmb thumbnail of the master. The thumbnail can therefore be the very same
+    // coded picture as one grid cell: it decodes, and it is genuinely smaller
+    // than the master. With smaller == false the thumbnail claims the master's
+    // own dimensions, which is what an ignored thmb looks like.
+    std::vector<uint8_t> BuildHeifThumbnail(const HevcFixture& fixture,
+        bool smaller = true)
+    {
+        const uint32_t master_w = fixture.width * 2;
+        const uint32_t master_h = fixture.height * 2;
+        FileSpec spec;
+        spec.brands = {"mif1", "heic"};
+        spec.properties.push_back(MakeIspe(master_w, master_h));
+        spec.properties.push_back(MakeIspe(fixture.width, fixture.height));
+        spec.properties.push_back(PropertyDef{"hvcC", fixture.hvcc});
+        spec.properties.push_back(MakePixi({8, 8, 8}));
+
+        ItemDef grid;
+        grid.id = 1;
+        grid.type = "grid";
+        grid.payload = MakeGridPayload(2, 2, master_w, master_h);
+        grid.properties = {1};
+        grid.essential = {true};
+        spec.items.push_back(grid);
+        RefDef dimg;
+        dimg.type = "dimg";
+        dimg.from = 1;
+        dimg.to = {2, 3, 4, 5};
+        spec.refs.push_back(dimg);
+        for (uint16_t id = 2; id <= 5; ++id)
+        {
+            ItemDef cell;
+            cell.id = id;
+            cell.type = "hvc1";
+            cell.payload = fixture.sample;
+            cell.properties = {2, 3, 4};
+            cell.essential = {true, true, false};
+            spec.items.push_back(cell);
+        }
+
+        ItemDef thumb;
+        thumb.id = 10;
+        thumb.type = "hvc1";
+        thumb.payload = fixture.sample;
+        thumb.properties = smaller ? std::vector<uint32_t>{2, 3, 4}
+                                   : std::vector<uint32_t>{1, 3, 4};
+        thumb.essential = {true, true, false};
+        spec.items.push_back(thumb);
+        RefDef thmb;
+        thmb.type = "thmb";
+        thmb.from = 10;
+        thmb.to = {1};
+        spec.refs.push_back(thmb);
+
+        spec.primary = 1;
+        spec.iloc_after_iinf = true;
+        return BuildIsomff(spec);
+    }
+
+    IvpStatus OpenBytes(const std::string& path,
+        const std::vector<uint8_t>& bytes, std::shared_ptr<Source>& source,
+        std::string& error)
     {
         WriteFile(path, bytes);
         return Source::Open(path, 64ull * 1024ull * 1024ull, source, error);
@@ -950,6 +1011,114 @@ namespace
         }
     }
 
+    void TestHeifThumbnail(const HevcFixture& fixture, const std::string& path)
+    {
+        const std::vector<uint8_t> file = BuildHeifThumbnail(fixture);
+        ProbeResult probe;
+        std::string error;
+        Check(ProbeBytes(path, file, probe, error),
+            "HEIF thumbnail probes successfully");
+        if (!error.empty())
+            return;
+        Check(probe.desc.width == fixture.width * 2 &&
+                probe.desc.height == fixture.height * 2,
+            "HEIF thumbnail master geometry");
+        Check(probe.desc.level_count == 2,
+            "thmb reference adds a second level");
+        Check(probe.desc.flags == (IVP_LOAD_SOURCE_GRID |
+                                    IVP_LOAD_SOURCE_NATIVE_PYRAMID |
+                                    IVP_LOAD_SOURCE_PREVIEW_AVAILABLE),
+            "thmb marks the source as pyramid plus preview");
+        if (probe.levels.size() == 2)
+        {
+            const IvpLoadLevelDesc& preview = probe.levels[1];
+            Check(preview.width == fixture.width &&
+                    preview.height == fixture.height,
+                "thumbnail level geometry comes from the thmb item");
+            Check(preview.compression == IVP_LOAD_CODEC_HEVC,
+                "thumbnail level codec");
+            Check(preview.flags == (IVP_LOAD_LEVEL_NO_RANDOM_ACCESS |
+                                      IVP_LOAD_LEVEL_PREVIEW_AVAILABLE),
+                "thumbnail level flags");
+            Check(preview.tile_width == 0 && preview.tiles_x == 0 &&
+                    preview.tile_height == 0 && preview.tiles_y == 0,
+                "thumbnail level is not tileable");
+        }
+
+        // A thumbnail that is not smaller than its master cannot stand in for a
+        // coarse level and must be ignored rather than reported as a level.
+        const std::vector<uint8_t> oversized =
+            BuildHeifThumbnail(fixture, false);
+        ProbeResult flat;
+        error.clear();
+        Check(ProbeBytes(path, oversized, flat, error),
+            "HEIF thumbnail-sized item still probes");
+        Check(flat.desc.level_count == 1,
+            "a thumbnail that is not a reduction is ignored");
+
+        std::shared_ptr<Source> source;
+        error.clear();
+        CheckStatus(OpenBytes(path, file, source, error), IVP_STATUS_OK,
+            "HEIF thumbnail opens", error);
+        if (source == nullptr)
+            return;
+        Check(source->LevelCount() == 2, "opened source exposes two levels");
+
+        // A quarter-size view is below the thumbnail's own half scale, so the
+        // thumbnail is the coarsest level that still covers the request. NEAREST
+        // keeps the adjacent-level blend out of the way, since that blend would
+        // pull the whole grid back in.
+        IvpLoadViewRequest request{};
+        request.struct_size = sizeof(request);
+        request.src_width = static_cast<double>(probe.desc.width);
+        request.src_height = static_cast<double>(probe.desc.height);
+        request.dst_width = static_cast<uint32_t>(probe.desc.width / 4);
+        request.dst_height = static_cast<uint32_t>(probe.desc.height / 4);
+        request.format = IVP_FORMAT_RGB8;
+        request.filter = IVP_LOAD_FILTER_NEAREST;
+        ViewPlan plan;
+        error.clear();
+        CheckStatus(PlanView(*source, request, plan, error), IVP_STATUS_OK,
+            "thumbnail viewport plans", error);
+        Check(plan.level == 1, "quarter-size viewport picks the thumbnail level");
+        Check(plan.blend_weight == 0.0 && plan.blend_level == plan.level,
+            "thumbnail viewport does not blend");
+
+        std::vector<uint8_t> pixels(static_cast<size_t>(plan.out_width) *
+            plan.out_height * 3);
+        IvpLoadViewInfo info{};
+        const std::function<bool()> none;
+        error.clear();
+        CheckStatus(RenderView(*source, plan, nullptr, pixels.data(),
+                        static_cast<size_t>(plan.out_width) * 3, info, none,
+                        none, error),
+            IVP_STATUS_OK, "thumbnail viewport renders", error);
+        Check((info.flags & IVP_LOAD_INFO_LOD_BLEND) == 0,
+            "rendered thumbnail viewport reports no LOD blend");
+        bool painted = false;
+        for (uint8_t value : pixels)
+        {
+            if (value != 0)
+            {
+                painted = true;
+                break;
+            }
+        }
+        Check(painted, "thumbnail viewport has pixels");
+
+        // The full-resolution grid level must keep working next to the thumbnail.
+        std::shared_ptr<const DecodedTile> tile;
+        error.clear();
+        Check(DecodeTile(*source, 0, 0, tile, error),
+            "grid cell still decodes with a thumbnail present");
+        if (tile)
+        {
+            Check(tile->width == fixture.width &&
+                    tile->height == fixture.height,
+                "grid cell geometry with a thumbnail present");
+        }
+    }
+
     void TestMalformed(const HevcFixture& fixture, const std::string& path)
     {
         auto expect_open = [&](const std::vector<uint8_t>& file,
@@ -1138,14 +1307,18 @@ int main()
             TempPath("imageloader_isobmff_heif_direct.heic");
         const std::string grid_path =
             TempPath("imageloader_isobmff_heif_grid.heic");
+        const std::string thumb_path =
+            TempPath("imageloader_isobmff_heif_thumb.heic");
         const std::string bad_path =
             TempPath("imageloader_isobmff_heif_bad.heic");
         TestHeifDirect(fixture, direct_path);
         TestHeifGridAlpha(fixture, grid_path);
+        TestHeifThumbnail(fixture, thumb_path);
         TestMalformed(fixture, bad_path);
         std::error_code ec;
         std::filesystem::remove(direct_path, ec);
         std::filesystem::remove(grid_path, ec);
+        std::filesystem::remove(thumb_path, ec);
         std::filesystem::remove(bad_path, ec);
     }
     std::error_code ec;

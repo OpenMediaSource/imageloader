@@ -161,6 +161,9 @@ namespace imageloader
             std::unordered_map<uint32_t, std::vector<uint32_t>> item_properties;
             std::unordered_map<uint32_t, std::vector<uint32_t>> dimg;
             std::unordered_map<uint32_t, std::vector<uint32_t>> auxl;
+            // thmb goes the other way round: the thumbnail item refers to the
+            // master image it belongs to, so the map is thumbnail -> masters.
+            std::unordered_map<uint32_t, std::vector<uint32_t>> thmb;
         };
 
         uint16_t Read16(const uint8_t* p)
@@ -942,7 +945,8 @@ namespace imageloader
                 [&](const Box& child) {
                     const bool dimg = TypeIs(child.type, "dimg");
                     const bool auxl = TypeIs(child.type, "auxl");
-                    if (!dimg && !auxl)
+                    const bool thmb = TypeIs(child.type, "thmb");
+                    if (!dimg && !auxl && !thmb)
                         return true;
                     if (child.payload_size > kMaxLeafBoxBytes)
                     {
@@ -1011,8 +1015,10 @@ namespace imageloader
                     }
                     if (dimg)
                         parsed.dimg[from_id] = std::move(tos);
-                    else
+                    else if (auxl)
                         parsed.auxl[from_id] = std::move(tos);
+                    else
+                        parsed.thmb[from_id] = std::move(tos);
                     return true;
                 },
                 error);
@@ -2115,6 +2121,66 @@ namespace imageloader
             return true;
         }
 
+        // A thmb reference points from a thumbnail item to the master it belongs
+        // to, so the primary item has to be searched as a target. The thumbnail
+        // becomes the coarse level of the source, which is why a thumbnail that
+        // cannot be decoded or that is not a faithful reduction of the master is
+        // simply skipped instead of failing the whole file.
+        bool FindThumbnailItem(FileReader& file, const ParsedFile& parsed,
+            BackendSet* backends, uint32_t primary_id, uint32_t master_w,
+            uint32_t master_h, ImageItem& out)
+        {
+            if (master_w == 0 || master_h == 0)
+                return false;
+            bool found = false;
+            uint64_t best_area = 0;
+            for (const auto& entry : parsed.thmb)
+            {
+                if (entry.first == primary_id)
+                    continue;
+                bool targets_primary = false;
+                for (uint32_t to_id : entry.second)
+                {
+                    if (to_id == primary_id)
+                    {
+                        targets_primary = true;
+                        break;
+                    }
+                }
+                if (!targets_primary)
+                    continue;
+                ImageItem candidate;
+                std::string ignored;
+                if (!ResolveImageItem(file, parsed, backends, entry.first,
+                        candidate, ignored))
+                    continue;
+                if (candidate.width == 0 || candidate.height == 0)
+                    continue;
+                if (candidate.width >= master_w || candidate.height >= master_h)
+                    continue;
+                // Encoders round thumbnail dimensions, so the reduction lands a
+                // few pixels off the master ratio. Allow two percent; anything
+                // wider than that would visibly stretch when the view picks this
+                // level.
+                const uint64_t lhs =
+                    static_cast<uint64_t>(candidate.width) * master_h;
+                const uint64_t rhs =
+                    static_cast<uint64_t>(candidate.height) * master_w;
+                const uint64_t diff = lhs > rhs ? lhs - rhs : rhs - lhs;
+                if (diff * 50ull > std::max(lhs, rhs))
+                    continue;
+                const uint64_t area =
+                    static_cast<uint64_t>(candidate.width) * candidate.height;
+                if (!found || area > best_area)
+                {
+                    out = std::move(candidate);
+                    best_area = area;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
         bool ResolveGrid(FileReader& file, const ParsedFile& parsed,
             BackendSet* backends, uint32_t primary_id, GridInfo& grid,
             std::vector<ImageItem>& color_cells,
@@ -2641,53 +2707,81 @@ namespace imageloader
                 uint32_t out_w, uint32_t out_h, uint32_t rows, uint32_t cols,
                 uint32_t cell_w, uint32_t cell_h,
                 std::vector<ImageItem> color_cells,
-                std::vector<ImageItem> alpha_cells)
+                std::vector<ImageItem> alpha_cells, bool has_thumb,
+                ImageItem thumb)
                 : file_(std::move(file)), backends_(backends),
                   container_(container), grid_(grid),
                   out_w_(out_w), out_h_(out_h), rows_(rows), cols_(cols),
                   cell_w_(cell_w), cell_h_(cell_h),
                   color_cells_(std::move(color_cells)),
-                  alpha_cells_(std::move(alpha_cells))
+                  alpha_cells_(std::move(alpha_cells)), thumb_(std::move(thumb))
             {
-                level_.width = out_w_;
-                level_.height = out_h_;
-                level_.tile_width = grid_ ? cell_w_ : 0;
-                level_.tile_height = grid_ ? cell_h_ : 0;
-                level_.tiles_x = grid_ ? cols_ : 0;
-                level_.tiles_y = grid_ ? rows_ : 0;
-                level_.compression = color_cells_.empty()
+                LevelInfo level;
+                level.width = out_w_;
+                level.height = out_h_;
+                level.tile_width = grid_ ? cell_w_ : 0;
+                level.tile_height = grid_ ? cell_h_ : 0;
+                level.tiles_x = grid_ ? cols_ : 0;
+                level.tiles_y = grid_ ? rows_ : 0;
+                level.compression = color_cells_.empty()
                     ? IVP_LOAD_CODEC_UNKNOWN
                     : color_cells_.front().codec;
-                level_.format = IVP_FORMAT_RGBA8;
+                level.format = IVP_FORMAT_RGBA8;
                 uint32_t max_depth = 8;
                 for (const ImageItem& item : color_cells_)
                     max_depth = std::max(max_depth, item.bit_depth);
                 for (const ImageItem& item : alpha_cells_)
                     max_depth = std::max(max_depth, item.bit_depth);
                 if (max_depth > 8)
-                    level_.format = IVP_FORMAT_RGBA16;
-                level_.codec_profile = 0;
-                level_.flags = grid_ ? IVP_LOAD_LEVEL_GRID
-                                     : IVP_LOAD_LEVEL_NO_RANDOM_ACCESS;
+                    level.format = IVP_FORMAT_RGBA16;
+                level.codec_profile = 0;
+                level.flags = grid_ ? IVP_LOAD_LEVEL_GRID
+                                    : IVP_LOAD_LEVEL_NO_RANDOM_ACCESS;
+                levels_.push_back(level);
+
+                // The thmb item is a whole picture of its own, not a DWT or DC
+                // reduction of the coded frames, so it is a level without random
+                // access that also carries the preview flag.
+                if (has_thumb && thumb_.width != 0 && thumb_.height != 0)
+                {
+                    LevelInfo preview;
+                    preview.width = thumb_.width;
+                    preview.height = thumb_.height;
+                    preview.tile_width = 0;
+                    preview.tile_height = 0;
+                    preview.tiles_x = 0;
+                    preview.tiles_y = 0;
+                    preview.compression = thumb_.codec;
+                    preview.format = thumb_.format;
+                    preview.codec_profile = 0;
+                    preview.flags = IVP_LOAD_LEVEL_NO_RANDOM_ACCESS |
+                        IVP_LOAD_LEVEL_PREVIEW_AVAILABLE;
+                    levels_.push_back(preview);
+                }
             }
 
             uint32_t Container() const override { return container_; }
             uint32_t SourceFlags() const override
             {
-                return grid_
-                    ? IVP_LOAD_SOURCE_GRID
-                    : (IVP_LOAD_SOURCE_SINGLE_BLOCK |
-                          IVP_LOAD_SOURCE_NO_RANDOM_ACCESS);
+                uint32_t flags = grid_ ? IVP_LOAD_SOURCE_GRID
+                                       : (IVP_LOAD_SOURCE_SINGLE_BLOCK |
+                                             IVP_LOAD_SOURCE_NO_RANDOM_ACCESS);
+                if (levels_.size() > 1)
+                    flags |= IVP_LOAD_SOURCE_NATIVE_PYRAMID |
+                        IVP_LOAD_SOURCE_PREVIEW_AVAILABLE;
+                return flags;
             }
             const char* FormatName() const override
             {
                 return container_ == IVP_LOAD_CONTAINER_AVIF ? "AVIF" : "HEIF";
             }
-            uint32_t LevelCount() const override { return 1; }
+            uint32_t LevelCount() const override
+            {
+                return static_cast<uint32_t>(levels_.size());
+            }
             const LevelInfo& Level(uint32_t index) const override
             {
-                (void)index;
-                return level_;
+                return levels_[std::min<size_t>(index, levels_.size() - 1)];
             }
             bool IsSingleBlock() const override { return !grid_; }
             uint32_t PlaneCount(uint32_t level) const override
@@ -2697,7 +2791,7 @@ namespace imageloader
             }
             bool EnsureTileIndex(uint32_t level, std::string& error) override
             {
-                if (level != 0)
+                if (level >= levels_.size())
                 {
                     error = "level index out of range";
                     return false;
@@ -2708,10 +2802,23 @@ namespace imageloader
                 uint32_t ty, TileLocation& out, std::string& error) override
             {
                 (void)plane;
-                if (level != 0)
+                if (level >= levels_.size())
                 {
                     error = "level index out of range";
                     return false;
+                }
+                if (level != 0)
+                {
+                    if (tx != 0 || ty != 0)
+                    {
+                        error = "preview level only has tile (0, 0)";
+                        return false;
+                    }
+                    out.offset = thumb_.extents.empty()
+                        ? 0
+                        : thumb_.extents.front().offset;
+                    out.size = thumb_.total_bytes;
+                    return true;
                 }
                 if (grid_)
                 {
@@ -2757,17 +2864,57 @@ namespace imageloader
             uint32_t cell_h_ = 0;
             std::vector<ImageItem> color_cells_;
             std::vector<ImageItem> alpha_cells_;
-            LevelInfo level_;
+            ImageItem thumb_;
+            std::vector<LevelInfo> levels_;
         };
 
         IvpStatus IsobmffAdapter::DecodeTile(uint32_t level, uint32_t tx,
             uint32_t ty, uint32_t format, uint64_t max_pixels, DecodedTile& out,
             std::string& error)
         {
-            if (level != 0)
+            if (level >= levels_.size())
             {
                 error = "level index out of range";
                 return IVP_STATUS_INVALID_ARGUMENT;
+            }
+            const uint64_t limit = max_pixels != 0 ? max_pixels
+                                                   : kDefaultMaxTilePixels;
+            // The preview level is one coded picture standing in for the whole
+            // frame: no grid, no alpha plane, no cropping.
+            if (level != 0)
+            {
+                if (tx != 0 || ty != 0)
+                {
+                    error = "preview level only has tile (0, 0)";
+                    return IVP_STATUS_INVALID_ARGUMENT;
+                }
+                const uint32_t preview_target =
+                    format == IVP_FORMAT_UNKNOWN ? levels_[level].format : format;
+                if (!IsSupportedOutputFormat(preview_target))
+                {
+                    error = "requested output format is not supported";
+                    return IVP_STATUS_UNSUPPORTED;
+                }
+                const uint64_t preview_pixels =
+                    static_cast<uint64_t>(thumb_.width) * thumb_.height;
+                if (preview_pixels > limit)
+                {
+                    error = "preview item exceeds the decode pixel budget";
+                    return IVP_STATUS_OUT_OF_MEMORY;
+                }
+                DecodedTile preview;
+                const IvpStatus status = DecodeOneItem(*file_, backends_, thumb_,
+                    preview_target, limit, preview, error);
+                if (status != IVP_STATUS_OK)
+                    return status;
+                if (preview.width != thumb_.width ||
+                    preview.height != thumb_.height)
+                {
+                    error = "decoded preview disagrees with its declared geometry";
+                    return IVP_STATUS_PLUGIN_ERROR;
+                }
+                out = std::move(preview);
+                return IVP_STATUS_OK;
             }
             uint32_t actual_w = 0;
             uint32_t actual_h = 0;
@@ -2813,15 +2960,13 @@ namespace imageloader
                 ? &alpha_cells_[cell_index]
                 : nullptr;
             const uint32_t target =
-                format == IVP_FORMAT_UNKNOWN ? level_.format : format;
+                format == IVP_FORMAT_UNKNOWN ? levels_.front().format : format;
             if (!IsSupportedOutputFormat(target))
             {
                 error = "requested output format is not supported";
                 return IVP_STATUS_UNSUPPORTED;
             }
             const bool target_has_alpha = FormatChannels(target) >= 4;
-            const uint64_t limit = max_pixels != 0 ? max_pixels
-                                                   : kDefaultMaxTilePixels;
             const uint64_t nominal_pixels =
                 static_cast<uint64_t>(color_item.width) * color_item.height;
             if (nominal_pixels > limit)
@@ -2990,10 +3135,19 @@ namespace imageloader
                 }
             }
 
+            // The thumbnail is optional in every sense: no thmb reference, an
+            // item that cannot be decoded, or one that is not a reduction of the
+            // master all just leave the source with its single full-resolution
+            // level.
+            ImageItem thumb;
+            const bool has_thumb = FindThumbnailItem(*file, parsed, backends,
+                parsed.primary_id, out_w, out_h, thumb);
+
             out = std::make_unique<IsobmffAdapter>(
                 std::move(file), backends, parsed.container, is_grid, out_w,
                 out_h, grid.rows, grid.cols, grid.cell_w, grid.cell_h,
-                std::move(color_cells), std::move(alpha_cells));
+                std::move(color_cells), std::move(alpha_cells), has_thumb,
+                std::move(thumb));
             return IVP_STATUS_OK;
         }
     } // namespace
