@@ -139,12 +139,6 @@ namespace imageloader
             if (status == IVP_STATUS_OK)
                 container = adapter->Container();
         }
-        else if (head_size >= 12 && std::memcmp(head, "RIFF", 4) == 0 &&
-            std::memcmp(head + 8, "WEBP", 4) == 0)
-        {
-            error = "WebP container detected but its decoder is not built";
-            return IVP_STATUS_UNSUPPORTED;
-        }
         else if (head_size >= 132 && std::memcmp(head + 128, "DICM", 4) == 0)
         {
             // DICOM Part 10: the magic sits behind a 128-byte preamble, so this is

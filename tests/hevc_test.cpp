@@ -195,11 +195,13 @@ namespace
                 "AV1 is not rejected by every backend without dav1d");
         }
 
+        // A codec id the plugin does not implement at all: no backend claims it,
+        // so the seam must answer UNSUPPORTED instead of decoding something else.
         request.codec = IVP_LOAD_CODEC_WEBP;
         error.clear();
         Check(backends.DecodePixels(request, tile, error) ==
                 IVP_STATUS_UNSUPPORTED,
-            "WebP is not rejected by every backend");
+            "an unimplemented codec is not rejected by every backend");
     }
 
     void TestGarbageIsRejected()

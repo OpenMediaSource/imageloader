@@ -377,7 +377,7 @@ HEVC 的位流描述已按 DXVA 规范落地（`src/parser/bit_reader.*`、`src/
 - JPEG XL：libjxl（VarDCT/Modular 统一解码，渐进预览见 13.4）
 - AVIF：dav1d 解码 AV1 grid 单元与非 grid 单帧（已接）；HEIF：libde265 CPU 解码器（已接，LGPL-3.0，HEVC 专利许可策略见 §7.3.1）
 - Deflate/zlib：libdeflate 或 zlib；LZW/PackBits：libtiff；未压缩：直接视图/GPU 上传
-- PNG/WebP 等其他格式：CPU 解码器，按格式矩阵分期支持
+- PNG 等其他格式：CPU 解码器，按格式矩阵分期支持（WebP 不在支持范围，见 §18.2 P2-4）
 - 所有 CPU 解码器必须提供统一的输出规整层，保证与硬件路径在像素值/色彩转换上的验收容差内一致
 
 #### 7.3.1 HEVC 的 CPU 兜底：libde265
@@ -552,7 +552,7 @@ enum
     IVP_LOAD_CODEC_AV1 = 14,
     IVP_LOAD_CODEC_HEVC = 15,
     IVP_LOAD_CODEC_PNG = 16,
-    IVP_LOAD_CODEC_WEBP = 17
+    IVP_LOAD_CODEC_WEBP = 17    /* SDK 保留；插件不实现 */
 };
 ```
 
@@ -569,7 +569,7 @@ enum
 | AVIF/HEIF grid | grid cell（独立 AV1/HEVC 帧） | 可选 `thmb` 缩略项 | 按 cell 解码，视口只覆盖所需 cell |
 | AVIF/HEIF 单帧 | 无（整帧） | 可选 `thmb` | 预算内整帧缓存；否则预瓦片 |
 | DICOM WSI | 帧（Supplement 145 tile） | 无（同一切片各层的文件由宿主各自实例化） | 按帧解码，`TILED_FULL`/`TILED_SPARSE` 映射瓦片（13.2.3） |
-| JPEG/PNG/WebP | 无（整帧） | 无 | 6.3 受限降级 |
+| JPEG/PNG | 无（整帧） | 无 | 6.3 受限降级 |
 
 ### 13.2 BigTIFF 解码方案
 
@@ -751,7 +751,7 @@ DICOM WSI（Supplement 145）把一张切片切成二维帧网格，每个文件
 | JPEG XL | preview/DC/低渐进层，`APPROXIMATE` | 预算内整帧缓存/内存金字塔；否则预瓦片 | `NEEDS_PRETILE`；不静默整幅解 |
 | AVIF/HEIF grid | 抽样 cell 或 `thmb` | 只解覆盖视口的 cell + 选层 | 减少并发 cell、降级或返回预算诊断 |
 | AVIF/HEIF 非 grid | `thmb`/整帧低质量 | 预算内整帧缓存/内存金字塔；否则预瓦片 | `NEEDS_PRETILE` |
-| JPEG/PNG/WebP | 6.3 稀疏采样 | 预算内整帧 | 6.3 受限降级 |
+| JPEG/PNG | 6.3 稀疏采样 | 预算内整帧 | 6.3 受限降级 |
 
 原则：
 
@@ -769,7 +769,7 @@ DICOM WSI（Supplement 145）把一张切片切成二维帧网格，每个文件
 | OME-TIFF | 是 | 是 | v0.3 |
 | DICOM WSI（JPEG / J2K / HTJ2K） | 是（帧=瓦片，`TILED_FULL`/`TILED_SPARSE`） | 单文件单层；多文件金字塔由宿主按层各开实例（13.2.3） | v0.4 ✅ |
 | JP2 / J2K / JPH | codestream tile | DWT resolution levels | v0.3 |
-| JPEG / PNG / WebP | 否 | 否 | 降级路径（受限，见 6.3） |
+| JPEG / PNG | 否 | 否 | 降级路径（受限，见 6.3） |
 | JPEG XL（裸码流/容器） | 否（仅 preview/DC/渐进） | preview/DC/渐进 | v0.4 基础路径；group-selective 待 v0.5 评估 |
 | AVIF/HEIF grid | 是（grid cell） | 可选 `thmb` | v0.4 |
 | AVIF/HEIF 非 grid | 否 | 可选 `thmb` | v0.4（预算内/预处理） |
@@ -789,7 +789,7 @@ DICOM WSI（Supplement 145）把一张切片切成二维帧网格，每个文件
 | JPEG XL | 无通用固定功能 | libjxl | v0.4 整帧/预览/预算内金字塔；v0.5 评估 group-selective |
 | AV1（AVIF 单帧/grid cell） | D3D11/D3D12 Video（驱动支持时）；可选 NVDEC | dav1d（已接，见 §7.3.2） | v0.4；grid 可逐 cell 回退 |
 | HEVC（HEIF 单帧/grid cell） | D3D11/D3D12 Video（驱动支持时）；可选 NVDEC | libde265（已接，见 §7.3.1） | v0.4 按许可策略接入（当前静态依赖 LGPL-3.0） |
-| PNG/WebP | 无通用固定功能 | 各 CPU 解码器 | 非十亿像素主路径 |
+| PNG | 无通用固定功能 | CPU（stb） | 非十亿像素主路径 |
 
 说明：硬件支持以运行期能力探测为准，不以 codec 名称静态假定；任何一行在探测失败或单块失败时都必须能回退 CPU。
 
@@ -930,7 +930,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 | P2-1 ◐ | JPEG 2000/HTJ2K 缺位：`source.cpp` 原先直接返回不支持 | 已完成第一步（容器与分级探测）：`src/format_jpeg2000.*` 解析 JP2 box / 裸 codestream、`SIZ`/`COD` 与 SOT tile-part 索引，DWT 分辨率层映射成契约层（`RESOLUTION_LEVELS` + `footprint = 2^r`），`PROBE`/`OPEN` 不解像素。已完成第二步（OpenJPEG 像素）：`third_party/openjpeg`（v2.5.3 子模块）+ `src/decode/decoder_openjpeg.*` 以 CPU 后端注册，适配器拼“主头 + 该 tile 的 tile-part + `EOC`”迷你码流交给 `opj_get_decoded_tile`（`opj_decode` 按整幅 grid 返回，不可用于单 tile），按层设 `opj_set_decoded_resolution_factor`；`DecodeBlockRequest` 为此加 `resolution_reduction`/`tile_index`；16 位夹具与 ffmpeg `rgb48be` 逐通道比对（max ≤ 2）、level 0/3/6 尺寸与重复一致性已进 `ctest`（5/5）。已完成第三步（HTJ2K 像素）：`third_party/openjph`（`0.33.0` 子模块）+ `src/decode/decoder_openjph.*` 只声称 `IVP_LOAD_CODEC_HTJ2K`，因 OpenJPH 无 tile/ROI 选择，适配器改为“整层缩小图解码（`restrict_input_resolution`）+ 按 `(tx,ty)` 裁剪 + 同层缓存”，层像素/码流超预算返回 `OUT_OF_MEMORY` → 会话层 `NEEDS_PRETILE`；`j2k_ht.jph` 可逆夹具 12 tile 拼回整幅与源逐通道完全一致（容差 0），见 §7.3.4。已完成第四步（TIFF 内嵌 J2K/HTJ2K）：`LocateJpeg2000Payload` 在内存里按 box 长度定位 `jp2c` 并读 `SIZ`，`TiffAdapter::DecodeJpeg2000Tile` 把每个 TIFF tile 当单 tile 码流交给 OpenJPEG/OpenJPH（按 `Rsiz` 选后端），校验码流宽高与 TIFF tile 尺寸一致；`tiff_j2k.tif`（33005）12 个 tile 拼回整幅与源完全一致，`tiff_j2k_ycbcr.tif`（33003，样本本身是 RGB）按“标签 + photometric 一致才做 sYCC”的规则严格相等。已完成第五步（色彩/调色板/区域）：`colr`（enumCS 16/17/18）、`cdef`（Typ 1 alpha，Typ 2 拒绝）、`pclr`/`cmap`（单索引展开）解析进 `Jpeg2000Header` 并经 `DecodeBlockRequest` 透传，sYCC 按 T.800 附录 E 逆变换（`j2k_rgb16.jp2` 改标 enumCS 18 后与测试内独立算出的期望值逐通道差 0），视口裁剪走 `DecodeRegion` → `opj_set_decode_area`（全层窗口解码与整 tile 裁剪逐字节一致），最粗层 tile 不足 1 样本时改走整层解码 + 裁剪（`kWholeImageTile`）。剩余：ICC（method 2）、DICOM WSI 分片、JPEG XL。契约无需再改：`sdk-v1.4.0` 已给出 `IVP_LOAD_CONTAINER_JPEG2000 = 4`、`IVP_LOAD_CODEC_JPEG2000 = 11`、`HTJ2K = 12`、`IVP_LOAD_LEVEL_RESOLUTION_LEVELS = 0x4`、`IVP_LOAD_LEVEL_PREVIEW_AVAILABLE = 0x20`（旧文本称「4 空缺 / 11、12 空缺」已过时） |
 | P2-2 ◐ | SVS/OME-TIFF/DICOM WSI 的层语义与内嵌 J2K | SVS/OME-TIFF 层语义已做（§13.2.2）：IFD 链页与 SubIFD 层分开计数、页数 > 1 置 `IVP_LOAD_SOURCE_MULTI_PAGE`；`ClassifyPages` 依 `ImageDescription` 识别 Aperio（`Aperio`/`|AppMag`）并丢弃 `label`/`macro`/`thumbnail` 页（最大页永不丢），识别 `<OME ` 并把同几何的 plane 页折叠为一层；普通多页 TIFF 不过滤。TIFF 内嵌 J2K/HTJ2K 像素已接（`format_tiff` 33004/33005/34712：每 tile 一份 JP2/JPH，`LocateJpeg2000Payload` 定位码流后按 `Rsiz` 路由后端；33003 已按 sYCC 解，仅当 photometric 声明 YCbCr 时生效）。DICOM WSI 分片已完成（§13.2.3）：`src/format_dicom.*` 解析 Part 10（显式/隐式 VR、文件元组取传输语法）、Image Pixel Module（`Rows`/`Columns`/`SamplesPerPixel`/`BitsAllocated`/`NumberOfFrames`/`TotalPixelMatrixColumns`/`Rows`）、`TILED_FULL`/`TILED_SPARSE`（`(5200,9230)` → `(0048,021E)/(0048,021F)` 反查坐标，缺帧补黑）与帧=瓦片映射；未压缩帧直读，封装帧（JPEG baseline / JPEG 2000 / HTJ2K）走 `DecodeBlockRequest` 接缝并以 `tile_index = kWholeImageTile` 指定整帧；一文件=一层，容器报 `IVP_LOAD_CONTAINER_UNKNOWN`；`imageloader_dicom_test` 覆盖未压缩全铺/稀疏空洞/HTJ2K 逐像素/JP2 几何与七类拒绝。仍缺：多文件层聚合、Aperio `MPP`/OME `PhysicalSizeX`/DICOM `PixelSpacing` 的物理尺度（需先给 SDK 加字段）、未压缩 `YBR_FULL_422`、真正的通道合并 |
 | P2-3 ✅ | stripped TIFF 无自建内存金字塔 | 已完成：`format_tiff.cpp` 为单 IFD、非 tiled、`tiles_x = 1` 的行带文件追加 1/2、1/4、1/8 三级内存层（`kSyntheticMaxShift = 3`、`kSyntheticMinDimension = 256`、`kSyntheticStripBudget = 64 MiB`），层几何取「整幅宽 × (行带高 >> shift)」，`DecodeSyntheticTile` 按输出行带定位源行带、逐条走源级 `DecodeTile` 并做 `2^shift × 2^shift` 盒式均值，右/下边缘按实际覆盖缩小除数；合成层不带 `IVP_LOAD_LEVEL_NATIVE_PYRAMID`/`IVP_LOAD_SOURCE_NATIVE_PYRAMID`，`EnsureTileIndex` 直接成功、`GetTileLocation` 明确报无文件位置，tiled/planar/行带超预算/小图不生成。测试：`decode_test` 用 1027×1027（strip 16 行、奇数边）验证级数 3、半级/四级几何与 `tiles_y`、半级与边缘块等于 2×2 盒式均值（容差 1）、四级等于 4×4 均值、越界瓦片拒绝，以及 `READ_VIEW` 四分之一视口落到 level 2；tiled 1024² 与 128² 仍单层。详见 §13.2.1 |
-| P2-4 ◐ | JPEG XL/AVIF/HEIF/WebP 与 `NEEDS_PRETILE` 路径 | AVIF/HEIF 与 dav1d 已完成（P1-8）；JPEG XL 容器与 SizeHeader 探测已完成（`format_jpegxl.*`，`PROBE` 不解 group，`jxlp` 按序号拼接，无 libjxl 后端时 `UNSUPPORTED`）；剩余 `decoder_libjxl.cpp`、ImageMetadata 位深/alpha/preview 字段、WebP 与 `thmb` 预览 |
+| P2-4 ◐ | JPEG XL/AVIF/HEIF 与 `NEEDS_PRETILE` 路径（WebP 已移出范围） | AVIF/HEIF 与 dav1d 已完成（P1-8）；JPEG XL 容器与 SizeHeader 探测已完成（`format_jpegxl.*`，`PROBE` 不解 group，`jxlp` 按序号拼接，无 libjxl 后端时 `UNSUPPORTED`）；JPEG XL 像素已接（`src/decode/decoder_libjxl.*`，位流 LSB 优先、整帧解码后按视口裁剪、超预算 `NEEDS_PRETILE`）。**WebP 已移出支持范围**：画布上限 16383×16383、无 tile/无金字塔/无分辨率层，只可能是整帧降级，`source.cpp` 不再有 RIFF/`WEBP` 分支（`.webp` 按无法识别的容器拒绝），libwebp 子模块登记与 CMake 选项一并删除，SDK 的 `IVP_LOAD_CONTAINER_WEBP`/`IVP_LOAD_CODEC_WEBP` 常量保留但不实现。剩余：ImageMetadata 位深/alpha/preview 字段与 `thmb` 预览 |
 
 **P3（发布与文档）**：`package_imageloader_plugin` 打包目标与 LICENSE 汇总；`shaders/` 随 P1-2 落地；许可门禁策略未定，先不照抄 imagegl-plugin 的 licchk 流程。
 

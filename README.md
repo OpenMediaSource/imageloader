@@ -87,7 +87,7 @@ HEVC 的可解码性不依赖硬件：软件后端 `src/decode/decoder_hevc_cpu.
 | AVIF/HEIF 非 grid | 同上 | 整帧预算内缓存；超预算返回 `NEEDS_PRETILE`（`thmb` 暂未用于预览） | v0.4 |
 | 裸 HEVC 单图（`.265/.hevc`） | CPU libde265（已接）+ 可选 D3D 硬件（实验） | 无随机访问；整帧预算内解码，超预算返回 `NEEDS_PRETILE`（见设计文档 6.3） | 降级路径 |
 | DICOM WSI（Part 10，TILED_FULL/TILED_SPARSE） | 未压缩 / 封装 JPEG baseline / JPEG 2000 / HTJ2K（复用既有后端） | 一个文件算一层，帧按共享/逐帧位置映射成瓦片；无原生金字塔，多文件金字塔留后续 | v0.4 |
-| JPEG / PNG / WebP | CPU | 无原生分块，受限降级（见设计文档 6.3） | 降级路径 |
+| JPEG / PNG | CPU | 无原生分块，受限降级（见设计文档 6.3） | 降级路径 |
 
 BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG 2000 按 decode area + resolution factor 只解视口相关 tile。JPEG XL 与非 grid AVIF/HEIF 没有可用的通用 ROI：插件不会每帧静默整帧解码，超预算时用 `APPROXIMATE`（DRAFT）或 `NEEDS_PRETILE`（NORMAL/HIGH）明确回报；group-selective 与离线预瓦片列在 v0.5 评估。HEVC 专利许可策略需在发布前单独确认。
 
@@ -131,7 +131,9 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 - 畸形容器有界拒绝：目录链/SubIFD 环用 visited + 限深处理，`tiles_x*tiles_y*planes` 有上限，越界瓦片偏移返回 `IVP_STATUS_IO_ERROR`、谎报的瓦片字节数返回 `IVP_STATUS_OUT_OF_MEMORY`，不会先按声明长度分配内存。
 - JPEG XL 只做到容器与头部：`format_jpegxl.*` 认签名 box（`JXL ` + `0D 0A 87 0A`）与裸 codestream（`FF 0A`），box 遍历按各自长度推进并校验（`lbox==1` 读 64 位 XLBox、`lbox==0` 到文件尾），`jxlc` 与 `jxlp`（按序号拼接、要求最后一段标记唯一）取出 codestream，`jxll` 只接受 5/10；SizeHeader 按 18181-1 位序解析（位流字节内 **LSB 优先**，用 `bit_reader_lsb.h`，不能复用 HEVC/AV1 的 MSB 读取器；`small` 形式 `(u(5)+1)*8`、一般形式 2 位选择器 + 9/13/18/30 位偏置值、`ratio` 非 0 时按固定比例表导出宽度）。`PROBE`/`OPEN` 不解任何 group，源按单层单块无随机访问建模，超预算返回 `NEEDS_PRETILE`；**像素解码要等 libjxl 后端**，在此之前 `READ_TILE`/`READ_VIEW` 明确返回不支持。
 
-尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的 DC/预览金字塔与 ImageMetadata（位深/alpha/preview，像素解码已由 libjxl 后端提供）、J2K 的 ICC（`colr` method 2）色彩管理、DICOM WSI 分片、WebP、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+尚未实现：默认启用的硬件像素解码（D3D11 设备与接缝已就位，HEVC 管线实验开关默认关、AV1 位流解析未写，JPEG 无 D3D profile；D3D12 只有能力探测接缝，解码提交与 NVDEC/NVJPEG 都还没有）、JPEG XL 的 DC/预览金字塔与 ImageMetadata（位深/alpha/preview，像素解码已由 libjxl 后端提供）、J2K 的 ICC（`colr` method 2）色彩管理、渐进细化（先 DRAFT 再补细节）、持久化预瓦片、GPU 纹理缓存；`GPU` 预算字段已进契约并在 `INFO` 回传 `gpu_peak_bytes`，但还没有后端会花它；TIFF Deflate 仅在构建时找到 zlib 后启用。契约结构体仍以 SDK 发布的 `loader_contract.h` 为准，许可证门禁策略待定。
+
+**不做 WebP**：WebP 的画布上限是 16383×16383，没有 tile、没有金字塔、也没有分辨率层，天然进不了“十亿像素 + 按瓦片取数”这条主线；为它维护一份 libwebp 子模块与一个“整帧解码后裁剪”的降级分支，收益低于成本。插件不再识别 RIFF/`WEBP`，这类文件按“无法识别的容器”拒绝，解码交给宿主自带的 WebP 支持。SDK 里的 `IVP_LOAD_CONTAINER_WEBP`/`IVP_LOAD_CODEC_WEBP` 常量保留但插件不实现，与 PNG 之外的其它降级格式同处理（PNG 仍保留，因为它是无依赖的轻量单图格式）。
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
