@@ -603,9 +603,28 @@ namespace imageloader
                 }
             }
         }
+        const uint32_t proportional = chosen;
+        // A DRAFT frame is the first half of a two-stage hand-off: the host shows
+        // it while the gesture is still moving and then asks again at NORMAL with
+        // a newer view_id. Making that first stage actually cheaper on sources
+        // that carry real levels (J2K resolution levels, the JPEG XL DC step, an
+        // AVIF/HEIF thmb item) means allowing one level coarser than the
+        // proportional rule -- but only while the upscale stays within 2x, since
+        // past that the draft is unreadable and the saving is not worth the wait.
+        if (request.quality == IVP_LOAD_QUALITY_DRAFT &&
+            chosen + 1 < source.LevelCount())
+        {
+            const LevelInfo& coarser = source.Level(chosen + 1);
+            const double fx = static_cast<double>(coarser.width) /
+                static_cast<double>(base.width);
+            const double fy = static_cast<double>(coarser.height) /
+                static_cast<double>(base.height);
+            const double f = std::min(fx, fy);
+            if (f > 0.0 && f < 1.0 && scale / f <= 2.0)
+                chosen = chosen + 1;
+        }
         const LevelInfo& level = source.Level(chosen);
         plan.level = chosen;
-
         const double lx_scale = static_cast<double>(level.width) /
             static_cast<double>(base.width);
         const double ly_scale = static_cast<double>(level.height) /
@@ -711,8 +730,17 @@ namespace imageloader
         if (request.quality == IVP_LOAD_QUALITY_DRAFT &&
             request.filter == IVP_LOAD_FILTER_AUTO)
             eff = IVP_LOAD_FILTER_NEAREST;
-        if (request.quality == IVP_LOAD_QUALITY_DRAFT)
+        // DRAFT is only an approximation when it actually gave up something: a
+        // coarser level than the proportional rule, an upscaled frame, or a
+        // shrunk view sampled with NEAREST. A DRAFT request that lands on the
+        // same level at 1:1 is the final answer, and claiming APPROXIMATE there
+        // would send the host off to ask a second time for nothing.
+        if (request.quality == IVP_LOAD_QUALITY_DRAFT &&
+            (chosen != proportional || plan.upscaled ||
+                std::max(plan.footprint_x, plan.footprint_y) > 1.0 + 1e-9))
+        {
             plan.info_flags |= IVP_LOAD_INFO_APPROXIMATE;
+        }
         plan.effective_filter = eff;
 
         // Adjacent-level blend (§8.2): a pyramid level picked for a shrinking

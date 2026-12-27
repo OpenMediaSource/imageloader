@@ -877,6 +877,101 @@ namespace
         std::error_code remove_error;
         std::filesystem::remove(path, remove_error);
     }
+    // N-7: DRAFT is the first half of a two-stage hand-off. The first frame may
+    // step one level coarser than the proportional rule (bounded by a 2x
+    // upscale), and the host is expected to re-ask at NORMAL once the viewport
+    // stops moving. A DRAFT that lands on the same level at 1:1 must not claim
+    // APPROXIMATE, or the host would re-ask for an identical frame.
+    void TestDraftStages()
+    {
+        const uint32_t width = 48;
+        const uint32_t height = 48;
+        const std::vector<uint8_t> source = MakeGradient(width, height);
+        std::string error;
+        const std::vector<uint8_t> codestream = EncodeImage(width, height,
+            source.data(), source.size(), false, false, false, 1.0f, error);
+        if (codestream.empty())
+        {
+            std::printf("FAIL DRAFT stages: encode failed (%s)\n", error.c_str());
+            ++g_failures;
+            return;
+        }
+        const std::string path = TempPath("jxl_draft_stages.jxl");
+        WriteFile(path, MakeContainer(codestream));
+
+        std::shared_ptr<Source> opened;
+        CheckStatus(Source::Open(path, kDefaultCacheBytes, opened, error),
+            IVP_STATUS_OK, "DRAFT stages source opens", error);
+        if (opened == nullptr)
+            return;
+
+        const auto plan_view = [&](uint32_t dst_w, uint32_t dst_h, uint32_t quality,
+                                   ViewPlan& plan, const char* what) {
+            IvpLoadViewRequest request{};
+            request.struct_size = sizeof(request);
+            request.src_width = static_cast<double>(width);
+            request.src_height = static_cast<double>(height);
+            request.dst_width = dst_w;
+            request.dst_height = dst_h;
+            request.format = IVP_FORMAT_RGB8;
+            request.quality = quality;
+            return CheckStatus(PlanView(*opened, request, plan, error),
+                IVP_STATUS_OK, what, error);
+        };
+
+        // 48x48 into 7x7 is about 1/6.9: the proportional rule has to stay on
+        // level 0 (its footprint 1/8 is coarser than the request), while DRAFT
+        // takes the DC step because 0.125 upscaled by 1.17 is still readable.
+        ViewPlan normal{};
+        plan_view(7, 7, IVP_LOAD_QUALITY_NORMAL, normal, "normal stage plan");
+        CheckEqual(normal.level, 0, "normal stage stays at full resolution");
+        Check((normal.info_flags & IVP_LOAD_INFO_APPROXIMATE) == 0,
+            "normal stage is not approximate");
+        ViewPlan draft{};
+        plan_view(7, 7, IVP_LOAD_QUALITY_DRAFT, draft, "draft stage plan");
+        CheckEqual(draft.level, 1, "draft stage drops to the DC level");
+        Check((draft.info_flags & IVP_LOAD_INFO_APPROXIMATE) != 0,
+            "draft stage is approximate");
+        CheckEqual(draft.effective_filter, IVP_LOAD_FILTER_NEAREST,
+            "draft stage samples nearest");
+
+        const auto render = [&](const ViewPlan& plan, const char* what) {
+            std::vector<uint8_t> pixels(static_cast<size_t>(plan.out_width) *
+                plan.out_height * 3);
+            IvpLoadViewInfo info{};
+            const std::function<bool()> none;
+            error.clear();
+            CheckStatus(RenderView(*opened, plan, nullptr, pixels.data(),
+                            static_cast<size_t>(plan.out_width) * 3, info, none,
+                            none, error),
+                IVP_STATUS_OK, what, error);
+            bool painted = false;
+            for (uint8_t value : pixels)
+            {
+                if (value != 0)
+                {
+                    painted = true;
+                    break;
+                }
+            }
+            Check(painted, what);
+        };
+        render(draft, "draft stage renders");
+        render(normal, "normal stage renders");
+
+        // A near-full-size DRAFT cannot afford the 1/8 step (that would be a 7x
+        // upscale), so it keeps level 0 and, being pixel-exact at 1:1, must not
+        // report APPROXIMATE.
+        ViewPlan close{};
+        plan_view(width, height, IVP_LOAD_QUALITY_DRAFT, close,
+            "1:1 draft plan");
+        CheckEqual(close.level, 0, "1:1 draft keeps full resolution");
+        Check((close.info_flags & IVP_LOAD_INFO_APPROXIMATE) == 0,
+            "1:1 draft is not approximate");
+
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+    }
 #endif
 
     void TestAdapterWithoutBackend()
@@ -959,6 +1054,8 @@ int main()
     TestDcLevel(false);
     TestDcLevel(true);
     TestDcViewportPlan();
+    // N-7: the DRAFT stage of the two-stage hand-off.
+    TestDraftStages();
 #endif
     TestAdapterWithoutBackend();
 
