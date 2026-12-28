@@ -114,6 +114,13 @@ if(NOT IMAGELOADER_WITH_D3D12)
     list(REMOVE_ITEM IMAGELOADER_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d12.cpp)
 endif()
+if(NOT IMAGELOADER_WITH_D3D11 AND NOT IMAGELOADER_WITH_D3D12)
+    list(REMOVE_ITEM IMAGELOADER_SRC
+        # Same reason as hevc_parser.cpp: the DXVA_PicParams_AV1/DXVA_Tile_AV1
+        # filler belongs to the hardware backends, and the AV1 syntax itself stays
+        # in src/parser/av1_parser.cpp which builds everywhere.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/av1_dxva.cpp)
+endif()
 
 add_library(imageloader_core STATIC ${IMAGELOADER_SRC})
 target_include_directories(imageloader_core PUBLIC
@@ -147,20 +154,31 @@ if(IMAGELOADER_WITH_D3D12)
     message(STATUS "imageloader: D3D12 Video backend seam enabled")
 endif()
 
-# The HEVC decode path is complete but not verified end to end: on the machine it
-# was developed on the driver accepts every submission with S_OK and writes a
-# blank surface, so advertising it would replace "CPU did it" with "hardware
-# silently returned black". Claims therefore stay off until a machine decodes
-# (design §7.2.2). Turn this on only to finish that verification on real hardware.
-option(IMAGELOADER_D3D11_EXPERIMENTAL_DECODE
-    "Let the D3D11 backend claim HEVC (only for verifying on hardware that decodes)" OFF)
-if(IMAGELOADER_D3D11_EXPERIMENTAL_DECODE AND NOT IMAGELOADER_WITH_D3D11)
+# The submission path is complete for both codecs but not verified end to end on
+# hardware that decodes: on the machine it was developed on the driver accepts
+# every HEVC submission with S_OK and writes a blank surface, so advertising it
+# would replace "CPU did it" with "hardware silently returned black" (design
+# §7.2.2). Each codec therefore has its own claim switch, and either stays off
+# until a machine is found that really decodes it.
+option(IMAGELOADER_D3D11_DECODE_HEVC
+    "Let the D3D11 backend claim HEVC blocks (only for hardware that decodes)" OFF)
+option(IMAGELOADER_D3D11_DECODE_AV1
+    "Let the D3D11 backend claim AV1 Profile 0 blocks (only for hardware that decodes)" OFF)
+if(IMAGELOADER_D3D11_DECODE_HEVC AND NOT IMAGELOADER_WITH_D3D11)
     message(FATAL_ERROR
-        "IMAGELOADER_D3D11_EXPERIMENTAL_DECODE needs IMAGELOADER_WITH_D3D11=ON")
+        "IMAGELOADER_D3D11_DECODE_HEVC needs IMAGELOADER_WITH_D3D11=ON")
 endif()
-if(IMAGELOADER_D3D11_EXPERIMENTAL_DECODE)
-    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D11_EXPERIMENTAL_DECODE=1)
-    message(STATUS "imageloader: D3D11 backend will claim HEVC (experimental)")
+if(IMAGELOADER_D3D11_DECODE_AV1 AND NOT IMAGELOADER_WITH_D3D11)
+    message(FATAL_ERROR
+        "IMAGELOADER_D3D11_DECODE_AV1 needs IMAGELOADER_WITH_D3D11=ON")
+endif()
+if(IMAGELOADER_D3D11_DECODE_HEVC)
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D11_DECODE_HEVC=1)
+    message(STATUS "imageloader: D3D11 backend will claim HEVC")
+endif()
+if(IMAGELOADER_D3D11_DECODE_AV1)
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D11_DECODE_AV1=1)
+    message(STATUS "imageloader: D3D11 backend will claim AV1 Profile 0")
 endif()
 
 if(EXISTS "${IMAGELOADER_THIRD_PARTY}/stb/stb_image.h")
@@ -570,6 +588,17 @@ if(IMAGELOADER_BUILD_TESTS)
             IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
         add_test(NAME imageloader_hevc_test COMMAND imageloader_hevc_test)
     endif()
+
+    # AV1 syntax only: no decoder involved, so it runs everywhere and pins the
+    # header fields the D3D11 submission copies.
+    add_executable(imageloader_av1_test tests/av1_test.cpp)
+    target_include_directories(imageloader_av1_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_av1_test PRIVATE imageloader_core ImagePluginSdk)
+    target_compile_definitions(imageloader_av1_test PRIVATE
+        IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME imageloader_av1_test COMMAND imageloader_av1_test)
 
     add_executable(imageloader_isobmff_test tests/isobmff_test.cpp)
     target_include_directories(imageloader_isobmff_test PRIVATE

@@ -104,6 +104,15 @@ namespace imageloader
         bool Lost();
         void MarkLost();
 
+        // Something the decode path noticed but must not treat as a failure:
+        // today that is a driver that reports success and then hands back an
+        // all-zero surface (measured on Intel HD Graphics 530 for HEVC). The
+        // block is served — the pixels are just wrong — so the honest place for
+        // it is INFO and the log, not hardware_fallbacks.
+        void NoteWarning(const std::string& warning);
+        std::string LastWarning();
+        uint32_t WarningCount();
+
     private:
         GpuContext();
         ~GpuContext();

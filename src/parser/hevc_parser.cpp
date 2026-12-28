@@ -49,6 +49,20 @@ namespace imageloader
         out.bitstream.clear();
         out.slices.clear();
 
+        // HEVC has no picture-parameter buffer: the driver parses VPS/SPS/PPS out
+        // of the bitstream itself, so they travel with the slices, in front of
+        // them, each behind a 4-byte start code. Leaving them out makes a strict
+        // driver reject the whole submission (E_INVALIDARG from
+        // SubmitDecoderBuffers, measured on Intel UHD Graphics 630).
+        const auto emit_nal = [&out](const NalSpan& nal)
+        {
+            out.bitstream.push_back(0);
+            out.bitstream.push_back(0);
+            out.bitstream.push_back(0);
+            out.bitstream.push_back(1);
+            out.bitstream.insert(out.bitstream.end(), nal.data, nal.data + nal.size);
+        };
+
         for (const NalSpan& nal : nals)
         {
             if (nal.size < 2)
@@ -57,11 +71,17 @@ namespace imageloader
             const uint8_t* payload = nal.data + 2;
             const size_t payload_size = nal.size - 2;
 
+            if (type == kNalVps)
+            {
+                emit_nal(nal);
+                continue;
+            }
             if (type == kNalSps)
             {
                 if (!ParseHevcSpsNal(nal.data, nal.size, sps, error))
                     return false;
                 have_sps = true;
+                emit_nal(nal);
                 continue;
             }
             if (type == kNalPps)
@@ -69,10 +89,11 @@ namespace imageloader
                 if (!ParseHevcPpsNal(nal.data, nal.size, pps, error))
                     return false;
                 have_pps = true;
+                emit_nal(nal);
                 continue;
             }
             if (!IsHevcVcl(type))
-                continue; // VPS/AUD/SEI/EOS carry nothing the driver needs here
+                continue; // AUD/SEI/EOS carry nothing the driver needs here
 
             if (!have_sps || !have_pps)
             {

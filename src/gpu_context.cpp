@@ -49,6 +49,8 @@ namespace imageloader
         ID3D11VideoContext* video_context = nullptr;
         uint64_t bytes = 0;
         uint64_t peak = 0;
+        std::string warning;
+        uint32_t warnings = 0;
     };
 
     namespace
@@ -342,5 +344,24 @@ namespace imageloader
         state_->video = nullptr;
         state_->context = nullptr;
         state_->device = nullptr;
+    }
+
+    void GpuContext::NoteWarning(const std::string& warning)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->warning = warning;
+        ++state_->warnings;
+    }
+
+    std::string GpuContext::LastWarning()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->warning;
+    }
+
+    uint32_t GpuContext::WarningCount()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->warnings;
     }
 } // namespace imageloader

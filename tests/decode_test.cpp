@@ -20,6 +20,7 @@
 #include "tile_cache.h"
 #include "view_renderer.h"
 #ifdef IMAGELOADER_HAS_D3D11
+#include "decoder_d3d11.h"
 #include "gpu_context.h"
 #endif
 #ifdef IMAGELOADER_HAS_D3D12
@@ -1707,6 +1708,41 @@ int main()
             "D3D11 exposes no JPEG decoder profile");
         Check(!gpu.AcceptsBlock(IVP_LOAD_CODEC_JPEG, 256, 256),
             "D3D11 refuses a JPEG block, so JPEG stays on the CPU path");
+
+        // AV1 is a property of the adapter, so the profile is reported. The
+        // claim is a property of the build: the two decode switches are what
+        // decides it, one per codec.
+        std::printf("d3d11 backend: AV1 Profile0 profile %s, HEVC Main profile %s\n",
+            gpu.HasProfile(IVP_LOAD_CODEC_AV1) ? "exposed" : "absent",
+            gpu.HasProfile(IVP_LOAD_CODEC_HEVC) ? "exposed" : "absent");
+        {
+            const std::shared_ptr<imageloader::IDecodeBackend> d3d11 =
+                imageloader::CreateD3d11Backend();
+            Check(d3d11 != nullptr, "the D3D11 backend constructs");
+            Check(d3d11->Kind() == IVP_LOAD_BACKEND_HARDWARE,
+                "the D3D11 backend reports HARDWARE");
+            Check(!d3d11->SupportsPixels(IVP_LOAD_CODEC_JPEG),
+                "the D3D11 backend never claims JPEG");
+#ifndef IMAGELOADER_D3D11_DECODE_AV1
+            Check(!d3d11->SupportsPixels(IVP_LOAD_CODEC_AV1),
+                "AV1 claims stay off unless IMAGELOADER_D3D11_DECODE_AV1 is on");
+            imageloader::DecodeBlockRequest av1_request;
+            av1_request.codec = IVP_LOAD_CODEC_AV1;
+            imageloader::DecodedTile av1_tile;
+            std::string av1_error;
+            Check(d3d11->DecodePixels(av1_request, av1_tile, av1_error) ==
+                    IVP_STATUS_UNSUPPORTED,
+                "a direct AV1 decode is refused while the switch is off");
+            Check(av1_error.find("compiled out") != std::string::npos,
+                "the AV1 refusal names the switch that would enable it");
+            Check(av1_tile.pixels.empty(),
+                "a refused AV1 decode produces no pixels");
+#endif
+#ifndef IMAGELOADER_D3D11_DECODE_HEVC
+            Check(!d3d11->SupportsPixels(IVP_LOAD_CODEC_HEVC),
+                "HEVC claims stay off unless IMAGELOADER_D3D11_DECODE_HEVC is on");
+#endif
+        }
 
         IvpLoadInstanceDesc info{};
         Check(ReadInstanceInfo(session, handle, info), "D3D11 INFO succeeds");
@@ -4087,7 +4123,7 @@ int main()
                 IvpLoadInstanceDesc hinfo{};
                 Check(ReadInstanceInfo(session, hv, hinfo),
                     "HEVC INFO succeeds");
-#ifndef IMAGELOADER_D3D11_EXPERIMENTAL_DECODE
+#ifndef IMAGELOADER_D3D11_DECODE_HEVC
                 Check((hinfo.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
                     "default build advertises no HEVC hardware decode");
 #endif
