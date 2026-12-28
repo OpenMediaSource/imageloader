@@ -728,6 +728,9 @@ namespace imageloader
                 : height;
             if (!CropToDisplay(display_width, display_height, out, error))
                 return IVP_STATUS_UNSUPPORTED;
+            // Counted only now: a crop that fails did not serve the block, and a
+            // counter that moved for a refusal would be another fake success.
+            GpuContext::Instance().NoteDecode();
             return IVP_STATUS_OK;
         }
 

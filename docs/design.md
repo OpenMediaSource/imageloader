@@ -369,6 +369,17 @@ N-11c 在 D3D12 上补齐了真实提交（`src/decode/decoder_d3d12.cpp`），H
 - 依赖面同步：`src/parser/hevc_parser.*` 与 `src/decode/av1_dxva.*` 去掉 `<d3d11.h>`（DXVA 结构与 `windows.h` 即可），`src/source.cpp` 与 `tests/decode_test.cpp` 的宏改到 `IMAGELOADER_HAS_D3D12`。
 - 影响：只有 D3D12 一条硬件路径，`build`（CPU-only）与 `build-d3d12` 两套构建是唯一验收组合；D3D11 时代“同机 D3D11 可用但 D3D12 不可用”的机器（如 HD 530）现在直接走 CPU，不再有第二条硬件路径可试。
 
+#### 7.2.4 统计与可观测口径（N-11d）
+
+硬件路径的每个数字都必须指向真实发生过的事，N-11d 把四个计数器与 INFO 的口径一起钉住：
+
+- **`gpu_peak_bytes`（契约字段）**：只由 `GpuContext::AddBytes/ReleaseBytes` 记账，收支都走同一条路径——输出 `NV12` 纹理、回读堆、解码 scratch 在 `DecodePicture` 里成组加上，成功或任一步失败都在退出前成组减掉，所以峰值等于“单次提交的瞬时占用”，稳态 `Bytes()` 恒为 0。当前没有后端长期占用 GPU 预算（P1-4 的纹理缓存才需要），所以这个字段在只有 CPU 后端时的 0 是真实值，不是没接线。
+- **`Decodes()`（仅内部可观测）**：`D3d12Backend` 只在整幅画面走完提交、回读、NV12→RGBA、显示裁剪之后调一次 `NoteDecode()`；失败、被开关拒绝、裁剪越界都不计数。契约没有“解码次数”字段，这个计数器是 `decode_test` 与探测器证明“后端真干过活”的唯一依据，也是把 `SupportsPixels` 的声称与实际动作对齐的证据。
+- **`WarningCount()/LastWarning()`**：只记“驱动收下提交却交回全 0 表面”这一类**不算失败**的事件（§7.2.2），不改状态、不计 `hardware_fallbacks`、不让 `backend_active` 变。
+- **`backend_active`/`hardware_fallbacks`/`IVP_LOAD_CAP_HARDWARE_DECODE`**：三者分别取 `BackendSet::LastBackend()`、`BackendSet::Fallbacks()`、`HasHardwareBackend()`；未声称的块、宿主首选了未注册后端，都不进 `hardware_fallbacks`（不是硬件失败）。
+- **验收断言**（`tests/decode_test.cpp`）：D3D12 构造块打印 `d3d12 stats: decodes/warnings/peak/live` 并在开关关闭时断言解码计数不动、警告不增、`Bytes()==0`；HEVC 源块在 `IMAGELOADER_HAS_D3D12` 下断言一次解码后 GPU 记账归零（不泄露每块预留）。
+- **仍未收口**：硬件输出与 libde265 的 `mean |delta|≈6`、最差 40 来自色度上采样用最近邻 + limited→full 的取舍，需要换双线性上采样并逐像素复核后，才谈得上打开 `IMAGELOADER_D3D12_DECODE_HEVC`。
+
 ### 7.3 CPU 解码范围
 
 - JPEG baseline/progressive：libjpeg-turbo（JPEG baseline 在硬件不可用时也走此路径）

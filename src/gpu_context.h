@@ -110,6 +110,15 @@ namespace imageloader
         std::string LastWarning();
         uint32_t WarningCount();
 
+        // A block the hardware backend really decoded and handed back: counted
+        // once, after the picture survived the display crop. The contract has no
+        // per-decode INFO field, so this counter is how the tests and the probe
+        // prove that the backend did work instead of merely claiming it. It stays
+        // 0 on a build whose per-codec switches are off, which is the honest
+        // answer for a machine that never submitted anything.
+        void NoteDecode();
+        uint64_t Decodes();
+
     private:
         GpuContext();
         ~GpuContext();

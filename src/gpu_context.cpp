@@ -60,6 +60,7 @@ namespace imageloader
         uint64_t peak = 0;
         std::string warning;
         uint32_t warnings = 0;
+        uint64_t decodes = 0;
     };
 
     namespace
@@ -405,5 +406,17 @@ namespace imageloader
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         return state_->warnings;
+    }
+
+    void GpuContext::NoteDecode()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ++state_->decodes;
+    }
+
+    uint64_t GpuContext::Decodes()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->decodes;
     }
 } // namespace imageloader

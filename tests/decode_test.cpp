@@ -1698,6 +1698,8 @@ int main()
     {
         imageloader::GpuContext& gpu = imageloader::GpuContext::Instance();
         const bool available = gpu.Available();
+        const uint64_t decodes_before = gpu.Decodes();
+        const uint32_t warnings_before = gpu.WarningCount();
         std::printf("d3d12 backend: %s (%s)\n",
             available ? "available" : "unavailable",
             available ? gpu.Adapter().name.c_str() : gpu.LastError().c_str());
@@ -1799,6 +1801,25 @@ int main()
             "the D3D12 build still serves JPEG blocks on the CPU");
         Check(d3d12_info.hardware_fallbacks == 0,
             "an unclaimed D3D12 block is not a hardware fallback");
+
+        // The statistics must describe work that happened, never intent. Nothing
+        // above reached the queue, so the decode counter stays put, no warning is
+        // invented and the byte accounting is back to zero instead of leaking a
+        // per-block reservation (§7.2.4).
+        std::printf("d3d12 stats: decodes %llu (+%llu), warnings %llu (+%llu), "
+                    "peak %llu B, live %llu B\n",
+            static_cast<unsigned long long>(gpu.Decodes()),
+            static_cast<unsigned long long>(gpu.Decodes() - decodes_before),
+            static_cast<unsigned long long>(gpu.WarningCount()),
+            static_cast<unsigned long long>(gpu.WarningCount() - warnings_before),
+            static_cast<unsigned long long>(gpu.PeakBytes()),
+            static_cast<unsigned long long>(gpu.Bytes()));
+        Check(gpu.Decodes() == decodes_before,
+            "an unclaimed block counts no hardware decode");
+        Check(gpu.WarningCount() == warnings_before,
+            "a refusal raises no GPU warning");
+        Check(gpu.Bytes() == 0,
+            "the D3D12 backend releases its byte accounting per block");
     }
 #endif
 
@@ -4102,6 +4123,10 @@ int main()
 #endif
                 Check(hinfo.hardware_fallbacks == 0,
                     "HEVC software decode counts no hardware fallback");
+#ifdef IMAGELOADER_HAS_D3D12
+                Check(imageloader::GpuContext::Instance().Bytes() == 0,
+                    "a HEVC block leaves no GPU bytes reserved");
+#endif
                 if ((hinfo.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0)
                 {
                     Check(hinfo.backend_active == IVP_LOAD_BACKEND_CPU,

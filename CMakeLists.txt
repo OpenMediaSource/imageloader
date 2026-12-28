@@ -76,7 +76,7 @@ add_subdirectory(${IMAGELOADER_THIRD_PARTY}/image-plugin-sdk
 # D3D12 is the only hardware backend: the D3D11 path was removed once the
 # submission was reworked against d3d12video.h, because maintaining two
 # submissions that cannot both be verified on the available machines costs more
-# than the fallback is worth (§7.2.4).
+# than the fallback is worth (§7.2.3).
 option(IMAGELOADER_WITH_D3D12 "Build the Windows D3D12 Video hardware decode backend" OFF)
 if(IMAGELOADER_WITH_D3D12 AND NOT WIN32)
     message(FATAL_ERROR
