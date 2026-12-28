@@ -2,7 +2,7 @@
 #define IMAGELOADER_AV1_PARSER_H
 
 // AV1 sequence header, frame header and tile group parsing, reduced to exactly
-// what the D3D11 video decoder needs: DXVA_PicParams_AV1 is filled field by
+// what the hardware video decoder needs: DXVA_PicParams_AV1 is filled field by
 // field from these numbers and the tile group has to be located byte-exactly,
 // so the parser reads every syntax element that comes before the tile data and
 // refuses the pictures it cannot describe instead of guessing.

@@ -49,19 +49,12 @@ namespace imageloader
         out.bitstream.clear();
         out.slices.clear();
 
-        // HEVC has no picture-parameter buffer: the driver parses VPS/SPS/PPS out
-        // of the bitstream itself, so they travel with the slices, in front of
-        // them, each behind a 4-byte start code. Leaving them out makes a strict
-        // driver reject the whole submission (E_INVALIDARG from
-        // SubmitDecoderBuffers, measured on Intel UHD Graphics 630).
-        const auto emit_nal = [&out](const NalSpan& nal)
-        {
-            out.bitstream.push_back(0);
-            out.bitstream.push_back(0);
-            out.bitstream.push_back(0);
-            out.bitstream.push_back(1);
-            out.bitstream.insert(out.bitstream.end(), nal.data, nal.data + nal.size);
-        };
+        // VPS/SPS/PPS are parsed into the picture parameters below and do not go
+        // into the bitstream: the driver takes them through DXVA_PicParams_HEVC
+        // and FFmpeg's d3d12va_hevc submits slice NAL units only. Copying the
+        // parameter sets behind the slices as well (tried on Intel UHD Graphics
+        // 630, which kept answering E_INVALIDARG) does not change the outcome, so
+        // the packed buffer stays slice-only.
 
         for (const NalSpan& nal : nals)
         {
@@ -73,7 +66,6 @@ namespace imageloader
 
             if (type == kNalVps)
             {
-                emit_nal(nal);
                 continue;
             }
             if (type == kNalSps)
@@ -81,7 +73,6 @@ namespace imageloader
                 if (!ParseHevcSpsNal(nal.data, nal.size, sps, error))
                     return false;
                 have_sps = true;
-                emit_nal(nal);
                 continue;
             }
             if (type == kNalPps)
@@ -89,7 +80,6 @@ namespace imageloader
                 if (!ParseHevcPpsNal(nal.data, nal.size, pps, error))
                     return false;
                 have_pps = true;
-                emit_nal(nal);
                 continue;
             }
             if (!IsHevcVcl(type))

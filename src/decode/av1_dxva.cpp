@@ -3,7 +3,6 @@
 #include <windows.h>
 
 #include <guiddef.h>
-#include <d3d11.h>
 #include <dxva.h>
 
 #include <cstring>
@@ -38,10 +37,10 @@ namespace imageloader
         if (seq.profile != kAv1VldProfile0)
         {
             // Profile 1 is 4:4:4/8-bit and profile 2 covers 4:2:2 and 12-bit;
-            // D3D11 Video defines AV1_VLD_Profile0 only, and its NV12 output is
+            // the hardware exposes AV1 Profile0 only, and its NV12 output is
             // 8-bit 4:2:0.
             error = "av1-dxva: seq_profile " + std::to_string(seq.profile) +
-                " has no D3D11 decoder profile (Profile0 only)";
+                " has no hardware decoder profile (Profile0 only)";
             return false;
         }
         if (seq.bitdepth != 8)

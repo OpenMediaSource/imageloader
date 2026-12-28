@@ -2,8 +2,8 @@
 #define IMAGELOADER_HEVC_PARSER_H
 
 // HEVC (H.265) parameter-set and access-unit parsing, reduced to exactly what
-// the D3D11 video decoder needs. The driver parses the slice payload itself; it
-// only needs the picture-level parameters (DXVA_PicParams_HEVC) plus a slice
+// the hardware video decoder needs. The driver parses the slice payload itself;
+// it only needs the picture-level parameters (DXVA_PicParams_HEVC) plus a slice
 // control table with the byte range of every slice NAL (DXVA_Slice_HEVC_Short).
 //
 // Scope: one access unit per call, one picture. Inter prediction is described
@@ -18,15 +18,18 @@
 
 #include "hevc_headers.h"
 
-// dxva.h declares its mode GUIDs through DEFINE_GUID, so guiddef.h has to be in
-// scope first; it also assumes the D3D11 video types exist.
+// dxva.h uses the WINAPI scalar types (WORD/DWORD/BYTE) and declares its mode
+// GUIDs through DEFINE_GUID, so windows.h and guiddef.h have to be in scope
+// first. It carries its own layout types beyond that, so no D3D header is needed
+// here.
+#include <windows.h>
+
 #include <guiddef.h>
-#include <d3d11.h>
 #include <dxva.h>
 
 namespace imageloader
 {
-    // One decoded picture, ready for the D3D11 decoder: the packed slice NAL
+    // One decoded picture, ready for the hardware decoder: the packed slice NAL
     // units, the slice table that points into them, and the picture parameters.
     struct HevcDecodeUnit
     {

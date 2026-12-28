@@ -1,0 +1,42 @@
+#ifndef IMAGELOADER_NV12_CONVERT_H
+#define IMAGELOADER_NV12_CONVERT_H
+
+// NV12 handling shared by the hardware decode backends. No D3D header appears
+// here on purpose: the matrix, the "did the driver actually write anything"
+// check and the conformance-window crop are plain CPU work on bytes a driver
+// handed back, and keeping them independent of the graphics API means one
+// implementation instead of one per backend.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "decoder_backend.h"
+
+namespace imageloader
+{
+    // BT.709 limited range, 8-bit NV12 to RGBA8. Hardware decoders return NV12
+    // in the video's own matrix; stills are tagged BT.709 by every encoder that
+    // matters, and the tile cache stores RGBA, so the choice is made once here
+    // rather than deferred to the sampler.
+    void ConvertNv12ToRgba(const uint8_t* plane_y, uint32_t stride_y,
+        const uint8_t* plane_uv, uint32_t stride_uv, uint32_t width,
+        uint32_t height, std::vector<uint8_t>& rgba);
+
+    // True when the luma plane is entirely zero. A driver that reports success
+    // and writes nothing leaves the surface cleared, which decodes to full
+    // black: the block is served, but the caller deserves a warning instead of
+    // silently wrong pixels (design §7.2.2).
+    bool IsBlackLumaPlane(const uint8_t* plane_y, uint32_t stride_y,
+        uint32_t width, uint32_t height);
+
+    // Crop a decoded NV12-derived RGBA tile down to the picture size the
+    // container declared. HEVC conformance windows and AV1 render sizes are
+    // codec padding, not image content, so they are removed here instead of
+    // being pushed to the sampler.
+    bool CropToDisplay(uint32_t display_width, uint32_t display_height,
+        DecodedTile& out, std::string& error);
+
+} // namespace imageloader
+
+#endif // IMAGELOADER_NV12_CONVERT_H

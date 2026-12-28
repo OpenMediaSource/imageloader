@@ -1,7 +1,7 @@
 #ifndef IMAGELOADER_AV1_DXVA_H
 #define IMAGELOADER_AV1_DXVA_H
 
-// Turns a parsed AV1 picture into the two structures the D3D11 video decoder
+// Turns a parsed AV1 picture into the two structures the hardware video decoder
 // probes for: DXVA_PicParams_AV1 and the DXVA_Tile_AV1 table. This is the only
 // translation unit that knows the driver's field layout; the parser next door
 // stays free of dxva.h so its syntax can be unit-tested anywhere.
@@ -17,7 +17,6 @@
 #include <windows.h>
 
 #include <guiddef.h>
-#include <d3d11.h>
 #include <dxva.h>
 
 #include <cstdint>

@@ -13,7 +13,7 @@
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
-#ifdef IMAGELOADER_HAS_D3D11
+#ifdef IMAGELOADER_HAS_D3D12
 #include "gpu_context.h"
 #endif
 
@@ -254,7 +254,7 @@ namespace imageloader
         s.cache_budget_bytes = cache_.BudgetBytes();
         s.cpu_peak_bytes = static_cast<uint64_t>(cache_.PeakBytes()) +
             peak_decode_bytes_.load(std::memory_order_relaxed);
-#ifdef IMAGELOADER_HAS_D3D11
+#ifdef IMAGELOADER_HAS_D3D12
         s.gpu_peak_bytes = GpuContext::Instance().PeakBytes();
 #endif
         return s;

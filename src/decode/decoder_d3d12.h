@@ -27,28 +27,30 @@ namespace imageloader
         // requested geometry, which is the per-block question §7.1 asks.
         bool hevc_decode_supported = false;
         bool av1_decode_supported = false;
-        // D3D12_VIDEO_DECODE_TIER of the HEVC answer; 0 when unsupported.
+        // D3D12_VIDEO_DECODE_TIER of each answer; 0 when unsupported.
         uint32_t hevc_decode_tier = 0;
+        uint32_t av1_decode_tier = 0;
         std::string error;
     };
 
-    // Probes the D3D12 video device for the codecs the plugin can eventually
-    // hand it. Safe to call on a machine without a D3D12 device: every field
-    // stays false and error says why.
+    // Probes the D3D12 video device for the codecs the plugin can hand it. Safe
+    // to call on a machine without a D3D12 device: every field stays false and
+    // error says why.
     D3d12ProbeResult ProbeD3d12(uint32_t width, uint32_t height);
 
-    // Windows D3D12 Video backend seam (IVP_LOAD_BACKEND_HARDWARE), the
-    // enhancement tier behind the D3D11 baseline (§7.2). Registered only in
-    // builds configured with IMAGELOADER_WITH_D3D12.
+    // Windows D3D12 Video backend (IVP_LOAD_BACKEND_HARDWARE), the only hardware
+    // decoder in this build (§7.2). Registered only in builds configured with
+    // IMAGELOADER_WITH_D3D12.
     //
-    // What this build owns: the device, the video interface, the profile
-    // enumeration and the per-block decode-support query. What it deliberately
-    // does not own yet: the decode submission (decoder heap, command lists,
-    // resource barriers, read-back) and therefore any capability claim.
-    // SupportsPixels stays false for every codec, exactly like the D3D11
-    // backend before its bitstream parsers landed, because claiming a codec
-    // without a working submission turns every block into a counted hardware
-    // failure and can silently return a blank picture (§7.1, §7.2.2).
+    // The submission is complete for HEVC and for AV1 Profile 0: decoder and
+    // decoder heap, a video-decode command list, the picture parameters as a
+    // D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS frame argument, the
+    // slice/tile table as SLICE_CONTROL, the bitstream in an upload buffer, an
+    // NV12 output surface and a read-back through a copy. Whether a codec is
+    // claimed still depends on its own switch (IMAGELOADER_D3D12_DECODE_HEVC /
+    // _AV1, both off by default): a claim without a machine that really decodes
+    // the picture turns every block into a counted hardware failure and can
+    // silently return a blank image (§7.1, §7.2.2).
     std::shared_ptr<IDecodeBackend> CreateD3d12Backend();
 } // namespace imageloader
 

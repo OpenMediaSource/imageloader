@@ -66,25 +66,18 @@ add_subdirectory(${IMAGELOADER_THIRD_PARTY}/image-plugin-sdk
 # Kept separate from the shared-library entry point so the same implementation
 # can be driven by headless tests without loading the plugin through a host.
 
-# The D3D11 hardware decode backend is Windows-only and off by default, like
-# imagegl-plugin: it pulls in d3d11/dxgi and creates a device at first use, which
+# The hardware decode backend is Windows D3D12 Video and off by default, like
+# imagegl-plugin: it pulls in d3d12/dxgi and creates a device at first use, which
 # a CPU-only or non-Windows build must not pay for. Configure with
-# -DIMAGELOADER_WITH_D3D11=ON to build it. Without it every block takes the CPU
+# -DIMAGELOADER_WITH_D3D12=ON to build it. Without it every block takes the CPU
 # path and INFO reports no hardware capability, which is the same behaviour a
 # machine without a decoder profile gets.
-option(IMAGELOADER_WITH_D3D11 "Build the Windows D3D11 hardware decode backend" OFF)
-if(IMAGELOADER_WITH_D3D11 AND NOT WIN32)
-    message(FATAL_ERROR
-        "IMAGELOADER_WITH_D3D11 is a Windows D3D11 backend; configure it OFF on this platform")
-endif()
-
-# D3D12 Video is the enhancement tier behind the D3D11 baseline (§7.2), also off
-# by default. This build owns the device, the decoder profiles and the per-block
-# decode-support query; the submission path is not written yet, so it claims no
-# codec and every block stays on the CPU reference path. It is independent of
-# IMAGELOADER_WITH_D3D11 on purpose: the two backends are separate objects and a
-# machine can build only one of them.
-option(IMAGELOADER_WITH_D3D12 "Build the Windows D3D12 Video backend seam" OFF)
+#
+# D3D12 is the only hardware backend: the D3D11 path was removed once the
+# submission was reworked against d3d12video.h, because maintaining two
+# submissions that cannot both be verified on the available machines costs more
+# than the fallback is worth (§7.2.4).
+option(IMAGELOADER_WITH_D3D12 "Build the Windows D3D12 Video hardware decode backend" OFF)
 if(IMAGELOADER_WITH_D3D12 AND NOT WIN32)
     message(FATAL_ERROR
         "IMAGELOADER_WITH_D3D12 is a Windows D3D12 backend; configure it OFF on this platform")
@@ -102,23 +95,17 @@ file(GLOB IMAGELOADER_SRC CONFIGURE_DEPENDS
 )
 list(REMOVE_ITEM IMAGELOADER_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/loader_plugin_entry.cpp)
-if(NOT IMAGELOADER_WITH_D3D11)
-    list(REMOVE_ITEM IMAGELOADER_SRC
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_context.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d11.cpp
-        # The HEVC access-unit parser names DXVA structures from dxva.h, so it is
-        # part of the hardware backend rather than of the always-built core.
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/hevc_parser.cpp)
-endif()
 if(NOT IMAGELOADER_WITH_D3D12)
     list(REMOVE_ITEM IMAGELOADER_SRC
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d12.cpp)
-endif()
-if(NOT IMAGELOADER_WITH_D3D11 AND NOT IMAGELOADER_WITH_D3D12)
-    list(REMOVE_ITEM IMAGELOADER_SRC
-        # Same reason as hevc_parser.cpp: the DXVA_PicParams_AV1/DXVA_Tile_AV1
-        # filler belongs to the hardware backends, and the AV1 syntax itself stays
-        # in src/parser/av1_parser.cpp which builds everywhere.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_context.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d12.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/nv12_convert.cpp
+        # The HEVC access-unit parser names DXVA structures from dxva.h, so it is
+        # part of the hardware backend rather than of the always-built core.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/hevc_parser.cpp
+        # Same reason: the DXVA_PicParams_AV1/DXVA_Tile_AV1 filler belongs to the
+        # hardware backend, and the AV1 syntax itself stays in
+        # src/parser/av1_parser.cpp which builds everywhere.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/av1_dxva.cpp)
 endif()
 
@@ -137,48 +124,42 @@ target_include_directories(imageloader_core PRIVATE
 find_package(Threads REQUIRED)
 target_link_libraries(imageloader_core PUBLIC ImagePluginSdk Threads::Threads)
 
-if(IMAGELOADER_WITH_D3D11)
+if(IMAGELOADER_WITH_D3D12)
     # PUBLIC because the definition decides which registration code compiles,
     # and the tests need it to know whether to assert on hardware behaviour.
-    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_HAS_D3D11=1)
-    # dxguid carries the D3D11 decoder profile GUIDs, which d3d11.h only declares.
-    target_link_libraries(imageloader_core PUBLIC d3d11 dxgi dxguid)
-    message(STATUS "imageloader: D3D11 hardware decode backend enabled")
-endif()
-
-if(IMAGELOADER_WITH_D3D12)
     target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_HAS_D3D12=1)
     # d3d12video.h declares the decode-profile GUIDs; dxguid defines them
     # (D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN and friends are exported there).
     target_link_libraries(imageloader_core PUBLIC d3d12 dxgi dxguid)
-    message(STATUS "imageloader: D3D12 Video backend seam enabled")
+    message(STATUS "imageloader: D3D12 hardware decode backend enabled")
 endif()
 
-# The submission path is complete for both codecs but not verified end to end on
-# hardware that decodes: on the machine it was developed on the driver accepts
-# every HEVC submission with S_OK and writes a blank surface, so advertising it
-# would replace "CPU did it" with "hardware silently returned black" (design
-# §7.2.2). Each codec therefore has its own claim switch, and either stays off
-# until a machine is found that really decodes it.
-option(IMAGELOADER_D3D11_DECODE_HEVC
-    "Let the D3D11 backend claim HEVC blocks (only for hardware that decodes)" OFF)
-option(IMAGELOADER_D3D11_DECODE_AV1
-    "Let the D3D11 backend claim AV1 Profile 0 blocks (only for hardware that decodes)" OFF)
-if(IMAGELOADER_D3D11_DECODE_HEVC AND NOT IMAGELOADER_WITH_D3D11)
+# The submission is complete for both codecs but not verified end to end on
+# hardware that decodes: on the machines it was developed on the driver either
+# accepts every HEVC submission and writes a blank surface or rejects it with
+# E_INVALIDARG, so advertising it would replace "CPU did it" with "hardware
+# silently returned black" (design §7.2.2). Each codec therefore has its own
+# claim switch, and either stays off until a machine is found that really decodes
+# it.
+option(IMAGELOADER_D3D12_DECODE_HEVC
+    "Let the D3D12 backend claim HEVC blocks (only for hardware that decodes)" OFF)
+option(IMAGELOADER_D3D12_DECODE_AV1
+    "Let the D3D12 backend claim AV1 Profile 0 blocks (only for hardware that decodes)" OFF)
+if(IMAGELOADER_D3D12_DECODE_HEVC AND NOT IMAGELOADER_WITH_D3D12)
     message(FATAL_ERROR
-        "IMAGELOADER_D3D11_DECODE_HEVC needs IMAGELOADER_WITH_D3D11=ON")
+        "IMAGELOADER_D3D12_DECODE_HEVC needs IMAGELOADER_WITH_D3D12=ON")
 endif()
-if(IMAGELOADER_D3D11_DECODE_AV1 AND NOT IMAGELOADER_WITH_D3D11)
+if(IMAGELOADER_D3D12_DECODE_AV1 AND NOT IMAGELOADER_WITH_D3D12)
     message(FATAL_ERROR
-        "IMAGELOADER_D3D11_DECODE_AV1 needs IMAGELOADER_WITH_D3D11=ON")
+        "IMAGELOADER_D3D12_DECODE_AV1 needs IMAGELOADER_WITH_D3D12=ON")
 endif()
-if(IMAGELOADER_D3D11_DECODE_HEVC)
-    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D11_DECODE_HEVC=1)
-    message(STATUS "imageloader: D3D11 backend will claim HEVC")
+if(IMAGELOADER_D3D12_DECODE_HEVC)
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D12_DECODE_HEVC=1)
+    message(STATUS "imageloader: D3D12 backend will claim HEVC")
 endif()
-if(IMAGELOADER_D3D11_DECODE_AV1)
-    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D11_DECODE_AV1=1)
-    message(STATUS "imageloader: D3D11 backend will claim AV1 Profile 0")
+if(IMAGELOADER_D3D12_DECODE_AV1)
+    target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_D3D12_DECODE_AV1=1)
+    message(STATUS "imageloader: D3D12 backend will claim AV1 Profile 0")
 endif()
 
 if(EXISTS "${IMAGELOADER_THIRD_PARTY}/stb/stb_image.h")
@@ -590,7 +571,7 @@ if(IMAGELOADER_BUILD_TESTS)
     endif()
 
     # AV1 syntax only: no decoder involved, so it runs everywhere and pins the
-    # header fields the D3D11 submission copies.
+    # header fields the hardware submission copies.
     add_executable(imageloader_av1_test tests/av1_test.cpp)
     target_include_directories(imageloader_av1_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src

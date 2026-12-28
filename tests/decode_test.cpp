@@ -19,12 +19,9 @@
 #include "pixel_format.h"
 #include "tile_cache.h"
 #include "view_renderer.h"
-#ifdef IMAGELOADER_HAS_D3D11
-#include "decoder_d3d11.h"
-#include "gpu_context.h"
-#endif
 #ifdef IMAGELOADER_HAS_D3D12
 #include "decoder_d3d12.h"
+#include "gpu_context.h"
 #endif
 
 namespace
@@ -1692,90 +1689,45 @@ int main()
             "an unservable preference is not counted as a hardware failure");
     }
 
-#ifdef IMAGELOADER_HAS_D3D11
-    // The D3D11 backend exists in this build. Two facts must hold whatever the
-    // machine is: JPEG has no D3D11 decoder profile at all, and a source nobody
-    // accelerates keeps INFO on CPU without inventing a fallback. Whether the
-    // adapter is present is a property of the machine, so it is reported rather
-    // than asserted, and the rest of the block only runs when it is.
+#ifdef IMAGELOADER_HAS_D3D12
+    // The D3D12 backend is the only hardware backend in this build. Two facts
+    // must hold whatever the machine is: D3D exposes no JPEG decoder profile, and
+    // a source nobody accelerates keeps INFO on CPU without inventing a fallback.
+    // Whether the adapter, the profiles or a decodable geometry exist is a
+    // property of the machine, so it is reported rather than asserted.
     {
         imageloader::GpuContext& gpu = imageloader::GpuContext::Instance();
         const bool available = gpu.Available();
-        std::printf("d3d11 backend: %s (%s)\n",
+        std::printf("d3d12 backend: %s (%s)\n",
             available ? "available" : "unavailable",
             available ? gpu.Adapter().name.c_str() : gpu.LastError().c_str());
         Check(!gpu.HasProfile(IVP_LOAD_CODEC_JPEG),
-            "D3D11 exposes no JPEG decoder profile");
-        Check(!gpu.AcceptsBlock(IVP_LOAD_CODEC_JPEG, 256, 256),
-            "D3D11 refuses a JPEG block, so JPEG stays on the CPU path");
-
-        // AV1 is a property of the adapter, so the profile is reported. The
-        // claim is a property of the build: the two decode switches are what
-        // decides it, one per codec.
-        std::printf("d3d11 backend: AV1 Profile0 profile %s, HEVC Main profile %s\n",
-            gpu.HasProfile(IVP_LOAD_CODEC_AV1) ? "exposed" : "absent",
-            gpu.HasProfile(IVP_LOAD_CODEC_HEVC) ? "exposed" : "absent");
+            "D3D12 exposes no JPEG decoder profile");
+        if (available)
         {
-            const std::shared_ptr<imageloader::IDecodeBackend> d3d11 =
-                imageloader::CreateD3d11Backend();
-            Check(d3d11 != nullptr, "the D3D11 backend constructs");
-            Check(d3d11->Kind() == IVP_LOAD_BACKEND_HARDWARE,
-                "the D3D11 backend reports HARDWARE");
-            Check(!d3d11->SupportsPixels(IVP_LOAD_CODEC_JPEG),
-                "the D3D11 backend never claims JPEG");
-#ifndef IMAGELOADER_D3D11_DECODE_AV1
-            Check(!d3d11->SupportsPixels(IVP_LOAD_CODEC_AV1),
-                "AV1 claims stay off unless IMAGELOADER_D3D11_DECODE_AV1 is on");
-            imageloader::DecodeBlockRequest av1_request;
-            av1_request.codec = IVP_LOAD_CODEC_AV1;
-            imageloader::DecodedTile av1_tile;
-            std::string av1_error;
-            Check(d3d11->DecodePixels(av1_request, av1_tile, av1_error) ==
-                    IVP_STATUS_UNSUPPORTED,
-                "a direct AV1 decode is refused while the switch is off");
-            Check(av1_error.find("compiled out") != std::string::npos,
-                "the AV1 refusal names the switch that would enable it");
-            Check(av1_tile.pixels.empty(),
-                "a refused AV1 decode produces no pixels");
-#endif
-#ifndef IMAGELOADER_D3D11_DECODE_HEVC
-            Check(!d3d11->SupportsPixels(IVP_LOAD_CODEC_HEVC),
-                "HEVC claims stay off unless IMAGELOADER_D3D11_DECODE_HEVC is on");
-#endif
+            uint32_t tier = 0;
+            std::string support_error;
+            Check(!gpu.DecodeSupport(IVP_LOAD_CODEC_JPEG, 256, 256, tier,
+                    support_error),
+                "D3D12 refuses a JPEG block, so JPEG stays on the CPU path");
+            std::printf("d3d12 backend: AV1 Profile0 profile %s, HEVC Main profile %s\n",
+                gpu.HasProfile(IVP_LOAD_CODEC_AV1) ? "exposed" : "absent",
+                gpu.HasProfile(IVP_LOAD_CODEC_HEVC) ? "exposed" : "absent");
         }
 
-        IvpLoadInstanceDesc info{};
-        Check(ReadInstanceInfo(session, handle, info), "D3D11 INFO succeeds");
-        Check((info.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
-            "a JPEG source claims no hardware decode even with D3D11 built in");
-        Check(info.backend_active == IVP_LOAD_BACKEND_CPU,
-            "the D3D11 build still serves JPEG blocks on the CPU");
-        Check(info.hardware_fallbacks == 0,
-            "the D3D11 backend claims no codec, so nothing is counted as a fallback");
-        Check(info.gpu_peak_bytes == 0,
-            "no GPU bytes are accounted while the backend serves nothing");
-    }
-#endif
-
-#ifdef IMAGELOADER_HAS_D3D12
-    // The D3D12 seam must answer the capability questions honestly and claim
-    // nothing. Whether the machine has a video device, a profile or a decodable
-    // geometry is reported, not asserted; the invariants are that the answers
-    // are self-consistent and that an unimplemented submission never pretends
-    // to have served a block (§7.1: a claim without a decode is a fake success).
-    {
         const imageloader::D3d12ProbeResult probe =
             imageloader::ProbeD3d12(1920, 1080);
-        std::printf("d3d12 backend: %s (%s), %u decode profiles, "
-                    "hevc m10 %s/decodable %s, av1 %s/decodable %s\n",
+        std::printf("d3d12 probe: %s (%s), %u decode profiles, "
+                    "hevc main %s/decodable %s/tier %u, "
+                    "av1 %s/decodable %s/tier %u\n",
             probe.device_available ? "available" : "unavailable",
             probe.device_available ? probe.adapter_name.c_str()
                                    : probe.error.c_str(),
             probe.profile_count,
             probe.hevc_main_profile ? "yes" : "no",
-            probe.hevc_decode_supported ? "yes" : "no",
+            probe.hevc_decode_supported ? "yes" : "no", probe.hevc_decode_tier,
             probe.av1_profile0 ? "yes" : "no",
-            probe.av1_decode_supported ? "yes" : "no");
+            probe.av1_decode_supported ? "yes" : "no", probe.av1_decode_tier);
         if (probe.device_available)
         {
             Check(probe.hevc_decode_supported ? probe.hevc_main_profile : true,
@@ -1797,33 +1749,54 @@ int main()
         Check(d3d12 != nullptr, "the D3D12 backend constructs");
         Check(d3d12->Kind() == IVP_LOAD_BACKEND_HARDWARE,
             "the D3D12 backend reports HARDWARE");
-        Check(!d3d12->SupportsBytes(IVP_LOAD_CODEC_HEVC) &&
-                !d3d12->SupportsPixels(IVP_LOAD_CODEC_HEVC),
-            "the D3D12 seam claims no HEVC until submission is implemented");
-        Check(!d3d12->SupportsPixels(IVP_LOAD_CODEC_AV1),
-            "the D3D12 seam claims no AV1 either");
+        Check(!d3d12->SupportsBytes(IVP_LOAD_CODEC_HEVC),
+            "the D3D12 backend never claims a byte-stream codec");
         Check(!d3d12->SupportsPixels(IVP_LOAD_CODEC_JPEG),
-            "the D3D12 seam never claims JPEG");
+            "the D3D12 backend never claims JPEG");
 
-        imageloader::DecodeBlockRequest d3d12_request;
-        d3d12_request.codec = IVP_LOAD_CODEC_HEVC;
-        imageloader::DecodedTile d3d12_tile;
-        std::string d3d12_error;
-        Check(d3d12->DecodePixels(d3d12_request, d3d12_tile, d3d12_error) ==
+        // A claim needs both facts: this build's switch and the adapter's
+        // profile. Without the switch nothing is claimed even on hardware that
+        // exposes the profile, and a direct decode says which switch is missing.
+        imageloader::DecodeBlockRequest hevc_request;
+        hevc_request.codec = IVP_LOAD_CODEC_HEVC;
+        imageloader::DecodedTile hevc_tile;
+        std::string hevc_error;
+#ifndef IMAGELOADER_D3D12_DECODE_HEVC
+        Check(!d3d12->SupportsPixels(IVP_LOAD_CODEC_HEVC),
+            "HEVC claims stay off unless IMAGELOADER_D3D12_DECODE_HEVC is on");
+        Check(d3d12->DecodePixels(hevc_request, hevc_tile, hevc_error) ==
                 IVP_STATUS_UNSUPPORTED,
-            "a direct D3D12 decode reports UNSUPPORTED");
-        Check(d3d12_error.find("not implemented") != std::string::npos,
-            "the D3D12 refusal says the submission is missing");
-        Check(d3d12_tile.pixels.empty(),
-            "a refused D3D12 decode produces no pixels");
+            "a direct HEVC decode is refused while the switch is off");
+        Check(hevc_error.find("compiled out") != std::string::npos,
+            "the HEVC refusal names the switch that would enable it");
+        Check(hevc_tile.pixels.empty(),
+            "a refused HEVC decode produces no pixels");
+#endif
+        imageloader::DecodeBlockRequest av1_request;
+        av1_request.codec = IVP_LOAD_CODEC_AV1;
+        imageloader::DecodedTile av1_tile;
+        std::string av1_error;
+#ifndef IMAGELOADER_D3D12_DECODE_AV1
+        Check(!d3d12->SupportsPixels(IVP_LOAD_CODEC_AV1),
+            "AV1 claims stay off unless IMAGELOADER_D3D12_DECODE_AV1 is on");
+        Check(d3d12->DecodePixels(av1_request, av1_tile, av1_error) ==
+                IVP_STATUS_UNSUPPORTED,
+            "a direct AV1 decode is refused while the switch is off");
+        Check(av1_error.find("compiled out") != std::string::npos,
+            "the AV1 refusal names the switch that would enable it");
+        Check(av1_tile.pixels.empty(),
+            "a refused AV1 decode produces no pixels");
+#endif
 
-        // The set must behave as if the seam were absent: the JPEG source above
-        // is still served by the CPU and nothing was counted as a fallback.
+        // The set must behave as if the backend claimed nothing: the JPEG source
+        // above is still served by the CPU and nothing was counted as a fallback.
         IvpLoadInstanceDesc d3d12_info{};
         Check(ReadInstanceInfo(session, handle, d3d12_info),
             "D3D12 INFO succeeds");
+        Check((d3d12_info.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
+            "a JPEG source claims no hardware decode even with D3D12 built in");
         Check(d3d12_info.backend_active == IVP_LOAD_BACKEND_CPU,
-            "the D3D12 seam does not change backend_active");
+            "the D3D12 build still serves JPEG blocks on the CPU");
         Check(d3d12_info.hardware_fallbacks == 0,
             "an unclaimed D3D12 block is not a hardware fallback");
     }
@@ -4123,7 +4096,7 @@ int main()
                 IvpLoadInstanceDesc hinfo{};
                 Check(ReadInstanceInfo(session, hv, hinfo),
                     "HEVC INFO succeeds");
-#ifndef IMAGELOADER_D3D11_DECODE_HEVC
+#ifndef IMAGELOADER_D3D12_DECODE_HEVC
                 Check((hinfo.capabilities & IVP_LOAD_CAP_HARDWARE_DECODE) == 0,
                     "default build advertises no HEVC hardware decode");
 #endif

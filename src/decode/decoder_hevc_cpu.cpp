@@ -43,7 +43,7 @@ namespace imageloader
             return row[x];
         }
 
-        // BT.709 limited range, the same transfer the D3D11 path applies, so a
+        // BT.709 limited range, the same transfer the hardware path applies, so a
         // hardware and a software decode of the same still stay comparable.
         // Returns the sample mapped to 0..1; neutral chroma is 0.5.
         double LimitedUnit(int sample, int bits, int black, int span)

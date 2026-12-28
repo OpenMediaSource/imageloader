@@ -2,12 +2,14 @@
 
 #include <windows.h>
 
-#include <d3d11.h>
+#include <d3d12.h>
+#include <d3d12video.h>
 #include <dxgi.h>
 
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 #include "imageloader/loader_contract.h"
 
@@ -15,9 +17,9 @@ namespace imageloader
 {
     namespace
     {
-        // Codec -> the one profile this build is willing to drive. Keys are the
-        // contract's IVP_LOAD_CODEC_* values, not TIFF compression codes; the
-        // format adapter maps compression before asking (see decoder_d3d11.cpp).
+        // Codec -> the one decode profile this build is willing to drive. Keys are
+        // the contract's IVP_LOAD_CODEC_* values, not TIFF compression codes; the
+        // format adapter maps compression before asking (see decoder_d3d12.cpp).
         struct ProfileMap
         {
             uint32_t codec;
@@ -25,13 +27,21 @@ namespace imageloader
         };
 
         const ProfileMap kProfiles[] = {
-            {IVP_LOAD_CODEC_AV1, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0},
-            {IVP_LOAD_CODEC_HEVC, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN},
+            {IVP_LOAD_CODEC_AV1, &D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0},
+            {IVP_LOAD_CODEC_HEVC, &D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN},
         };
 
         bool SameGuid(const GUID& a, const GUID& b)
         {
-            return memcmp(&a, &b, sizeof(GUID)) == 0;
+            return std::memcmp(&a, &b, sizeof(GUID)) == 0;
+        }
+
+        std::string Hex(HRESULT hr)
+        {
+            char buffer[32] = {};
+            std::snprintf(buffer, sizeof(buffer), "0x%08lx",
+                static_cast<unsigned long>(hr));
+            return buffer;
         }
     } // namespace
 
@@ -43,10 +53,9 @@ namespace imageloader
         bool lost = false;
         std::string error;
         GpuAdapterInfo adapter;
-        ID3D11Device* device = nullptr;
-        ID3D11DeviceContext* context = nullptr;
-        ID3D11VideoDevice* video = nullptr;
-        ID3D11VideoContext* video_context = nullptr;
+        ID3D12Device* device = nullptr;
+        ID3D12VideoDevice* video = nullptr;
+        std::vector<GUID> profiles;
         uint64_t bytes = 0;
         uint64_t peak = 0;
         std::string warning;
@@ -57,43 +66,83 @@ namespace imageloader
     {
         void ReleaseState(GpuContext::State* state)
         {
-            if (state->video_context != nullptr)
-                state->video_context->Release();
             if (state->video != nullptr)
                 state->video->Release();
-            if (state->context != nullptr)
-                state->context->Release();
             if (state->device != nullptr)
                 state->device->Release();
+            state->video = nullptr;
+            state->device = nullptr;
+            state->profiles.clear();
+        }
+
+        bool EnumerateProfiles(GpuContext::State* state)
+        {
+            state->profiles.clear();
+            D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILE_COUNT count{};
+            count.NodeIndex = 0;
+            const HRESULT count_hr = state->video->CheckFeatureSupport(
+                D3D12_FEATURE_VIDEO_DECODE_PROFILE_COUNT, &count, sizeof(count));
+            if (FAILED(count_hr) || count.ProfileCount == 0)
+            {
+                // The interface exists but announces no decode profiles. That is a
+                // capability answer, not a device failure: keep the device and let
+                // every codec stay on the CPU path.
+                state->error = "d3d12-video: no decoder profiles (" +
+                    Hex(count_hr) + ")";
+                return true;
+            }
+            state->profiles.assign(count.ProfileCount, GUID{});
+            D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILES list{};
+            list.NodeIndex = 0;
+            list.ProfileCount = count.ProfileCount;
+            list.pProfiles = state->profiles.data();
+            const HRESULT list_hr = state->video->CheckFeatureSupport(
+                D3D12_FEATURE_VIDEO_DECODE_PROFILES, &list, sizeof(list));
+            if (FAILED(list_hr))
+            {
+                state->profiles.clear();
+                state->error = "d3d12-video: profile enumeration failed " +
+                    Hex(list_hr);
+            }
+            return true;
         }
 
         bool EnsureDevice(GpuContext::State* state)
         {
+            if (state->device != nullptr)
+            {
+                // A removed device must stop answering capability questions before
+                // the next source trusts them (§7.1 device loss); the call after
+                // that rebuilds.
+                const HRESULT removed = state->device->GetDeviceRemovedReason();
+                if (SUCCEEDED(removed))
+                    return state->available;
+                ReleaseState(state);
+                state->tried = false;
+                state->available = false;
+                state->error = "d3d12-video: device removed (" + Hex(removed) + ")";
+                return false;
+            }
+            // A machine that already failed stays failed for the life of the
+            // process: creating a D3D12 device per block would cost more than the
+            // CPU decode it replaces.
             if (state->tried)
                 return state->available;
             state->tried = true;
 
-            D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
-                D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
-            D3D_FEATURE_LEVEL reached = D3D_FEATURE_LEVEL_11_0;
-            // D3D11_CREATE_DEVICE_VIDEO_SUPPORT is what makes the video interface
-            // exist at all; BGRA_SUPPORT keeps a later GPU sampler (P1-4b) able to
-            // wrap these textures. Multithread protection because decode runs on
-            // pool workers, not the calling thread.
-            const UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-                nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-                &state->device, &reached, &state->context);
+            // No adapter override and no debug layer: the plugin has to work
+            // inside whatever process the host already started. Feature level
+            // 11_0 is the floor the video decode interfaces require.
+            HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
+                __uuidof(ID3D12Device),
+                reinterpret_cast<void**>(&state->device));
             if (FAILED(hr))
             {
-                char buffer[160] = {};
-                std::snprintf(buffer, sizeof(buffer),
-                    "D3D11CreateDevice failed (0x%08lx)", (unsigned long)hr);
-                state->error = buffer;
+                state->error = "d3d12-video: D3D12CreateDevice failed " + Hex(hr);
                 return false;
             }
-            state->adapter.feature_level = static_cast<uint32_t>(reached);
+            state->adapter.feature_level = static_cast<uint32_t>(
+                D3D_FEATURE_LEVEL_11_0);
 
             IDXGIDevice* dxgi = nullptr;
             if (SUCCEEDED(state->device->QueryInterface(__uuidof(IDXGIDevice),
@@ -119,37 +168,21 @@ namespace imageloader
                 dxgi->Release();
             }
 
-            hr = state->device->QueryInterface(__uuidof(ID3D11VideoDevice),
+            // A device without the video interface is a normal machine (a remote
+            // session, a driver that ships the runtime without video decode), not
+            // an error: the CPU path serves everything.
+            hr = state->device->QueryInterface(__uuidof(ID3D12VideoDevice),
                 reinterpret_cast<void**>(&state->video));
             if (FAILED(hr))
             {
-                char buffer[160] = {};
-                std::snprintf(buffer, sizeof(buffer),
-                    "ID3D11VideoDevice unavailable (0x%08lx)",
-                    (unsigned long)hr);
-                state->error = buffer;
+                state->error = "d3d12-video: ID3D12VideoDevice unavailable " +
+                    Hex(hr);
                 ReleaseState(state);
-                state->video = nullptr;
-                state->context = nullptr;
-                state->device = nullptr;
                 return false;
             }
-            hr = state->context->QueryInterface(__uuidof(ID3D11VideoContext),
-                reinterpret_cast<void**>(&state->video_context));
-            if (FAILED(hr))
-            {
-                char buffer[160] = {};
-                std::snprintf(buffer, sizeof(buffer),
-                    "ID3D11VideoContext unavailable (0x%08lx)",
-                    (unsigned long)hr);
-                state->error = buffer;
-                ReleaseState(state);
-                state->video_context = nullptr;
-                state->video = nullptr;
-                state->context = nullptr;
-                state->device = nullptr;
-                return false;
-            }
+
+            EnumerateProfiles(state);
+
             state->available = true;
             return true;
         }
@@ -161,22 +194,67 @@ namespace imageloader
             {
                 if (entry.codec != codec)
                     continue;
-                const UINT count = state->video->GetVideoDecoderProfileCount();
-                for (UINT i = 0; i < count; ++i)
+                for (const GUID& profile : state->profiles)
                 {
-                    GUID profile{};
-                    if (FAILED(state->video->GetVideoDecoderProfile(i, &profile)))
+                    if (!SameGuid(profile, *entry.profile))
                         continue;
-                    if (SameGuid(profile, *entry.profile))
-                    {
-                        if (out != nullptr)
-                            *out = entry.profile;
-                        return true;
-                    }
+                    if (out != nullptr)
+                        *out = entry.profile;
+                    return true;
                 }
                 return false;
             }
             return false;
+        }
+
+        bool QuerySupport(GpuContext::State* state, uint32_t codec, uint32_t width,
+            uint32_t height, uint32_t& tier, std::string& error)
+        {
+            tier = 0;
+            if (width == 0 || height == 0)
+            {
+                error = "d3d12-video: block geometry is empty";
+                return false;
+            }
+            const GUID* profile = nullptr;
+            if (!FindProfile(state, codec, &profile))
+            {
+                error = "d3d12-video: no decoder profile for codec " +
+                    std::to_string(codec);
+                return false;
+            }
+            D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT support{};
+            support.NodeIndex = 0;
+            support.Configuration.DecodeProfile = *profile;
+            support.Configuration.BitstreamEncryption =
+                D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE;
+            support.Configuration.InterlaceType =
+                D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE;
+            support.Width = width;
+            support.Height = height;
+            // NV12 is the only output this backend reads back; a 10-bit picture
+            // would need P010 and is not part of the query.
+            support.DecodeFormat = DXGI_FORMAT_NV12;
+            support.FrameRate.Numerator = 30;
+            support.FrameRate.Denominator = 1;
+            support.BitRate = 0;
+            const HRESULT hr = state->video->CheckFeatureSupport(
+                D3D12_FEATURE_VIDEO_DECODE_SUPPORT, &support, sizeof(support));
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: decode support query failed " + Hex(hr);
+                return false;
+            }
+            if ((support.SupportFlags &
+                    D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED) == 0)
+            {
+                error = "d3d12-video: driver does not support " +
+                    std::to_string(width) + "x" + std::to_string(height) +
+                    " NV12 decode";
+                return false;
+            }
+            tier = static_cast<uint32_t>(support.DecodeTier);
+            return true;
         }
     } // namespace
 
@@ -212,7 +290,7 @@ namespace imageloader
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost)
-            return "D3D11 device lost";
+            return "d3d12-video: device lost";
         return state_->error;
     }
 
@@ -226,26 +304,22 @@ namespace imageloader
 
     bool GpuContext::AcceptsBlock(uint32_t codec, uint32_t width, uint32_t height)
     {
+        uint32_t tier = 0;
+        std::string error;
+        return DecodeSupport(codec, width, height, tier, error);
+    }
+
+    bool GpuContext::DecodeSupport(uint32_t codec, uint32_t width,
+        uint32_t height, uint32_t& tier, std::string& error)
+    {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
+        {
+            error = state_->error;
+            tier = 0;
             return false;
-        const GUID* profile = nullptr;
-        if (!FindProfile(state_, codec, &profile))
-            return false;
-        if (width == 0 || height == 0 || (width & 1u) != 0 || (height & 1u) != 0)
-            return false;
-
-        // Ask the driver, not a table of our own: the same profile can refuse a
-        // tile that is too large for the surfaces the descriptor implies.
-        D3D11_VIDEO_DECODER_DESC desc{};
-        desc.Guid = *profile;
-        desc.SampleWidth = width;
-        desc.SampleHeight = height;
-        desc.OutputFormat = DXGI_FORMAT_NV12;
-        UINT configs = 0;
-        if (FAILED(state_->video->GetVideoDecoderConfigCount(&desc, &configs)))
-            return false;
-        return configs > 0;
+        }
+        return QuerySupport(state_, codec, width, height, tier, error);
     }
 
     bool GpuContext::BindDevices(GpuDeviceHandles& out)
@@ -254,37 +328,8 @@ namespace imageloader
         if (state_->lost || !EnsureDevice(state_))
             return false;
         out.device = state_->device;
-        out.context = state_->context;
         out.video = state_->video;
-        out.video_context = state_->video_context;
-        return out.device != nullptr && out.video != nullptr &&
-            out.video_context != nullptr;
-    }
-
-    bool GpuContext::DriverConfig(uint32_t codec, uint32_t width,
-        uint32_t height, D3D11_VIDEO_DECODER_CONFIG& config)
-    {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (state_->lost || !EnsureDevice(state_))
-            return false;
-        const GUID* profile = nullptr;
-        if (!FindProfile(state_, codec, &profile))
-            return false;
-
-        D3D11_VIDEO_DECODER_DESC desc{};
-        desc.Guid = *profile;
-        desc.SampleWidth = width;
-        desc.SampleHeight = height;
-        desc.OutputFormat = DXGI_FORMAT_NV12;
-        UINT configs = 0;
-        if (FAILED(state_->video->GetVideoDecoderConfigCount(&desc, &configs)) ||
-            configs == 0)
-        {
-            return false;
-        }
-        // Index 0 is the driver's own recommendation (profile/bit depth/entry
-        // count already chosen); taking it avoids guessing ConfigBitstreamRaw.
-        return SUCCEEDED(state_->video->GetVideoDecoderConfig(&desc, 0, &config));
+        return out.device != nullptr && out.video != nullptr;
     }
 
     bool GpuContext::DecoderProfile(uint32_t codec, GUID& profile)
@@ -333,17 +378,14 @@ namespace imageloader
 
     void GpuContext::MarkLost()
     {
-        std::unique_lock<std::mutex> lock(state_->mutex);
+        std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost)
             return;
         state_->lost = true;
         state_->available = false;
         state_->tried = false;
-        state_->error = "D3D11 device lost";
+        state_->error = "d3d12-video: device lost";
         ReleaseState(state_);
-        state_->video = nullptr;
-        state_->context = nullptr;
-        state_->device = nullptr;
     }
 
     void GpuContext::NoteWarning(const std::string& warning)
