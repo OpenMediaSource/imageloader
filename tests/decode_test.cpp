@@ -22,6 +22,7 @@
 #ifdef IMAGELOADER_HAS_D3D12
 #include "decoder_d3d12.h"
 #include "gpu_context.h"
+#include "nv12_convert.h"
 #endif
 
 namespace
@@ -1820,6 +1821,115 @@ int main()
             "a refusal raises no GPU warning");
         Check(gpu.Bytes() == 0,
             "the D3D12 backend releases its byte accounting per block");
+    }
+
+    // NV12 -> RGBA must land on the same bytes the software HEVC path produces
+    // from the same planes: that equality is what makes "hardware and software
+    // agree" checkable without a decoder profile on this machine (§7.2.5).
+    {
+        // Hand-built plane with three anchors: limited black, limited white and
+        // saturated red. BT.709 lifts red by 1.5748 * 0.5, so the red pixel sits
+        // near 201; the BT.601 integer table this code used to carry would give
+        // ~179 and is what the N-11c measurement blamed on chroma siting.
+        //
+        // 4x4 pixels means two chroma rows: the pair at (2,2) picks up row one's
+        // second pair, so the red anchor does not disturb the white one above it.
+        const uint32_t w = 4;
+        const uint32_t h = 4;
+        std::vector<uint8_t> y_plane(w * h, 16);
+        std::vector<uint8_t> uv_plane(w * (h / 2), 128);
+        y_plane[0 * w + 0] = 16;  // (0,0) black
+        y_plane[0 * w + 2] = 235; // (2,0) white
+        y_plane[0 * w + 3] = 235; // (3,0) white
+        // Lower chroma row, second pair: Cb empty, Cr full -> red at luma 16.
+        uv_plane[w + 2] = 16;  // Cb
+        uv_plane[w + 3] = 240; // Cr
+        std::vector<uint8_t> rgba;
+        imageloader::ConvertNv12ToRgba(y_plane.data(), w, uv_plane.data(), w, w,
+            h, rgba);
+        Check(rgba.size() == static_cast<size_t>(w) * h * 4,
+            "NV12 conversion sizes the output");
+        Check(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 255,
+            "NV12 limited black becomes 0,0,0,255");
+        Check(rgba[8] == 255 && rgba[9] == 255 && rgba[10] == 255,
+            "NV12 limited white becomes 255,255,255");
+        const size_t red_off = static_cast<size_t>(2 * w + 2) * 4;
+        const int red = rgba[red_off];
+        Check(red >= 198 && red <= 204,
+            "NV12 red follows BT.709, not the BT.601 integer table");
+        Check(rgba[red_off + 1] == 0 && rgba[red_off + 2] == 0,
+            "NV12 saturated red keeps green and blue at 0");
+
+        // Whole-picture equality against the software path's own arithmetic on
+        // the shared fixture: nearest chroma, the same coefficients, the same
+        // 16-bit step and the same top-byte truncation.
+        std::filesystem::path fixture(IMAGELOADER_TEST_DATA_DIR);
+        fixture /= "hevc_still_yuv420.raw";
+        std::ifstream f(fixture, std::ios::binary);
+        std::vector<uint8_t> yuv(
+            (std::istreambuf_iterator<char>(f)),
+            std::istreambuf_iterator<char>());
+        Check(yuv.size() == 128u * 72u * 3u / 2u,
+            "NV12 comparison fixture has the expected size");
+        if (yuv.size() == 128u * 72u * 3u / 2u)
+        {
+            const uint32_t fw = 128;
+            const uint32_t fh = 72;
+            const uint8_t* luma = yuv.data();
+            const uint8_t* cb = luma + fw * fh;
+            const uint8_t* cr = cb + (fw / 2) * (fh / 2);
+            std::vector<uint8_t> fuv(fw * (fh / 2), 0);
+            for (uint32_t cy = 0; cy < fh / 2; ++cy)
+            {
+                for (uint32_t cx = 0; cx < fw / 2; ++cx)
+                {
+                    fuv[cy * fw + cx * 2] = cb[cy * (fw / 2) + cx];
+                    fuv[cy * fw + cx * 2 + 1] = cr[cy * (fw / 2) + cx];
+                }
+            }
+            std::vector<uint8_t> fout;
+            imageloader::ConvertNv12ToRgba(luma, fw, fuv.data(), fw, fw, fh, fout);
+
+            auto unit = [](int sample, int black, int span) {
+                const double u =
+                    static_cast<double>(sample - black) / span;
+                return u <= 0.0 ? 0.0 : (u >= 1.0 ? 1.0 : u);
+            };
+            auto to_byte = [](double u) {
+                if (u <= 0.0)
+                    return static_cast<uint8_t>(0);
+                if (u >= 1.0)
+                    return static_cast<uint8_t>(255);
+                return static_cast<uint8_t>(
+                    static_cast<uint16_t>(std::lround(u * 65535.0)) >> 8);
+            };
+            int worst = 0;
+            for (uint32_t yy = 0; yy < fh; ++yy)
+            {
+                for (uint32_t xx = 0; xx < fw; ++xx)
+                {
+                    const double lu = unit(luma[yy * fw + xx], 16, 219);
+                    const int ci = (yy / 2) * fw + (xx / 2) * 2;
+                    const double cbu = unit(fuv[ci], 16, 224) - 0.5;
+                    const double cru = unit(fuv[ci + 1], 16, 224) - 0.5;
+                    const uint8_t exp[3] = {to_byte(lu + 1.5748 * cru),
+                        to_byte(lu - 0.1873 * cbu - 0.4681 * cru),
+                        to_byte(lu + 1.8556 * cbu)};
+                    const size_t off =
+                        (static_cast<size_t>(yy) * fw + xx) * 4;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        worst = std::max(worst,
+                            std::abs(static_cast<int>(fout[off + c]) -
+                                static_cast<int>(exp[c])));
+                    }
+                }
+            }
+            std::printf("nv12 convert: worst channel delta vs the software "
+                        "path %d\n", worst);
+            Check(worst == 0,
+                "NV12 conversion reproduces the software path byte for byte");
+        }
     }
 #endif
 

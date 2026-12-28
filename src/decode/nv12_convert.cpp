@@ -1,14 +1,46 @@
 #include "nv12_convert.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace imageloader
 {
     namespace
     {
-        uint8_t Clamp8(int value)
+        // The same three steps the software HEVC path performs
+        // (decoder_hevc_cpu.cpp: LimitedUnit -> ToSixteen -> WriteRgba16), copied
+        // literally instead of re-derived with an integer approximation. Two
+        // reasons: a hardware and a software decode of one still must land on the
+        // same bytes, and the integer table used to live here was BT.601
+        // (R = luma + 409/256 * Cr, B = luma + 516/256 * Cb), which left luma
+        // right but pulled saturated colours off by up to ~40 levels — the
+        // measured `mean |delta| 6.07 / worst 40` of N-11c was that bug, not
+        // chroma siting (design §7.2.5).
+        double LimitedUnit(int sample, int black, int span)
         {
-            return static_cast<uint8_t>(value < 0 ? 0 : (value > 255 ? 255 : value));
+            const double unit = static_cast<double>(sample - black) /
+                static_cast<double>(span);
+            if (unit <= 0.0)
+                return 0.0;
+            if (unit >= 1.0)
+                return 1.0;
+            return unit;
+        }
+
+        uint16_t ToSixteen(double unit)
+        {
+            if (unit <= 0.0)
+                return 0;
+            if (unit >= 1.0)
+                return 0xffffu;
+            return static_cast<uint16_t>(std::lround(unit * 65535.0));
+        }
+
+        // pixel_format.cpp's ToU8: no second rounding step, so the 8-bit output
+        // is the top byte of the 16-bit value.
+        uint8_t ToByte(uint16_t value)
+        {
+            return static_cast<uint8_t>(value >> 8);
         }
     } // namespace
 
@@ -24,17 +56,21 @@ namespace imageloader
             const uint8_t* row_uv = plane_uv + static_cast<size_t>(y / 2) * stride_uv;
             for (uint32_t x = 0; x < width; ++x)
             {
-                const int luma = (static_cast<int>(row_y[x]) - 16) * 298;
-                const int u = static_cast<int>(row_uv[(x / 2) * 2]) - 128;
-                const int v = static_cast<int>(row_uv[(x / 2) * 2 + 1]) - 128;
-                const int r = (luma + 409 * v + 128) >> 8;
-                const int g = (luma - 100 * u - 208 * v + 128) >> 8;
-                const int b = (luma + 516 * u + 128) >> 8;
+                const double luma_unit = LimitedUnit(row_y[x], 16, 219);
+                // 4:2:0 chroma is sampled at the pair covering (x, y); nearest
+                // takes the same sample the software path does, so the two
+                // outputs stay comparable pixel for pixel.
+                const int chroma_x = static_cast<int>(x >> 1);
+                const double cb_unit =
+                    LimitedUnit(row_uv[chroma_x * 2], 16, 224) - 0.5;
+                const double cr_unit =
+                    LimitedUnit(row_uv[chroma_x * 2 + 1], 16, 224) - 0.5;
                 uint8_t* pixel = out + (static_cast<size_t>(y) * width + x) * 4;
-                pixel[0] = Clamp8(r);
-                pixel[1] = Clamp8(g);
-                pixel[2] = Clamp8(b);
-                pixel[3] = 255;
+                pixel[0] = ToByte(ToSixteen(luma_unit + 1.5748 * cr_unit));
+                pixel[1] = ToByte(ToSixteen(
+                    luma_unit - 0.1873 * cb_unit - 0.4681 * cr_unit));
+                pixel[2] = ToByte(ToSixteen(luma_unit + 1.8556 * cb_unit));
+                pixel[3] = 0xff;
             }
         }
     }

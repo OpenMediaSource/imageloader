@@ -19,6 +19,13 @@ namespace imageloader
     // in the video's own matrix; stills are tagged BT.709 by every encoder that
     // matters, and the tile cache stores RGBA, so the choice is made once here
     // rather than deferred to the sampler.
+    //
+    // The arithmetic is a literal copy of the software HEVC path
+    // (LimitedUnit -> ToSixteen -> top byte), including nearest chroma at
+    // (x >> 1, y >> 1): a hardware and a software decode of one still must land
+    // on the same bytes, and `decode_test` asserts exactly that on the shared
+    // YUV fixture. Do not swap in an integer approximation such as the BT.601
+    // table; it keeps luma right and pulls saturated colours off (design §7.2.5).
     void ConvertNv12ToRgba(const uint8_t* plane_y, uint32_t stride_y,
         const uint8_t* plane_uv, uint32_t stride_uv, uint32_t width,
         uint32_t height, std::vector<uint8_t>& rgba);
