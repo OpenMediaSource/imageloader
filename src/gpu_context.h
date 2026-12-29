@@ -88,13 +88,41 @@ namespace imageloader
         // descriptor and the decoder heap descriptor must carry.
         bool DecoderProfile(uint32_t codec, GUID& profile);
 
-        // Byte accounting for the GPU half of INFO.gpu_peak_bytes and, later, the
+        // Byte accounting for the GPU half of INFO.gpu_peak_bytes and the
         // GPU texture budget (P1-4b). Surfaces, staging copies and decoder scratch
-        // all go through here.
+        // all go through here. These two counters are the *in flight* half: they
+        // are added before a submission and released once its pixels are on the
+        // CPU side, so Bytes() is 0 at rest.
         void AddBytes(uint64_t bytes);
         void ReleaseBytes(uint64_t bytes);
         uint64_t Bytes();
         uint64_t PeakBytes();
+
+        // The *resident* half: objects the backend keeps in its pool between
+        // decodes (decoder/heap pairs, NV12 surfaces, read-back and upload
+        // buffers). Pooling is what removes the per-decode creation cost
+        // (measured 13~19 ms of a tile, design §9), so these bytes stay accounted
+        // while the objects sit in the pool and must be bounded by a budget.
+        void AddResidentBytes(uint64_t bytes);
+        void ReleaseResidentBytes(uint64_t bytes);
+        uint64_t ResidentBytes();
+        uint64_t PeakResidentBytes();
+        // Peak of in flight + resident over the process lifetime: the honest
+        // number for INFO.gpu_peak_bytes, since the pool is real GPU memory even
+        // when nothing is being decoded.
+        uint64_t PeakTotalBytes();
+
+        // Bumped whenever the device is created or lost. A pool keyed on this
+        // generation can tell that every object a dead device handed out is
+        // unusable and must be dropped rather than reused.
+        uint64_t Generation();
+
+        // Pool effectiveness, for the tests and the probes: a hit means an object
+        // was handed out again instead of being created.
+        void NotePoolHit();
+        void NotePoolMiss();
+        uint64_t PoolHits();
+        uint64_t PoolMisses();
 
         // DXGI_ERROR_DEVICE_REMOVED / driver upgrade: the backend must stop
         // claiming work, fall back to the CPU, and rebuild on first use.

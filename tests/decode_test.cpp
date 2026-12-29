@@ -4314,6 +4314,79 @@ int main()
     std::filesystem::remove(path);
     std::filesystem::remove(big_path);
     std::filesystem::remove(png_path);
+
+    // The resident pool (P1-4b, design §9): creating a decoder, its heap, a
+    // surface and a read-back buffer costs 5~7 ms on UHD 630, and a viewer decodes
+    // every tile exactly once, so that cost lands on every tile unless the objects
+    // are reused. Decoding the same tile twice must therefore be served the second
+    // time without creating anything, while the in-flight accounting keeps
+    // returning to zero and the resident half stays inside its budget.
+#ifdef IMAGELOADER_HAS_D3D12
+    if (imageloader::CreateD3d12Backend()->SupportsPixels(IVP_LOAD_CODEC_HEVC))
+    {
+        imageloader::GpuContext& gpu = imageloader::GpuContext::Instance();
+        std::filesystem::path stream_path(IMAGELOADER_TEST_DATA_DIR);
+        stream_path /= "hevc_still.265";
+        std::ifstream stream_file(stream_path, std::ios::binary);
+        std::vector<uint8_t> stream(
+            (std::istreambuf_iterator<char>(stream_file)),
+            std::istreambuf_iterator<char>());
+        Check(!stream.empty(), "the HEVC pool fixture is missing");
+        if (!stream.empty())
+        {
+            const std::shared_ptr<imageloader::IDecodeBackend> backend =
+                imageloader::CreateD3d12Backend();
+            imageloader::DecodeBlockRequest request;
+            request.codec = IVP_LOAD_CODEC_HEVC;
+            request.data = stream.data();
+            request.size = stream.size();
+            request.width = 128;
+            request.height = 72;
+            request.target_format = IVP_FORMAT_RGBA8;
+
+            const uint64_t hits_before = gpu.PoolHits();
+            const uint64_t misses_before = gpu.PoolMisses();
+            bool served = true;
+            for (int i = 0; i < 2; ++i)
+            {
+                imageloader::DecodedTile tile;
+                std::string error;
+                if (backend->DecodePixels(request, tile, error) != IVP_STATUS_OK)
+                {
+                    std::printf("d3d12 pool: decode failed: %s\n", error.c_str());
+                    std::fflush(stdout);
+                    served = false;
+                }
+            }
+            const uint64_t hits = gpu.PoolHits() - hits_before;
+            const uint64_t misses = gpu.PoolMisses() - misses_before;
+            std::printf("d3d12 pool: hits +%llu, misses +%llu, resident %llu B "
+                        "(budget set by IMAGELOADER_D3D12_POOL_MB, default 64 MiB), "
+                        "live %llu B\n",
+                static_cast<unsigned long long>(hits),
+                static_cast<unsigned long long>(misses),
+                static_cast<unsigned long long>(gpu.ResidentBytes()),
+                static_cast<unsigned long long>(gpu.Bytes()));
+            if (served)
+            {
+                // Four kinds are pooled (decoder pair, surface, read-back, upload),
+                // so the first decode misses at most those four and the second one
+                // must not miss at all.
+                Check(misses <= 4,
+                    "the first pooled decode creates more objects than it pools");
+                Check(hits >= 4,
+                    "the second decode did not take the pooled objects");
+                Check(gpu.Bytes() == 0,
+                    "pooling must not change the in-flight accounting");
+                Check(gpu.ResidentBytes() > 0,
+                    "a served tile leaves its objects resident");
+                Check(gpu.ResidentBytes() <= gpu.PeakResidentBytes(),
+                    "the resident peak covers what is resident");
+            }
+        }
+    }
+#endif // IMAGELOADER_HAS_D3D12
+
     if (g_failures == 0)
         std::printf("imageloader decode test: OK\n");
     else

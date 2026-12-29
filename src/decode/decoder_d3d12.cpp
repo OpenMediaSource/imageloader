@@ -4,6 +4,7 @@
 
 #include <d3d12.h>
 #include <d3d12video.h>
+#include <d3dcompiler.h>
 #include <dxgi.h>
 
 #include <cstdio>
@@ -33,6 +34,20 @@ namespace imageloader
             Com() = default;
             Com(const Com&) = delete;
             Com& operator=(const Com&) = delete;
+            // Movable so the pool can keep objects in containers and hand them out
+            // by move; the pointer is dropped from the source to keep ownership
+            // single.
+            Com(Com&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+            Com& operator=(Com&& other) noexcept
+            {
+                if (this != &other)
+                {
+                    Reset();
+                    ptr_ = other.ptr_;
+                    other.ptr_ = nullptr;
+                }
+                return *this;
+            }
             ~Com()
             {
                 if (ptr_ != nullptr)
@@ -66,6 +81,15 @@ namespace imageloader
         bool IsDeviceLost(ID3D12Device* device)
         {
             return device != nullptr && FAILED(device->GetDeviceRemovedReason());
+        }
+
+
+        // GUID equality without dragging in memcmp on a padded struct.
+        bool SameProfile(const GUID& left, const GUID& right)
+        {
+            return left.Data1 == right.Data1 && left.Data2 == right.Data2 &&
+                left.Data3 == right.Data3 &&
+                std::memcmp(left.Data4, right.Data4, sizeof(left.Data4)) == 0;
         }
 
         // Whether this build is willing to claim the codec at all. The switch is
@@ -109,8 +133,50 @@ namespace imageloader
         // Queues and fences shared by every decode in the process. Two queues are
         // needed because a video-decode command list can decode and barrier but
         // cannot copy: the read-back goes through a COPY list on its own queue.
-        // Both are process-wide because the workloads are single stills and a
-        // queue per block would cost more than the decode itself.
+        //
+        // Both are process-wide and every decode is serialised on `mutex`: the
+        // driver does not survive two decodes in flight. Two threads submitting
+        // concurrently removed the device (0x887a0006) within a few tiles even on
+        // the same queue (design §7.2.4), so the overlap has to happen inside one
+        // submission, not across submissions.
+        // GPU-side NV12 -> RGBA (design §7.2.6). The pipeline, the uploaded Q32
+        // tables and a compute queue live here; only the views are rebuilt per
+        // picture, because they name that picture's surface.
+        struct GpuConvertState
+        {
+            Com<ID3D12RootSignature> root;
+            Com<ID3D12PipelineState> pso;
+            Com<ID3D12Resource> tables;
+            Com<ID3D12Resource> dims;
+            Com<ID3D12DescriptorHeap> heap;
+            Com<ID3D12CommandAllocator> allocator;
+            Com<ID3D12GraphicsCommandList> list;
+            Com<ID3D12Resource> target;
+            uint64_t target_bytes = 0;
+            bool tried = false;
+            bool ready = false;
+
+            void Reset()
+            {
+                root.Reset();
+                pso.Reset();
+                tables.Reset();
+                dims.Reset();
+                heap.Reset();
+                allocator.Reset();
+                list.Reset();
+                target.Reset();
+                // The target is the one piece that stays resident between frames,
+                // so the ledger has to follow it out (a device that was lost takes
+                // the resource with it; the ledger clamps at zero).
+                if (target_bytes != 0)
+                    GpuContext::Instance().ReleaseResidentBytes(target_bytes);
+                target_bytes = 0;
+                tried = false;
+                ready = false;
+            }
+        };
+
         struct Session
         {
             std::mutex mutex;
@@ -120,6 +186,12 @@ namespace imageloader
             Com<ID3D12CommandQueue> copy_queue;
             Com<ID3D12Fence> copy_fence;
             uint64_t copy_value = 0;
+            // A compute queue: a COPY queue cannot dispatch and a video-decode
+            // queue cannot either, so the conversion needs a third queue.
+            Com<ID3D12CommandQueue> convert_queue;
+            Com<ID3D12Fence> convert_fence;
+            uint64_t convert_value = 0;
+            GpuConvertState gpu_convert;
         };
 
         Session& GetSession()
@@ -127,6 +199,7 @@ namespace imageloader
             static Session session;
             return session;
         }
+
 
         void ResetSession(Session& session)
         {
@@ -136,6 +209,10 @@ namespace imageloader
             session.copy_queue.Reset();
             session.copy_fence.Reset();
             session.copy_value = 0;
+            session.convert_queue.Reset();
+            session.convert_fence.Reset();
+            session.convert_value = 0;
+            session.gpu_convert.Reset();
         }
 
         bool CreateQueue(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type,
@@ -171,7 +248,8 @@ namespace imageloader
             std::string& error)
         {
             if (session.decode_queue && session.decode_fence &&
-                session.copy_queue && session.copy_fence)
+                session.copy_queue && session.copy_fence &&
+                session.convert_queue && session.convert_fence)
                 return true;
             ResetSession(session);
             if (!CreateQueue(device, D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
@@ -186,8 +264,18 @@ namespace imageloader
                 ResetSession(session);
                 return false;
             }
+            // A compute queue is created even when the GPU conversion ends up
+            // unavailable: the queue is cheap and every decode needs the session
+            // to look identical, otherwise one failed path would keep resetting.
+            if (!CreateQueue(device, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    session.convert_queue, session.convert_fence, "compute", error))
+            {
+                ResetSession(session);
+                return false;
+            }
             session.decode_value = 0;
             session.copy_value = 0;
+            session.convert_value = 0;
             return true;
         }
 
@@ -220,6 +308,486 @@ namespace imageloader
             {
                 error = "d3d12-video: the decode queue did not finish in time";
                 return false;
+            }
+            return true;
+        }
+
+        // ---- NV12 -> RGBA on the GPU (design §7.2.6) ------------------------
+        //
+        // The read-back is priced per texel, not per byte: on UHD 630 a 4K NV12
+        // frame comes back at 0.44 GB/s (27.5 ms), while the same frame as RGBA
+        // comes back at 2.3 GB/s (13.8 ms). Converting on the GPU therefore pays
+        // twice over: a faster read-back and no 25 ms CPU pass.
+        //
+        // Byte-exactness is a hard requirement (decode_test compares the hardware
+        // path against the software path with zero tolerance), so the shader is
+        // the CPU's Q32 arithmetic and nothing else: the five tables are uploaded
+        // as (low, high) pairs, sums use a 32-bit add with carry, and the final
+        // byte is the same `(v * 65535 + 2^31) >> 40`. No floating point appears
+        // here on purpose - coarser 32-bit forms (Q14, Q30) flip samples that sit
+        // 4e-8 from a rounding boundary, and FXC lowers `round()` on a double
+        // through float32, so a double shader is not the same shader.
+        const char kNv12GpuShader[] = R"(
+cbuffer Dims : register(b0)
+{
+    uint gWidth;
+    uint gHeight;
+};
+
+Texture2D<float> luma : register(t0);
+Texture2D<float2> chroma : register(t1);
+ByteAddressBuffer tables : register(t2);
+RWByteAddressBuffer outRgba : register(u0);
+
+// Five tables of 256 signed 64-bit values, stored as (low, high).
+uint2 Entry(uint table, uint sample)
+{
+    return tables.Load2((table * 256u + sample) * 8u);
+}
+
+uint2 AddSigned(uint2 a, uint2 b)
+{
+    uint2 r;
+    r.x = a.x + b.x;
+    r.y = a.y + b.y + (r.x < a.x ? 1u : 0u);
+    return r;
+}
+
+uint2 Negate(uint2 a)
+{
+    uint2 r;
+    r.x = ~a.x + 1u;
+    r.y = ~a.y + (r.x == 0u ? 1u : 0u);
+    return r;
+}
+
+// floor((value * 65535 + 2^31) / 2^40) in 32-bit steps. The product never
+// exceeds 48 bits and the result is the top eight of those.
+uint ByteFromQ32(uint2 v)
+{
+    if ((int)v.y < 0) return 0u;
+    if (v.y > 0u) return 255u;
+    uint lo = v.x;
+    uint high16 = lo >> 16;
+    uint low = (lo & 0xffffu) << 16;
+    uint productLo = low - lo;
+    uint productHi = high16 - (low < lo ? 1u : 0u);
+    uint biased = productLo + 0x80000000u;
+    return (productHi + (biased < productLo ? 1u : 0u)) >> 8;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= gWidth || id.y >= gHeight)
+        return;
+    uint y = (uint)(luma.Load(int3(id.xy, 0)) * 255.0 + 0.5);
+    float2 cc = chroma.Load(int3(id.xy >> 1, 0));
+    uint cb = (uint)(cc.x * 255.0 + 0.5);
+    uint cr = (uint)(cc.y * 255.0 + 0.5);
+
+    uint2 l = Entry(0, y);
+    uint r = ByteFromQ32(AddSigned(l, Entry(1, cr)));
+    uint g = ByteFromQ32(
+        AddSigned(AddSigned(l, Negate(Entry(2, cb))), Negate(Entry(3, cr))));
+    uint b = ByteFromQ32(AddSigned(l, Entry(4, cb)));
+    outRgba.Store((id.y * gWidth + id.x) * 4, r | (g << 8) | (b << 16) | 0xff000000u);
+}
+)";
+
+        // `IMAGELOADER_D3D12_GPU_CONVERT=0` keeps the CPU path reachable for A/B
+        // measurement, the same way the pool switch does.
+        bool GpuConvertEnabled()
+        {
+            static const bool enabled = []() {
+                const char* text = std::getenv("IMAGELOADER_D3D12_GPU_CONVERT");
+                return text == nullptr || std::strcmp(text, "0") != 0;
+            }();
+            return enabled;
+        }
+
+        bool CreateUploadBuffer(ID3D12Device* device, uint64_t bytes,
+            Com<ID3D12Resource>& out, std::string& error)
+        {
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+            heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+            heap.CreationNodeMask = 1;
+            heap.VisibleNodeMask = 1;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = bytes;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            const HRESULT hr = device->CreateCommittedResource(&heap,
+                D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                nullptr, __uuidof(ID3D12Resource),
+                reinterpret_cast<void**>(out.Put()));
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert upload buffer creation failed " +
+                    Hex(hr);
+                return false;
+            }
+            return true;
+        }
+
+        // Built once per device: a driver without raw UAVs, a shader that fails to
+        // compile or a missing d3dcompiler all land here, leave `ready` false and
+        // send every later decode down the CPU path with one warning.
+        bool EnsureGpuConvert(ID3D12Device* device, GpuConvertState& state,
+            std::string& error)
+        {
+            if (state.tried)
+                return state.ready;
+            state.tried = true;
+
+            ID3DBlob* code = nullptr;
+            ID3DBlob* compile_error = nullptr;
+            const HRESULT compile_hr = D3DCompile(kNv12GpuShader,
+                sizeof(kNv12GpuShader) - 1, nullptr, nullptr, nullptr, "main",
+                "cs_5_1", 0, 0, &code, &compile_error);
+            if (FAILED(compile_hr))
+            {
+                error = std::string("d3d12-video: the GPU convert shader failed to "
+                    "compile: ") + (compile_error
+                        ? static_cast<const char*>(compile_error->GetBufferPointer())
+                        : Hex(compile_hr));
+                if (compile_error)
+                    compile_error->Release();
+                return false;
+            }
+            if (compile_error)
+                compile_error->Release();
+
+            D3D12_DESCRIPTOR_RANGE srv_range{};
+            srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            srv_range.NumDescriptors = 3;  // luma, chroma, tables
+            srv_range.BaseShaderRegister = 0;
+            D3D12_DESCRIPTOR_RANGE uav_range{};
+            uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            uav_range.NumDescriptors = 1;
+            uav_range.BaseShaderRegister = 0;
+            D3D12_ROOT_PARAMETER params[3]{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[0].DescriptorTable.NumDescriptorRanges = 1;
+            params[0].DescriptorTable.pDescriptorRanges = &srv_range;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable.NumDescriptorRanges = 1;
+            params[1].DescriptorTable.pDescriptorRanges = &uav_range;
+            params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[2].Descriptor.ShaderRegister = 0;
+            D3D12_ROOT_SIGNATURE_DESC signature{};
+            signature.NumParameters = 3;
+            signature.pParameters = params;
+            ID3DBlob* signature_blob = nullptr;
+            ID3DBlob* signature_error = nullptr;
+            const HRESULT signature_hr = D3D12SerializeRootSignature(&signature,
+                D3D_ROOT_SIGNATURE_VERSION_1, &signature_blob, &signature_error);
+            if (FAILED(signature_hr))
+            {
+                error = "d3d12-video: the GPU convert root signature failed " +
+                    Hex(signature_hr);
+                if (signature_error)
+                    signature_error->Release();
+                code->Release();
+                return false;
+            }
+            if (signature_error)
+                signature_error->Release();
+            HRESULT hr = device->CreateRootSignature(0,
+                signature_blob->GetBufferPointer(), signature_blob->GetBufferSize(),
+                __uuidof(ID3D12RootSignature),
+                reinterpret_cast<void**>(state.root.Put()));
+            signature_blob->Release();
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert root signature creation failed " +
+                    Hex(hr);
+                code->Release();
+                return false;
+            }
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+            pipeline.pRootSignature = state.root.Get();
+            pipeline.CS.pShaderBytecode = code->GetBufferPointer();
+            pipeline.CS.BytecodeLength = code->GetBufferSize();
+            hr = device->CreateComputePipelineState(&pipeline,
+                __uuidof(ID3D12PipelineState),
+                reinterpret_cast<void**>(state.pso.Put()));
+            code->Release();
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert pipeline creation failed " + Hex(hr);
+                return false;
+            }
+
+            // The tables are the CPU's own integers: whoever changes
+            // ConvertNv12ToRgba's rounding changes this pass with it.
+            constexpr uint64_t kTablesBytes = 5ull * 256ull * 8ull;
+            if (!CreateUploadBuffer(device, kTablesBytes, state.tables, error))
+                return false;
+            int64_t tables[5][256];
+            CopyNv12Q32Tables(tables);
+            void* mapped = nullptr;
+            hr = state.tables->Map(0, nullptr, &mapped);
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: mapping the GPU convert tables failed " + Hex(hr);
+                return false;
+            }
+            for (int table = 0; table < 5; ++table)
+            {
+                std::memcpy(static_cast<uint8_t*>(mapped) + table * 256 * 8,
+                    tables[table], 256 * 8);
+            }
+            state.tables->Unmap(0, nullptr);
+
+            if (!CreateUploadBuffer(device, 256, state.dims, error))
+                return false;
+
+            D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+            heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heap_desc.NumDescriptors = 4;
+            heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            hr = device->CreateDescriptorHeap(&heap_desc,
+                __uuidof(ID3D12DescriptorHeap),
+                reinterpret_cast<void**>(state.heap.Put()));
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert descriptor heap failed " + Hex(hr);
+                return false;
+            }
+
+            hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                __uuidof(ID3D12CommandAllocator),
+                reinterpret_cast<void**>(state.allocator.Put()));
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert allocator creation failed " + Hex(hr);
+                return false;
+            }
+            hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                state.allocator.Get(), nullptr,
+                __uuidof(ID3D12GraphicsCommandList),
+                reinterpret_cast<void**>(state.list.Put()));
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert command list creation failed " +
+                    Hex(hr);
+                return false;
+            }
+            // CreateCommandList leaves the new list recording, and an open list
+            // keeps its allocator busy, so the first Reset would fail with E_FAIL.
+            // Closing the empty list hands the allocator back before any use.
+            hr = state.list->Close();
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: closing the GPU convert list failed " + Hex(hr);
+                return false;
+            }
+
+            state.ready = true;
+            return true;
+        }
+
+        // Converts one decoded surface into `readback` (already at least
+        // width * height * 4 bytes) and waits for the compute queue. The surface
+        // enters and leaves in COMMON, the state the decode list hands over.
+        bool ConvertOnGpu(ID3D12Device* device, Session& session,
+            ID3D12Resource* surface, ID3D12Resource* readback, uint32_t width,
+            uint32_t height, std::string& error)
+        {
+            GpuConvertState& state = session.gpu_convert;
+            if (!EnsureGpuConvert(device, state, error))
+                return false;
+
+            const uint64_t bytes = static_cast<uint64_t>(width) * height * 4;
+            if (!state.target || state.target_bytes < bytes)
+            {
+                state.target.Reset();
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+                heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+                heap.CreationNodeMask = 1;
+                heap.VisibleNodeMask = 1;
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                desc.Width = bytes;
+                desc.Height = 1;
+                desc.DepthOrArraySize = 1;
+                desc.MipLevels = 1;
+                desc.SampleDesc.Count = 1;
+                desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                const HRESULT hr = device->CreateCommittedResource(&heap,
+                    D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                    __uuidof(ID3D12Resource),
+                    reinterpret_cast<void**>(state.target.Put()));
+                if (FAILED(hr))
+                {
+                    error = "d3d12-video: GPU convert target creation failed " +
+                        Hex(hr);
+                    return false;
+                }
+                state.target_bytes = bytes;
+                GpuContext::Instance().AddResidentBytes(bytes);
+            }
+
+            void* mapped_dims = nullptr;
+            HRESULT hr = state.dims->Map(0, nullptr, &mapped_dims);
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: mapping the GPU convert dims failed " + Hex(hr);
+                return false;
+            }
+            uint32_t* dims = static_cast<uint32_t*>(mapped_dims);
+            dims[0] = width;
+            dims[1] = height;
+            state.dims->Unmap(0, nullptr);
+
+            const UINT increment = device->GetDescriptorHandleIncrementSize(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu =
+                state.heap->GetCPUDescriptorHandleForHeapStart();
+            D3D12_SHADER_RESOURCE_VIEW_DESC luma{};
+            luma.Format = DXGI_FORMAT_R8_UNORM;
+            luma.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            luma.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            luma.Texture2D.MipLevels = 1;
+            // Planar views name the plane format, not the container: an SRV that
+            // says NV12 is rejected and takes the device with it.
+            device->CreateShaderResourceView(surface, &luma, cpu);
+            D3D12_SHADER_RESOURCE_VIEW_DESC chroma = luma;
+            chroma.Format = DXGI_FORMAT_R8G8_UNORM;
+            chroma.Texture2D.PlaneSlice = 1;
+            cpu.ptr += increment;
+            device->CreateShaderResourceView(surface, &chroma, cpu);
+            D3D12_SHADER_RESOURCE_VIEW_DESC tables_view{};
+            tables_view.Format = DXGI_FORMAT_R32_TYPELESS;
+            tables_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            tables_view.Shader4ComponentMapping =
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            tables_view.Buffer.NumElements = 5 * 256 * 2;
+            tables_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            cpu.ptr += increment;
+            device->CreateShaderResourceView(state.tables.Get(), &tables_view, cpu);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC target_view{};
+            target_view.Format = DXGI_FORMAT_R32_TYPELESS;
+            target_view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            target_view.Buffer.NumElements = static_cast<UINT>(bytes / 4);
+            target_view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            cpu.ptr += increment;
+            device->CreateUnorderedAccessView(state.target.Get(), nullptr,
+                &target_view, cpu);
+
+            hr = state.allocator->Reset();
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert allocator reset failed " + Hex(hr);
+                return false;
+            }
+            hr = state.list->Reset(state.allocator.Get(), state.pso.Get());
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert list reset failed " + Hex(hr);
+                return false;
+            }
+            ID3D12GraphicsCommandList* list = state.list.Get();
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = surface;
+            barrier.Transition.Subresource =
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            barrier.Transition.StateAfter =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            list->ResourceBarrier(1, &barrier);
+
+            ID3D12DescriptorHeap* heaps[] = {state.heap.Get()};
+            list->SetDescriptorHeaps(1, heaps);
+            list->SetComputeRootSignature(state.root.Get());
+            list->SetPipelineState(state.pso.Get());
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu =
+                state.heap->GetGPUDescriptorHandleForHeapStart();
+            list->SetComputeRootDescriptorTable(0, gpu);
+            gpu.ptr += increment * 3;
+            list->SetComputeRootDescriptorTable(1, gpu);
+            list->SetComputeRootConstantBufferView(2,
+                state.dims->GetGPUVirtualAddress());
+            list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+
+            D3D12_RESOURCE_BARRIER to_copy{};
+            to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_copy.Transition.pResource = state.target.Get();
+            to_copy.Transition.Subresource =
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list->ResourceBarrier(1, &to_copy);
+            list->CopyBufferRegion(readback, 0, state.target.Get(), 0, bytes);
+            // Back to the state the next picture's dispatch expects.
+            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            list->ResourceBarrier(1, &to_copy);
+
+            barrier.Transition.StateBefore =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            list->ResourceBarrier(1, &barrier);
+
+            hr = list->Close();
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert list close failed " + Hex(hr);
+                return false;
+            }
+            ID3D12CommandList* lists[] = {list};
+            session.convert_queue->ExecuteCommandLists(1, lists);
+            const uint64_t value = ++session.convert_value;
+            hr = session.convert_queue->Signal(session.convert_fence.Get(), value);
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: GPU convert fence signal failed " + Hex(hr);
+                return false;
+            }
+            HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (event == nullptr)
+            {
+                error = "d3d12-video: CreateEvent failed";
+                return false;
+            }
+            hr = session.convert_fence->SetEventOnCompletion(value, event);
+            if (FAILED(hr))
+            {
+                CloseHandle(event);
+                error = "d3d12-video: GPU convert fence wait failed " + Hex(hr);
+                return false;
+            }
+            const DWORD waited = WaitForSingleObject(event, 20000);
+            CloseHandle(event);
+            if (waited != WAIT_OBJECT_0)
+            {
+                error = "d3d12-video: the GPU convert queue did not finish in time";
+                return false;
+            }
+            return true;
+        }
+
+        // The all-zero-surface signature in RGBA: luma 0 with neutral chroma
+        // converts to solid (0, 83, 0), which no real picture starts with.
+        bool IsZeroSurfaceRgba(const uint8_t* rgba, uint64_t bytes)
+        {
+            for (uint64_t i = 0; i + 3 < bytes; i += 4)
+            {
+                if (rgba[i] != 0 || rgba[i + 1] != 83 || rgba[i + 2] != 0)
+                    return false;
             }
             return true;
         }
@@ -400,6 +968,363 @@ namespace imageloader
             return true;
         }
 
+        // ---- resident pool (P1-4b, design §9) ------------------------------
+        //
+        // On UHD 630 a tile decode costs 13~19 ms of *fixed* work before any pixel
+        // is decoded: CreateVideoDecoder, CreateVideoDecoderHeap, the NV12
+        // surface, the read-back buffer and the command objects are all created
+        // and torn down per block (measured 128x72: 13.5 ms vs libde265 0.9 ms;
+        // 256x144: 20.7 vs 2.1; 1024x576: 31.1 vs 18.5; only 4K wins, 191.6 vs
+        // 224.7). None of these objects is picture-specific, so a decode takes
+        // them from a pool and hands them back when it is done.
+        //
+        // The pool is process-wide (one context, one device), keyed on the device
+        // generation so an object a lost device handed out is never reused, and
+        // bounded by a resident byte budget. `IMAGELOADER_D3D12_POOL_MB` overrides
+        // the default; 0 disables pooling, which is how the pre-pool behaviour
+        // stays reachable for A/B measurement.
+        constexpr uint64_t kDefaultPoolBudget = 64ull * 1024ull * 1024ull;
+        // The decoder heap keeps one picture buffer (MaxDecodePictureBufferCount)
+        // plus driver work space; the surface is counted separately, so this is
+        // the heap's own footprint at roughly one NV12 picture plus slack.
+        constexpr uint64_t kDecoderHeapSlack = 1024ull * 1024ull;
+
+        struct PooledDecoderPair
+        {
+            GUID profile{};
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint64_t bytes = 0;
+            Com<ID3D12VideoDecoder> decoder;
+            Com<ID3D12VideoDecoderHeap> heap;
+        };
+
+        struct PooledSurface
+        {
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint64_t bytes = 0;
+            Com<ID3D12Resource> resource;
+        };
+
+        struct PooledBuffer
+        {
+            uint64_t bytes = 0;
+            D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT;
+            Com<ID3D12Resource> resource;
+        };
+
+        uint64_t Nv12Bytes(uint32_t width, uint32_t height)
+        {
+            return static_cast<uint64_t>(width) * height * 3 / 2;
+        }
+
+        uint64_t ReadPoolBudget()
+        {
+            const char* text = std::getenv("IMAGELOADER_D3D12_POOL_MB");
+            if (text == nullptr || *text == '\0')
+                return kDefaultPoolBudget;
+            char* end = nullptr;
+            const unsigned long long megabytes = std::strtoull(text, &end, 10);
+            if (end == text)
+                return kDefaultPoolBudget;
+            return static_cast<uint64_t>(megabytes) * 1024ull * 1024ull;
+        }
+
+        // Exact-key reuse, release-order eviction. A decode asks for the same
+        // geometry over and over (one tile shape per pyramid level), so the hit
+        // rate does not need a smarter policy; keeping the bookkeeping obviously
+        // correct matters more than the last few percent.
+        class ResidentPool
+        {
+        public:
+            static ResidentPool& Instance()
+            {
+                static ResidentPool pool;
+                return pool;
+            }
+
+            uint64_t Budget()
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return budget_;
+            }
+
+            bool AcquireDecoderPair(ID3D12VideoDevice* video, const GUID& profile,
+                uint32_t width, uint32_t height, PooledDecoderPair& out,
+                std::string& error)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    SyncGeneration();
+                    for (size_t i = 0; i < decoders_.size(); ++i)
+                    {
+                        PooledDecoderPair& entry = decoders_[i];
+                        if (entry.width != width || entry.height != height ||
+                            !SameProfile(entry.profile, profile))
+                            continue;
+                        out = std::move(entry);
+                        decoders_.erase(decoders_.begin() +
+                            static_cast<std::ptrdiff_t>(i));
+                        // A pooled object stops being resident the moment a decode borrows it:
+                        // the in-flight counter covers it from here on.
+                        GpuContext::Instance().ReleaseResidentBytes(out.bytes);
+                        GpuContext::Instance().NotePoolHit();
+                        return true;
+                    }
+                }
+                GpuContext::Instance().NotePoolMiss();
+
+                D3D12_VIDEO_DECODER_DESC decoder_desc{};
+                decoder_desc.NodeMask = 0;
+                decoder_desc.Configuration.DecodeProfile = profile;
+                decoder_desc.Configuration.BitstreamEncryption =
+                    D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE;
+                decoder_desc.Configuration.InterlaceType =
+                    D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE;
+                HRESULT hr = video->CreateVideoDecoder(&decoder_desc,
+                    __uuidof(ID3D12VideoDecoder),
+                    reinterpret_cast<void**>(out.decoder.Put()));
+                if (FAILED(hr))
+                {
+                    error = "d3d12-video: CreateVideoDecoder failed " + Hex(hr);
+                    return false;
+                }
+
+                D3D12_VIDEO_DECODER_HEAP_DESC heap_desc{};
+                heap_desc.NodeMask = 0;
+                heap_desc.Configuration.DecodeProfile = profile;
+                heap_desc.Configuration.BitstreamEncryption =
+                    D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE;
+                heap_desc.Configuration.InterlaceType =
+                    D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE;
+                heap_desc.DecodeWidth = width;
+                heap_desc.DecodeHeight = height;
+                heap_desc.Format = DXGI_FORMAT_NV12;
+                heap_desc.FrameRate.Numerator = 30;
+                heap_desc.FrameRate.Denominator = 1;
+                heap_desc.BitRate = 0;
+                // A still decodes against no reference, so one picture buffer is all
+                // the display order needs.
+                heap_desc.MaxDecodePictureBufferCount = 1;
+                hr = video->CreateVideoDecoderHeap(&heap_desc,
+                    __uuidof(ID3D12VideoDecoderHeap),
+                    reinterpret_cast<void**>(out.heap.Put()));
+                if (FAILED(hr))
+                {
+                    error = "d3d12-video: CreateVideoDecoderHeap failed " + Hex(hr);
+                    return false;
+                }
+                out.profile = profile;
+                out.width = width;
+                out.height = height;
+                out.bytes = Nv12Bytes(width, height) + kDecoderHeapSlack;
+                return true;
+            }
+
+            void ReleaseDecoderPair(PooledDecoderPair& item)
+            {
+                if (!item.decoder || !item.heap)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                SyncGeneration();
+                if (budget_ == 0)
+                    return;
+                GpuContext::Instance().AddResidentBytes(item.bytes);
+                decoders_.push_back(std::move(item));
+                Trim();
+            }
+
+            bool AcquireSurface(ID3D12Device* device, uint32_t width,
+                uint32_t height, PooledSurface& out, std::string& error)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    SyncGeneration();
+                    for (size_t i = 0; i < surfaces_.size(); ++i)
+                    {
+                        PooledSurface& entry = surfaces_[i];
+                        if (entry.width != width || entry.height != height)
+                            continue;
+                        out = std::move(entry);
+                        surfaces_.erase(surfaces_.begin() +
+                            static_cast<std::ptrdiff_t>(i));
+                        GpuContext::Instance().ReleaseResidentBytes(out.bytes);
+                        GpuContext::Instance().NotePoolHit();
+                        return true;
+                    }
+                }
+                GpuContext::Instance().NotePoolMiss();
+                if (!CreateOutputSurface(device, width, height, out.resource, error))
+                    return false;
+                out.width = width;
+                out.height = height;
+                out.bytes = Nv12Bytes(width, height);
+                return true;
+            }
+
+            void ReleaseSurface(PooledSurface& item)
+            {
+                if (!item.resource)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                SyncGeneration();
+                if (budget_ == 0)
+                    return;
+                GpuContext::Instance().AddResidentBytes(item.bytes);
+                surfaces_.push_back(std::move(item));
+                Trim();
+            }
+
+            bool AcquireBuffer(ID3D12Device* device, uint64_t bytes,
+                D3D12_HEAP_TYPE heap, PooledBuffer& out, std::string& error)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    SyncGeneration();
+                    for (size_t i = 0; i < buffers_.size(); ++i)
+                    {
+                        PooledBuffer& entry = buffers_[i];
+                        if (entry.bytes < bytes || entry.heap != heap)
+                            continue;
+                        out = std::move(entry);
+                        buffers_.erase(buffers_.begin() +
+                            static_cast<std::ptrdiff_t>(i));
+                        GpuContext::Instance().ReleaseResidentBytes(out.bytes);
+                        GpuContext::Instance().NotePoolHit();
+                        return true;
+                    }
+                }
+                GpuContext::Instance().NotePoolMiss();
+                if (!CreateBuffer(device, bytes, heap, out.resource, error))
+                    return false;
+                out.bytes = bytes;
+                out.heap = heap;
+                return true;
+            }
+
+            void ReleaseBuffer(PooledBuffer& item)
+            {
+                if (!item.resource)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                SyncGeneration();
+                if (budget_ == 0)
+                    return;
+                GpuContext::Instance().AddResidentBytes(item.bytes);
+                buffers_.push_back(std::move(item));
+                Trim();
+            }
+
+        private:
+            ResidentPool() : budget_(ReadPoolBudget()),
+                generation_(GpuContext::Instance().Generation())
+            {
+            }
+
+            // Drops everything when the device changed or pooling is off. Called
+            // under the lock, on every acquire and release, so an object can never
+            // outlive the device that created it.
+            void SyncGeneration()
+            {
+                const uint64_t generation = GpuContext::Instance().Generation();
+                if (generation == generation_ && budget_ != 0)
+                    return;
+                DropAll();
+                generation_ = generation;
+            }
+
+            void DropAll()
+            {
+                for (PooledDecoderPair& entry : decoders_)
+                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
+                for (PooledSurface& entry : surfaces_)
+                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
+                for (PooledBuffer& entry : buffers_)
+                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
+                decoders_.clear();
+                surfaces_.clear();
+                buffers_.clear();
+            }
+
+            // Evicts the oldest idle object until the resident bytes fit the
+            // budget. Objects in use are not in these containers at all, so the
+            // budget bounds what is idle, not what a decode is using.
+            void Trim()
+            {
+                GpuContext& gpu = GpuContext::Instance();
+                while (gpu.ResidentBytes() > budget_)
+                {
+                    if (!decoders_.empty())
+                    {
+                        gpu.ReleaseResidentBytes(decoders_.front().bytes);
+                        decoders_.erase(decoders_.begin());
+                        continue;
+                    }
+                    if (!buffers_.empty())
+                    {
+                        gpu.ReleaseResidentBytes(buffers_.front().bytes);
+                        buffers_.erase(buffers_.begin());
+                        continue;
+                    }
+                    if (!surfaces_.empty())
+                    {
+                        gpu.ReleaseResidentBytes(surfaces_.front().bytes);
+                        surfaces_.erase(surfaces_.begin());
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            std::mutex mutex_;
+            uint64_t budget_ = 0;
+            uint64_t generation_ = 0;
+            std::vector<PooledDecoderPair> decoders_;
+            std::vector<PooledSurface> surfaces_;
+            std::vector<PooledBuffer> buffers_;
+        };
+
+        // Leases: every object a decode borrows goes back to the pool when the
+        // lease dies, including on an early return. `pool` stays false when the
+        // decode touched the object in a way that leaves its state unknown (a
+        // surface that was transitioned into VIDEO_DECODE_WRITE and never copied
+        // out), and then the object is simply dropped.
+        struct DecoderLease
+        {
+            PooledDecoderPair pair;
+            bool pool = false;
+            ~DecoderLease()
+            {
+                if (pool)
+                    ResidentPool::Instance().ReleaseDecoderPair(pair);
+            }
+        };
+
+        struct SurfaceLease
+        {
+            PooledSurface surface;
+            bool pool = false;
+            ~SurfaceLease()
+            {
+                if (pool)
+                    ResidentPool::Instance().ReleaseSurface(surface);
+            }
+            ID3D12Resource* Get() const { return surface.resource.Get(); }
+        };
+
+        struct BufferLease
+        {
+            PooledBuffer buffer;
+            bool pool = false;
+            ~BufferLease()
+            {
+                if (pool)
+                    ResidentPool::Instance().ReleaseBuffer(buffer);
+            }
+            ID3D12Resource* Get() const { return buffer.resource.Get(); }
+        };
+
         // One picture, start to finish. The caller serialises on the session
         // mutex, so this can assume the queue is idle.
         IvpStatus DecodePicture(ID3D12Device* device, ID3D12VideoDevice* video,
@@ -448,66 +1373,32 @@ namespace imageloader
                 return IVP_STATUS_UNSUPPORTED;
             }
 
-            Com<ID3D12Resource> output;
-            if (!CreateOutputSurface(device, width, height, output, error))
+            SurfaceLease output;
+            if (!ResidentPool::Instance().AcquireSurface(device, width, height,
+                    output.surface, error))
                 return IVP_STATUS_UNSUPPORTED;
 
-            // The decoder descriptor carries only the profile (plus encryption and
-            // interlace); geometry lives on the decoder heap.
-            D3D12_VIDEO_DECODER_DESC decoder_desc{};
-            decoder_desc.NodeMask = 0;
-            decoder_desc.Configuration.DecodeProfile = profile;
-            decoder_desc.Configuration.BitstreamEncryption =
-                D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE;
-            decoder_desc.Configuration.InterlaceType =
-                D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE;
-            Com<ID3D12VideoDecoder> decoder;
-            hr = video->CreateVideoDecoder(&decoder_desc,
-                __uuidof(ID3D12VideoDecoder),
-                reinterpret_cast<void**>(decoder.Put()));
-            if (FAILED(hr))
+            // The decoder and its heap are the most expensive pair to create and
+            // carry nothing picture-specific, so they come from the pool too.
+            DecoderLease decoder;
+            if (!ResidentPool::Instance().AcquireDecoderPair(video, profile, width,
+                    height, decoder.pair, error))
             {
                 if (IsDeviceLost(device))
                     GpuContext::Instance().MarkLost();
-                error = "d3d12-video: CreateVideoDecoder failed " + Hex(hr);
-                return IVP_STATUS_UNSUPPORTED;
-            }
-
-            D3D12_VIDEO_DECODER_HEAP_DESC heap_desc{};
-            heap_desc.NodeMask = 0;
-            heap_desc.Configuration.DecodeProfile = profile;
-            heap_desc.Configuration.BitstreamEncryption =
-                D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE;
-            heap_desc.Configuration.InterlaceType =
-                D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE;
-            heap_desc.DecodeWidth = width;
-            heap_desc.DecodeHeight = height;
-            heap_desc.Format = DXGI_FORMAT_NV12;
-            heap_desc.FrameRate.Numerator = 30;
-            heap_desc.FrameRate.Denominator = 1;
-            heap_desc.BitRate = 0;
-            // A still decodes against no reference, so one picture buffer is all
-            // the display order needs.
-            heap_desc.MaxDecodePictureBufferCount = 1;
-            Com<ID3D12VideoDecoderHeap> heap;
-            hr = video->CreateVideoDecoderHeap(&heap_desc,
-                __uuidof(ID3D12VideoDecoderHeap),
-                reinterpret_cast<void**>(heap.Put()));
-            if (FAILED(hr))
-            {
-                error = "d3d12-video: CreateVideoDecoderHeap failed " + Hex(hr);
                 return IVP_STATUS_UNSUPPORTED;
             }
 
             // Compressed bytes go through a buffer the driver can read; the slice
             // table refers to offsets inside it.
-            Com<ID3D12Resource> bitstream_buffer;
-            if (!CreateBuffer(device, submission.bitstream_size,
-                    D3D12_HEAP_TYPE_UPLOAD, bitstream_buffer, error))
+            BufferLease bitstream_buffer;
+            if (!ResidentPool::Instance().AcquireBuffer(device,
+                    submission.bitstream_size, D3D12_HEAP_TYPE_UPLOAD,
+                    bitstream_buffer.buffer, error))
                 return IVP_STATUS_UNSUPPORTED;
             {
                 void* mapped = nullptr;
-                hr = bitstream_buffer->Map(0, nullptr, &mapped);
+                hr = bitstream_buffer.Get()->Map(0, nullptr, &mapped);
                 if (FAILED(hr))
                 {
                     error = "d3d12-video: mapping the bitstream failed " + Hex(hr);
@@ -515,7 +1406,7 @@ namespace imageloader
                 }
                 std::memcpy(mapped, submission.bitstream,
                     submission.bitstream_size);
-                bitstream_buffer->Unmap(0, nullptr);
+                bitstream_buffer.Get()->Unmap(0, nullptr);
             }
 
             // The read-back target follows the surface's copyable layout. NV12
@@ -523,7 +1414,7 @@ namespace imageloader
             // the copy has to be issued once per plane: with a single footprint
             // only the luma plane is transferred (FFmpeg's d3d12va read-back
             // walks the planes the same way).
-            const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
+            const D3D12_RESOURCE_DESC output_desc = output.Get()->GetDesc();
             D3D12_FEATURE_DATA_FORMAT_INFO format_info{};
             format_info.Format = output_desc.Format;
             hr = device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO,
@@ -538,14 +1429,29 @@ namespace imageloader
             UINT64 total_bytes = 0;
             device->GetCopyableFootprints(&output_desc, 0, kPlaneCount, 0,
                 layouts, nullptr, nullptr, &total_bytes);
-            Com<ID3D12Resource> readback;
-            if (!CreateBuffer(device, total_bytes, D3D12_HEAP_TYPE_READBACK,
-                    readback, error))
+            // The GPU path reads the surface as a shader resource and writes RGBA,
+            // so it needs four bytes per pixel in the read-back where the CPU path
+            // needs 1.5. Taking the larger buffer either way keeps the fallback
+            // inside the same lease (the pool matches "at least this size").
+            std::string convert_error;
+            if (GpuConvertEnabled() &&
+                !EnsureGpuConvert(device, session.gpu_convert, convert_error))
+            {
+                GpuContext::Instance().NoteWarning(convert_error +
+                    "; every decode falls back to the CPU conversion");
+            }
+            const bool gpu_convert = session.gpu_convert.ready;
+            const uint64_t rgba_bytes =
+                static_cast<uint64_t>(width) * height * 4;
+            BufferLease readback;
+            if (!ResidentPool::Instance().AcquireBuffer(device,
+                    gpu_convert ? rgba_bytes : total_bytes,
+                    D3D12_HEAP_TYPE_READBACK, readback.buffer, error))
                 return IVP_STATUS_UNSUPPORTED;
 
-            const uint64_t gpu_bytes = total_bytes +
+            const uint64_t gpu_bytes = readback.buffer.bytes +
                 static_cast<uint64_t>(width) * height * 3 / 2 +
-                submission.bitstream_size;
+                submission.bitstream_size + (gpu_convert ? rgba_bytes : 0);
             GpuContext::Instance().AddBytes(gpu_bytes);
 
             Com<ID3D12CommandAllocator> allocator;
@@ -605,7 +1511,7 @@ namespace imageloader
             input.FrameArguments[1].Size =
                 static_cast<UINT>(submission.slice_bytes);
             input.FrameArguments[1].pData = const_cast<void*>(submission.slices);
-            input.pHeap = heap.Get();
+            input.pHeap = decoder.pair.heap.Get();
             input.CompressedBitstream.pBuffer = bitstream_buffer.Get();
             input.CompressedBitstream.Offset = 0;
             input.CompressedBitstream.Size =
@@ -623,7 +1529,7 @@ namespace imageloader
             // matrix produces RGBA, exactly like the software paths.
             output_args.ConversionArguments.Enable = 0;
 
-            list->DecodeFrame(decoder.Get(), &output_args, &input);
+            list->DecodeFrame(decoder.pair.decoder.Get(), &output_args, &input);
 
             // Back to COMMON: the read-back is a separate COPY list, and it needs a
             // known state to transition from.
@@ -660,9 +1566,36 @@ namespace imageloader
                 return IVP_STATUS_UNSUPPORTED;
             }
 
-            // The decode queue is idle, so the copy can start without a
-            // cross-queue dependency.
-            if (!CopyToReadback(device, session, output.Get(), readback.Get(),
+            // The decode queue is idle, so the conversion (or, when the shader
+            // path is unavailable, the copy) can start without a cross-queue
+            // dependency.
+            bool converted_on_gpu = false;
+            if (gpu_convert)
+            {
+                std::string gpu_error;
+                if (ConvertOnGpu(device, session, output.Get(), readback.Get(),
+                        width, height, gpu_error))
+                {
+                    converted_on_gpu = true;
+                }
+                else
+                {
+                    // The surface may be left mid-transition, so a fallback needs
+                    // a device that is still there; anything else drops the block
+                    // instead of reading a half-converted frame.
+                    GpuContext::Instance().NoteWarning(gpu_error +
+                        "; this block falls back to the CPU conversion");
+                    if (IsDeviceLost(device))
+                    {
+                        GpuContext::Instance().ReleaseBytes(gpu_bytes);
+                        GpuContext::Instance().MarkLost();
+                        ResetSession(session);
+                        return IVP_STATUS_UNSUPPORTED;
+                    }
+                }
+            }
+            if (!converted_on_gpu &&
+                !CopyToReadback(device, session, output.Get(), readback.Get(),
                     layouts, error))
             {
                 GpuContext::Instance().ReleaseBytes(gpu_bytes);
@@ -675,7 +1608,7 @@ namespace imageloader
             }
 
             void* mapped = nullptr;
-            hr = readback->Map(0, nullptr, &mapped);
+            hr = readback.Get()->Map(0, nullptr, &mapped);
             if (FAILED(hr))
             {
                 GpuContext::Instance().ReleaseBytes(gpu_bytes);
@@ -684,6 +1617,40 @@ namespace imageloader
             }
 
             const uint8_t* base = static_cast<const uint8_t*>(mapped);
+            if (converted_on_gpu)
+            {
+                if (IsZeroSurfaceRgba(base, rgba_bytes))
+                {
+                    GpuContext::Instance().NoteWarning(
+                        std::string("d3d12-video: ") + submission.label +
+                        " decode wrote an all-zero surface (" +
+                        std::to_string(width) + "x" + std::to_string(height) +
+                        "); the driver accepted the submission but produced no "
+                        "picture (design §7.2.2)");
+                }
+                out.pixels.assign(base, base + rgba_bytes);
+                readback.Get()->Unmap(0, nullptr);
+                out.width = width;
+                out.height = height;
+                out.stride = width * 4;
+                out.format = IVP_FORMAT_RGBA8;
+                out.source_bytes = 0;
+                GpuContext::Instance().ReleaseBytes(gpu_bytes);
+                output.pool = true;
+                readback.pool = true;
+                bitstream_buffer.pool = true;
+                decoder.pool = true;
+                const uint32_t display_width = submission.display_width != 0
+                    ? submission.display_width
+                    : width;
+                const uint32_t display_height = submission.display_height != 0
+                    ? submission.display_height
+                    : height;
+                if (!CropToDisplay(display_width, display_height, out, error))
+                    return IVP_STATUS_UNSUPPORTED;
+                GpuContext::Instance().NoteDecode();
+                return IVP_STATUS_OK;
+            }
             // Each plane sits at its own offset in the staging buffer and may use
             // its own row pitch, so the two strides are taken separately.
             const uint32_t stride = layouts[0].Footprint.RowPitch;
@@ -707,7 +1674,7 @@ namespace imageloader
 
             ConvertNv12ToRgba(plane_y, stride, plane_uv, chroma_stride, width,
                 height, out.pixels);
-            readback->Unmap(0, nullptr);
+            readback.Get()->Unmap(0, nullptr);
 
             out.width = width;
             out.height = height;
@@ -716,6 +1683,16 @@ namespace imageloader
             out.source_bytes = 0;
 
             GpuContext::Instance().ReleaseBytes(gpu_bytes);
+
+            // Everything borrowed is in a state the next decode can start from:
+            // the copy list left the surface in COMMON, the read-back was unmapped,
+            // the upload buffer was unmapped, and the decoder/heap pair finished a
+            // complete frame. Only now do the leases hand them back, so an abort
+            // earlier on still drops its objects instead of poisoning the pool.
+            output.pool = true;
+            readback.pool = true;
+            bitstream_buffer.pool = true;
+            decoder.pool = true;
 
             // The codec's own padding (HEVC conformance window, AV1 render size)
             // is not image content: crop it here instead of pushing it to the
@@ -999,3 +1976,15 @@ namespace imageloader
         return std::make_shared<D3d12Backend>();
     }
 } // namespace imageloader
+
+
+
+
+
+
+
+
+
+
+
+

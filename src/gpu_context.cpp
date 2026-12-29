@@ -58,6 +58,12 @@ namespace imageloader
         std::vector<GUID> profiles;
         uint64_t bytes = 0;
         uint64_t peak = 0;
+        uint64_t resident = 0;
+        uint64_t resident_peak = 0;
+        uint64_t peak_total = 0;
+        uint64_t generation = 1;
+        uint64_t pool_hits = 0;
+        uint64_t pool_misses = 0;
         std::string warning;
         uint32_t warnings = 0;
         uint64_t decodes = 0;
@@ -184,6 +190,10 @@ namespace imageloader
 
             EnumerateProfiles(state);
 
+            // A new device invalidates every pooled object the previous one handed
+            // out, so the generation moves with it (§9: a lost device must never
+            // be reused through a stale surface).
+            ++state->generation;
             state->available = true;
             return true;
         }
@@ -351,12 +361,80 @@ namespace imageloader
         state_->bytes += bytes;
         if (state_->bytes > state_->peak)
             state_->peak = state_->bytes;
+        const uint64_t total = state_->bytes + state_->resident;
+        if (total > state_->peak_total)
+            state_->peak_total = total;
     }
 
     void GpuContext::ReleaseBytes(uint64_t bytes)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->bytes = bytes > state_->bytes ? 0 : state_->bytes - bytes;
+    }
+
+    void GpuContext::AddResidentBytes(uint64_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->resident += bytes;
+        if (state_->resident > state_->resident_peak)
+            state_->resident_peak = state_->resident;
+        const uint64_t total = state_->bytes + state_->resident;
+        if (total > state_->peak_total)
+            state_->peak_total = total;
+    }
+
+    void GpuContext::ReleaseResidentBytes(uint64_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->resident = bytes > state_->resident ? 0 : state_->resident - bytes;
+    }
+
+    uint64_t GpuContext::ResidentBytes()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->resident;
+    }
+
+    uint64_t GpuContext::PeakResidentBytes()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->resident_peak;
+    }
+
+    uint64_t GpuContext::PeakTotalBytes()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->peak_total;
+    }
+
+    uint64_t GpuContext::Generation()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->generation;
+    }
+
+    void GpuContext::NotePoolHit()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ++state_->pool_hits;
+    }
+
+    void GpuContext::NotePoolMiss()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ++state_->pool_misses;
+    }
+
+    uint64_t GpuContext::PoolHits()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->pool_hits;
+    }
+
+    uint64_t GpuContext::PoolMisses()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->pool_misses;
     }
 
     uint64_t GpuContext::Bytes()
@@ -385,6 +463,8 @@ namespace imageloader
         state_->lost = true;
         state_->available = false;
         state_->tried = false;
+        // Anything the pool still holds came from a device that is gone.
+        ++state_->generation;
         state_->error = "d3d12-video: device lost";
         ReleaseState(state_);
     }

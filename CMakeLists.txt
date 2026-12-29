@@ -99,7 +99,9 @@ if(NOT IMAGELOADER_WITH_D3D12)
     list(REMOVE_ITEM IMAGELOADER_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_context.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/decoder_d3d12.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode/nv12_convert.cpp
+        # src/decode/nv12_convert.cpp stays: it is plain CPU byte work (matrix,
+        # black-plane probe, conformance crop) with no D3D header in it, and
+        # imageloader_nv12_test exercises it in every configuration.
         # The HEVC access-unit parser names DXVA structures from dxva.h, so it is
         # part of the hardware backend rather than of the always-built core.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/parser/hevc_parser.cpp
@@ -130,7 +132,10 @@ if(IMAGELOADER_WITH_D3D12)
     target_compile_definitions(imageloader_core PUBLIC IMAGELOADER_HAS_D3D12=1)
     # d3d12video.h declares the decode-profile GUIDs; dxguid defines them
     # (D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN and friends are exported there).
-    target_link_libraries(imageloader_core PUBLIC d3d12 dxgi dxguid)
+    # d3dcompiler builds the NV12 -> RGBA compute shader at first use instead of
+    # shipping a precompiled blob; the DLL ships with Windows 10 and later
+    # (design §7.2.6).
+    target_link_libraries(imageloader_core PUBLIC d3d12 dxgi dxguid d3dcompiler)
     message(STATUS "imageloader: D3D12 hardware decode backend enabled")
 endif()
 
@@ -626,6 +631,15 @@ if(IMAGELOADER_BUILD_TESTS)
     target_compile_definitions(imageloader_dicom_test PRIVATE
         IMAGELOADER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME imageloader_dicom_test COMMAND imageloader_dicom_test)
+
+    # NV12 -> RGBA: the hardware path is held to the software path's bytes, so this
+    # test carries a literal copy of that pipeline and compares pixel for pixel.
+    add_executable(imageloader_nv12_test tests/nv12_test.cpp)
+    target_include_directories(imageloader_nv12_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_nv12_test PRIVATE imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_nv12_test COMMAND imageloader_nv12_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

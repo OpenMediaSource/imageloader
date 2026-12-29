@@ -20,15 +20,23 @@ namespace imageloader
     // matters, and the tile cache stores RGBA, so the choice is made once here
     // rather than deferred to the sampler.
     //
-    // The arithmetic is a literal copy of the software HEVC path
-    // (LimitedUnit -> ToSixteen -> top byte), including nearest chroma at
-    // (x >> 1, y >> 1): a hardware and a software decode of one still must land
-    // on the same bytes, and `decode_test` asserts exactly that on the shared
-    // YUV fixture. Do not swap in an integer approximation such as the BT.601
+    // The arithmetic is an exact integer restatement of the software HEVC path
+    // (LimitedUnit -> BT.709 matrix -> ToSixteen -> top byte), including nearest
+    // chroma at (x >> 1, y >> 1): a hardware and a software decode of one still
+    // must land on the same bytes, and both `decode_test` (on the shared YUV
+    // fixture) and `nv12_test` (against a literal copy of those three steps)
+    // assert exactly that. Do not swap in an approximation such as the BT.601
     // table; it keeps luma right and pulls saturated colours off (design §7.2.5).
     void ConvertNv12ToRgba(const uint8_t* plane_y, uint32_t stride_y,
         const uint8_t* plane_uv, uint32_t stride_uv, uint32_t width,
         uint32_t height, std::vector<uint8_t>& rgba);
+
+    // The Q32 integers ConvertNv12ToRgba is built from, handed out so the GPU
+    // pass can upload the very same numbers instead of rebuilding its own copy of
+    // the rounding. Two paths that must agree byte for byte cannot each own the
+    // table; order is luma, redFromCr, greenFromCb, greenFromCr, blueFromCb
+    // (design §7.2.6).
+    void CopyNv12Q32Tables(int64_t out[5][256]);
 
     // True when the luma plane is entirely zero. A driver that reports success
     // and writes nothing leaves the surface cleared, which decodes to full

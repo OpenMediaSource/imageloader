@@ -1,21 +1,45 @@
 #include "nv12_convert.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace imageloader
 {
     namespace
     {
-        // The same three steps the software HEVC path performs
-        // (decoder_hevc_cpu.cpp: LimitedUnit -> ToSixteen -> WriteRgba16), copied
-        // literally instead of re-derived with an integer approximation. Two
-        // reasons: a hardware and a software decode of one still must land on the
-        // same bytes, and the integer table used to live here was BT.601
-        // (R = luma + 409/256 * Cr, B = luma + 516/256 * Cb), which left luma
-        // right but pulled saturated colours off by up to ~40 levels — the
-        // measured `mean |delta| 6.07 / worst 40` of N-11c was that bug, not
-        // chroma siting (design §7.2.5).
+        // The software HEVC path (decoder_hevc_cpu.cpp) maps each sample to 0..1
+        // with LimitedUnit, applies the BT.709 matrix in double, rounds once with
+        // ToSixteen and keeps the top byte. A hardware decode of the same still has
+        // to land on the same bytes, so what follows is that pipeline restated
+        // exactly, not a look-alike integer approximation: an earlier BT.601 table
+        // in this file pulled saturated colours off by up to ~40 levels
+        // (design §7.2.5).
+        //
+        //   ToByte(ToSixteen(v)) == floor(lround(v * 65535) / 256)
+        //                        == floor(v * 65535 / 256 + 1 / 512)
+        //
+        // with v held as Q32 fixed point, so the byte is one multiply and one shift
+        // and no division and no std::lround: the double version needed two
+        // divisions plus three library calls per pixel and measured 8~11 ms for one
+        // 1024x576 tile (design §7.2.4). Q32 rounding moves each term by at most
+        // 2^-33, far below the 1/512 step, and the differential check over all
+        // 256^3 (Y, Cb, Cr) triples reports zero mismatches against the double path.
+        constexpr int64_t kOneQ32 = 1LL << 32;
+
+        struct SampleTables
+        {
+            // Q32 fixed point; the four matrix coefficients are the same decimals
+            // the software path multiplies by.
+            int64_t luma[256];        // LimitedUnit(y, 16, 219)
+            int64_t redFromCr[256];   // 1.5748 * (LimitedUnit(cr, 16, 224) - 0.5)
+            int64_t greenFromCb[256]; // 0.1873 * (LimitedUnit(cb, 16, 224) - 0.5)
+            int64_t greenFromCr[256]; // 0.4681 * (LimitedUnit(cr, 16, 224) - 0.5)
+            int64_t blueFromCb[256];  // 1.8556 * (LimitedUnit(cb, 16, 224) - 0.5)
+        };
+
+        // The same clamp LimitedUnit applies: 16 black level, 219/224 span, so
+        // neutral chroma sits at half span.
         double LimitedUnit(int sample, int black, int span)
         {
             const double unit = static_cast<double>(sample - black) /
@@ -27,22 +51,53 @@ namespace imageloader
             return unit;
         }
 
-        uint16_t ToSixteen(double unit)
+        SampleTables BuildTables()
         {
-            if (unit <= 0.0)
-                return 0;
-            if (unit >= 1.0)
-                return 0xffffu;
-            return static_cast<uint16_t>(std::lround(unit * 65535.0));
+            SampleTables tables;
+            for (int sample = 0; sample < 256; ++sample)
+            {
+                const double cb = LimitedUnit(sample, 16, 224) - 0.5;
+                const double cr = LimitedUnit(sample, 16, 224) - 0.5;
+                tables.luma[sample] =
+                    std::llround(LimitedUnit(sample, 16, 219) * 4294967296.0);
+                tables.redFromCr[sample] = std::llround(1.5748 * cr * 4294967296.0);
+                tables.greenFromCb[sample] = std::llround(0.1873 * cb * 4294967296.0);
+                tables.greenFromCr[sample] = std::llround(0.4681 * cr * 4294967296.0);
+                tables.blueFromCb[sample] = std::llround(1.8556 * cb * 4294967296.0);
+            }
+            return tables;
         }
 
-        // pixel_format.cpp's ToU8: no second rounding step, so the 8-bit output
-        // is the top byte of the 16-bit value.
-        uint8_t ToByte(uint16_t value)
+        const SampleTables& Tables()
         {
-            return static_cast<uint8_t>(value >> 8);
+            static const SampleTables tables = BuildTables();
+            return tables;
+        }
+
+        // ToByte(ToSixteen(value)), including ToSixteen's clamp to the full 16-bit
+        // range before the top byte is taken.
+        inline uint8_t ByteFromQ32(int64_t value)
+        {
+            if (value <= 0)
+                return 0;
+            if (value >= kOneQ32)
+                return 255;
+            return static_cast<uint8_t>((value * 65535 + (1LL << 31)) >> 40);
         }
     } // namespace
+
+    void CopyNv12Q32Tables(int64_t out[5][256])
+    {
+        const SampleTables& tables = Tables();
+        for (int sample = 0; sample < 256; ++sample)
+        {
+            out[0][sample] = tables.luma[sample];
+            out[1][sample] = tables.redFromCr[sample];
+            out[2][sample] = tables.greenFromCb[sample];
+            out[3][sample] = tables.greenFromCr[sample];
+            out[4][sample] = tables.blueFromCb[sample];
+        }
+    }
 
     void ConvertNv12ToRgba(const uint8_t* plane_y, uint32_t stride_y,
         const uint8_t* plane_uv, uint32_t stride_uv, uint32_t width,
@@ -50,26 +105,25 @@ namespace imageloader
     {
         rgba.resize(static_cast<size_t>(width) * height * 4);
         uint8_t* out = rgba.data();
+        const SampleTables& tables = Tables();
         for (uint32_t y = 0; y < height; ++y)
         {
             const uint8_t* row_y = plane_y + static_cast<size_t>(y) * stride_y;
             const uint8_t* row_uv = plane_uv + static_cast<size_t>(y / 2) * stride_uv;
             for (uint32_t x = 0; x < width; ++x)
             {
-                const double luma_unit = LimitedUnit(row_y[x], 16, 219);
+                const int64_t luma = tables.luma[row_y[x]];
                 // 4:2:0 chroma is sampled at the pair covering (x, y); nearest
                 // takes the same sample the software path does, so the two
                 // outputs stay comparable pixel for pixel.
                 const int chroma_x = static_cast<int>(x >> 1);
-                const double cb_unit =
-                    LimitedUnit(row_uv[chroma_x * 2], 16, 224) - 0.5;
-                const double cr_unit =
-                    LimitedUnit(row_uv[chroma_x * 2 + 1], 16, 224) - 0.5;
+                const uint8_t cb_sample = row_uv[chroma_x * 2];
+                const uint8_t cr_sample = row_uv[chroma_x * 2 + 1];
                 uint8_t* pixel = out + (static_cast<size_t>(y) * width + x) * 4;
-                pixel[0] = ToByte(ToSixteen(luma_unit + 1.5748 * cr_unit));
-                pixel[1] = ToByte(ToSixteen(
-                    luma_unit - 0.1873 * cb_unit - 0.4681 * cr_unit));
-                pixel[2] = ToByte(ToSixteen(luma_unit + 1.8556 * cb_unit));
+                pixel[0] = ByteFromQ32(luma + tables.redFromCr[cr_sample]);
+                pixel[1] = ByteFromQ32(
+                    luma - tables.greenFromCb[cb_sample] - tables.greenFromCr[cr_sample]);
+                pixel[2] = ByteFromQ32(luma + tables.blueFromCb[cb_sample]);
                 pixel[3] = 0xff;
             }
         }
