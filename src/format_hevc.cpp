@@ -135,18 +135,24 @@ namespace imageloader
             request.width = level_.width;
             request.height = level_.height;
             request.target_format = target;
-            DecodedTile decoded;
+            // Decode straight into the caller's tile: it may arrive with a
+            // recycled pixel buffer, and moving a local over it would throw that
+            // buffer away and fault in fresh pages (design §7.2.6).
+            out.ClearMeta();
             const IvpStatus status =
-                backends_->DecodePixels(request, decoded, error);
+                backends_->DecodePixels(request, out, error);
             if (status != IVP_STATUS_OK)
+            {
+                out.pixels.clear();
                 return status;
-            if (decoded.width != level_.width || decoded.height != level_.height ||
-                decoded.format != target)
+            }
+            if (out.width != level_.width || out.height != level_.height ||
+                out.format != target)
             {
                 error = "decoded HEVC image geometry or format disagrees with its SPS";
+                out.pixels.clear();
                 return IVP_STATUS_PLUGIN_ERROR;
             }
-            out = std::move(decoded);
             out.source_bytes = bytes.size();
             return IVP_STATUS_OK;
         }

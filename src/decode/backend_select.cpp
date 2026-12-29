@@ -179,12 +179,19 @@ namespace imageloader
         DecodedTile& out, std::string& error)
     {
         std::string first_error;
+        // The caller's tile may arrive with a recycled pixel buffer; carry it
+        // through the attempts instead of decoding into a bare local and moving
+        // it over, which would fault in fresh pages for every tile (design
+        // §7.2.6). The first backend that accepts it keeps it.
+        std::vector<uint8_t> warm = std::move(out.pixels);
         for (const auto& backend : Ordered())
         {
             if (!backend->SupportsPixels(request.codec))
                 continue;
             std::string attempt_error;
             DecodedTile attempt;
+            attempt.transient = out.transient;
+            attempt.pixels = std::move(warm);
             const IvpStatus st = backend->DecodePixels(request, attempt,
                 attempt_error);
             if (st == IVP_STATUS_OK)
@@ -193,8 +200,12 @@ namespace imageloader
                 out = std::move(attempt);
                 return st;
             }
+            // Whatever the attempt still holds goes on to the next backend (or
+            // back to the caller), so a fallback does not throw the pages away.
+            warm = std::move(attempt.pixels);
             if (backend->Kind() == IVP_LOAD_BACKEND_CPU)
             {
+                out.pixels = std::move(warm);
                 error = attempt_error;
                 return st;
             }
@@ -202,6 +213,7 @@ namespace imageloader
             if (first_error.empty())
                 first_error = attempt_error;
         }
+        out.pixels = std::move(warm);
         error = first_error.empty()
             ? "no decode backend decodes codec " + std::to_string(request.codec)
             : first_error;

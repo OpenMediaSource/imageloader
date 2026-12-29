@@ -2,6 +2,8 @@
 #define IMAGELOADER_IMAGE_TYPES_H
 
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,9 +44,62 @@ namespace imageloader
         uint32_t height = 0;
         uint32_t format = IVP_FORMAT_UNKNOWN;
         uint32_t stride = 0;
+        // Owned pixels. A hardware backend may leave this empty and point
+        // `borrowed` at its own read-back surface instead (transient tiles only).
         std::vector<uint8_t> pixels;
         uint64_t source_bytes = 0;
         uint64_t decode_us = 0;
+        // Set by the caller before a decode: "this tile is read once and then
+        // dropped". It lets a hardware backend hand the mapped read-back buffer
+        // over instead of copying it into `pixels` (design §7.2.6).
+        bool transient = false;
+        // Borrowed rows, valid while `keep_alive` lives. Never cached or
+        // sampled: the memory is write-combined and reads at PCIe speed.
+        const uint8_t* borrowed = nullptr;
+        std::shared_ptr<void> keep_alive;
+
+        bool Owned() const { return borrowed == nullptr; }
+
+        const uint8_t* Data() const
+        {
+            return borrowed != nullptr ? borrowed : pixels.data();
+        }
+
+        // Bytes the pixels occupy, whichever way they are stored.
+        uint64_t Bytes() const
+        {
+            if (borrowed != nullptr)
+                return static_cast<uint64_t>(stride) * height;
+            return pixels.size();
+        }
+
+        // Clears the metadata but keeps the pixel storage, so a recycled buffer
+        // can be refilled without faulting in fresh pages.
+        void ClearMeta()
+        {
+            width = 0;
+            height = 0;
+            format = IVP_FORMAT_UNKNOWN;
+            stride = 0;
+            source_bytes = 0;
+            decode_us = 0;
+            borrowed = nullptr;
+            keep_alive.reset();
+        }
+
+        // Copies a borrowed tile into owned pixels. Called before a tile is
+        // cached or sampled, both of which read the pixels many times.
+        void Materialize()
+        {
+            if (borrowed == nullptr)
+                return;
+            std::vector<uint8_t> copy(Bytes());
+            if (!copy.empty())
+                std::memcpy(copy.data(), borrowed, copy.size());
+            pixels.swap(copy);
+            borrowed = nullptr;
+            keep_alive.reset();
+        }
     };
 
     struct TileLocation

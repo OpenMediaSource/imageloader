@@ -710,21 +710,24 @@ namespace imageloader
         const auto cancelled = [this, &request]() {
             return IsCancelled(request.request_id);
         };
-        const IvpStatus st = source->GetTile(tile_req.level, tile_req.tile_x,
-            tile_req.tile_y, format, limit, false, tile, cache_hit,
+        const IvpStatus st = source->GetTileTransient(tile_req.level,
+            tile_req.tile_x, tile_req.tile_y, format, limit, tile, cache_hit,
             bytes_read, error, cancelled);
         (void)bytes_read;
         if (st != IVP_STATUS_OK)
             return Fail(response, st, error);
         if (!tile || tile->width != actual_w || tile->height != actual_h ||
             tile->format != format)
-            return Fail(response, IVP_STATUS_PLUGIN_ERROR,
+            return Fail(response, st == IVP_STATUS_OK ? IVP_STATUS_PLUGIN_ERROR : st,
                 "decoded tile geometry or format mismatch");
         uint8_t* dst = static_cast<uint8_t*>(out->data);
+        // `Data()` is either the owned pixels or, on a transient miss, the
+        // backend's mapped read-back buffer: rows are copied once either way,
+        // which is the whole point of asking for a transient tile.
         for (uint32_t y = 0; y < actual_h; ++y)
         {
             std::memcpy(dst + static_cast<size_t>(y) * stride,
-                tile->pixels.data() + static_cast<size_t>(y) * tile->stride,
+                tile->Data() + static_cast<size_t>(y) * tile->stride,
                 row_bytes);
         }
         SetBufferDesc(*out, total, actual_w, actual_h, FormatChannels(format),

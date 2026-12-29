@@ -17,6 +17,7 @@
 #include "imageloader/loader_contract.h"
 #include "loader_session.h"
 #include "pixel_format.h"
+#include "tile_buffer_pool.h"
 #include "tile_cache.h"
 #include "view_renderer.h"
 #ifdef IMAGELOADER_HAS_D3D12
@@ -3878,6 +3879,43 @@ int main()
         Check(cache.PeakBytes() == 4u * 128u * 128u * 4u, "peak survives eviction");
     }
 
+    // Recycled tile buffers: a 4K tile handed back to the pool must come out of
+    // the next tile with the same capacity, and the pool must stay at two slots
+    // so it cannot hoard memory (design §7.2.6).
+    {
+        imageloader::TileBufferPool& pool = imageloader::TileBufferPool::Instance();
+        const uint64_t taken_before = pool.Taken();
+        const uint64_t given_before = pool.Given();
+        pool.Clear();
+        Check(pool.Bytes() == 0 && pool.Slots() == 0, "pool starts empty after Clear");
+
+        std::vector<uint8_t> first(4096, 7);
+        pool.Give(std::move(first));
+        Check(pool.Slots() == 1, "pool takes one buffer back");
+        std::vector<uint8_t> warm = pool.Take();
+        Check(warm.size() == 0 && warm.capacity() >= 4096,
+            "Take hands out capacity, not size");
+        Check(pool.Slots() == 0, "Take empties the slot");
+        Check(pool.Taken() == taken_before + 1, "Take counts the recycle");
+        Check(pool.Given() == given_before + 1, "Give counts the return");
+
+        pool.Give(std::move(warm));
+        pool.Give(std::vector<uint8_t>(4096, 1));
+        pool.Give(std::vector<uint8_t>(4096, 2));
+        Check(pool.Slots() == imageloader::TileBufferPool::kSlots,
+            "pool caps at two slots");
+        const uint64_t dropped_before = pool.Dropped();
+        pool.Give(std::vector<uint8_t>(4096, 3));
+        Check(pool.Dropped() == dropped_before + 1,
+            "a third buffer is dropped instead of kept");
+        pool.Give(std::vector<uint8_t>(
+            imageloader::TileBufferPool::kMaxBufferBytes + 1, 0));
+        Check(pool.Slots() == imageloader::TileBufferPool::kSlots,
+            "an oversized buffer is not admitted");
+        pool.Clear();
+        Check(pool.Bytes() == 0 && pool.Slots() == 0, "Clear empties the pool again");
+    }
+
     // Pinned tiles survive traffic-driven eviction; the host budget still wins
     // over a pin, because the contract promises cpu_cache_bytes <= budget.
     {
@@ -4383,6 +4421,39 @@ int main()
                 Check(gpu.ResidentBytes() <= gpu.PeakResidentBytes(),
                     "the resident peak covers what is resident");
             }
+
+            // A transient tile may borrow the mapped read-back instead of copying
+            // 33 MB into owned pixels (design §7.2.6). The pixels must not change,
+            // the lease must ride along with the tile, and the read-back must come
+            // back to the pool once the tile dies.
+            {
+                imageloader::DecodedTile borrowed;
+                borrowed.transient = true;
+                std::string error;
+                const IvpStatus bs = backend->DecodePixels(request, borrowed, error);
+                Check(bs == IVP_STATUS_OK, "a transient hardware decode serves the block");
+                imageloader::DecodedTile owned;
+                const IvpStatus os = backend->DecodePixels(request, owned, error);
+                Check(os == IVP_STATUS_OK, "an owned hardware decode serves the block");
+                Check(borrowed.width == owned.width && borrowed.height == owned.height &&
+                        borrowed.format == owned.format &&
+                        borrowed.stride == owned.stride,
+                    "borrowed and owned tiles agree on geometry");
+                const size_t owned_bytes = static_cast<size_t>(owned.Bytes());
+                Check(borrowed.Bytes() == owned_bytes && owned_bytes != 0 &&
+                        std::memcmp(borrowed.Data(), owned.Data(), owned_bytes) == 0,
+                    "borrowing the read-back does not change the pixels");
+                std::printf("d3d12 transient tile: %s\n",
+                    borrowed.Owned() ? "owned" : "borrowed the read-back");
+                if (!borrowed.Owned())
+                {
+                    Check(borrowed.keep_alive != nullptr && borrowed.pixels.empty(),
+                        "a borrowed tile carries its read-back lease and no owned "
+                        "pixels");
+                }
+            }
+            Check(gpu.Bytes() == 0,
+                "a dropped borrowed tile returns its read-back to the pool");
         }
     }
 #endif // IMAGELOADER_HAS_D3D12

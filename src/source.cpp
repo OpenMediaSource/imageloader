@@ -13,6 +13,7 @@
 #include "format_single.h"
 #include "format_tiff.h"
 #include "imageloader/loader_contract.h"
+#include "tile_buffer_pool.h"
 #ifdef IMAGELOADER_HAS_D3D12
 #include "gpu_context.h"
 #endif
@@ -25,6 +26,21 @@ namespace imageloader
             size_t sig_size)
         {
             return size >= sig_size && std::memcmp(data, sig, sig_size) == 0;
+        }
+
+        // A tile that starts life with a recycled pixel buffer, and gives it
+        // back when the last reference dies (design §7.2.6). Only the tiles the
+        // cache owns go through here; stack tiles in tests and format adapters
+        // are plain objects.
+        std::shared_ptr<DecodedTile> MakeTile()
+        {
+            DecodedTile* tile = new DecodedTile();
+            tile->pixels = TileBufferPool::Instance().Take();
+            return std::shared_ptr<DecodedTile>(tile, [](DecodedTile* dying) {
+                if (dying->pixels.capacity() != 0)
+                    TileBufferPool::Instance().Give(std::move(dying->pixels));
+                delete dying;
+            });
         }
     } // namespace
 
@@ -172,6 +188,26 @@ namespace imageloader
         uint64_t& bytes_read, std::string& error,
         const std::function<bool()>& cancelled, bool pin)
     {
+        return GetTileImpl(level, tx, ty, format, max_pixels, no_cache, false,
+            out, cache_hit, bytes_read, error, cancelled, pin);
+    }
+
+    IvpStatus Source::GetTileTransient(uint32_t level, uint32_t tx,
+        uint32_t ty, uint32_t format, uint64_t max_pixels,
+        std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
+        uint64_t& bytes_read, std::string& error,
+        const std::function<bool()>& cancelled)
+    {
+        return GetTileImpl(level, tx, ty, format, max_pixels, true, true, out,
+            cache_hit, bytes_read, error, cancelled, false);
+    }
+
+    IvpStatus Source::GetTileImpl(uint32_t level, uint32_t tx, uint32_t ty,
+        uint32_t format, uint64_t max_pixels, bool no_cache, bool transient,
+        std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
+        uint64_t& bytes_read, std::string& error,
+        const std::function<bool()>& cancelled, bool pin)
+    {
         bytes_read = 0;
         cache_hit = false;
         if (cancelled && cancelled())
@@ -206,7 +242,8 @@ namespace imageloader
             }
         }
         ++cache_misses_;
-        std::shared_ptr<DecodedTile> tile = std::make_shared<DecodedTile>();
+        std::shared_ptr<DecodedTile> tile = MakeTile();
+        tile->transient = transient;
         const auto start = std::chrono::steady_clock::now();
         const IvpStatus status = adapter_->DecodeTile(level, tx, ty, format,
             max_pixels, *tile, error);
@@ -226,7 +263,7 @@ namespace imageloader
         {
             // Peak accounting for INFO: a decode holds the compressed block and
             // the decoded pixels at the same time.
-            const uint64_t touched = tile->source_bytes + tile->pixels.size();
+            const uint64_t touched = tile->source_bytes + tile->Bytes();
             uint64_t seen = peak_decode_bytes_.load(std::memory_order_relaxed);
             while (touched > seen &&
                 !peak_decode_bytes_.compare_exchange_weak(seen, touched,
@@ -234,9 +271,18 @@ namespace imageloader
             {
             }
         }
-        cache_.Put(key, tile, !no_cache);
-        if (pin)
-            cache_.Pin(key);
+        // A borrowed tile may only leave this function to a caller that reads it
+        // once; everything else (the cache, the sampler) needs owned pixels, so
+        // the single copy happens here rather than at every reader.
+        const bool keep_borrowed = transient && no_cache;
+        if (!keep_borrowed && !tile->Owned())
+            tile->Materialize();
+        if (!keep_borrowed)
+        {
+            cache_.Put(key, tile, !no_cache);
+            if (pin)
+                cache_.Pin(key);
+        }
         out = std::move(tile);
         return IVP_STATUS_OK;
     }

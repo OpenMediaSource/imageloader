@@ -159,11 +159,11 @@ namespace imageloader
         if (x >= tile.width || y >= tile.height || tile.stride == 0)
             return false;
         const uint32_t bpp = FormatBytesPerPixel(tile.format);
-        if (bpp == 0 || tile.stride < bpp || tile.pixels.size() <
+        if (bpp == 0 || tile.stride < bpp || tile.Bytes() <
                 static_cast<size_t>(y) * tile.stride +
                     static_cast<size_t>(tile.width) * bpp)
             return false;
-        const uint8_t* src = tile.pixels.data() +
+        const uint8_t* src = tile.Data() +
             static_cast<size_t>(y) * tile.stride +
             static_cast<size_t>(x) * bpp;
         switch (tile.format)

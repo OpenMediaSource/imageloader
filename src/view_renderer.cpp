@@ -187,7 +187,7 @@ namespace imageloader
                 const size_t need = static_cast<size_t>(tile.height - 1) *
                         tile.stride +
                     static_cast<size_t>(tile.width) * bpp;
-                if (tile.pixels.size() < need)
+                if (tile.Bytes() < need)
                     continue;
                 const uint32_t tx = static_cast<uint32_t>(entry.first >> 32);
                 const uint32_t ty = static_cast<uint32_t>(entry.first & 0xffffffffu);
@@ -215,7 +215,7 @@ namespace imageloader
             Rgba16& out)
         {
             const DecodedTile& tile = *cell.tile;
-            const uint8_t* src = tile.pixels.data() +
+            const uint8_t* src = tile.Data() +
                 static_cast<size_t>(y) * tile.stride +
                 static_cast<size_t>(x) * cell.bpp;
             switch (cell.kind)

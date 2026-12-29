@@ -85,6 +85,18 @@ namespace imageloader
             uint64_t& bytes_read, std::string& error,
             const std::function<bool()>& cancelled, bool pin = false);
 
+        // Same lookup, but a cache miss decodes a transient tile: the caller
+        // reads the rows once and drops it, so a hardware backend may hand back
+        // its mapped read-back buffer instead of copying into owned pixels. The
+        // tile is never admitted to the cache, and callers must not sample it
+        // more than once (the memory reads at PCIe speed). A cache hit is still
+        // served from the cache, so a tile already rendered costs nothing extra.
+        IvpStatus GetTileTransient(uint32_t level, uint32_t tx, uint32_t ty,
+            uint32_t format, uint64_t max_pixels,
+            std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
+            uint64_t& bytes_read, std::string& error,
+            const std::function<bool()>& cancelled);
+
         SourceStats Stats() const;
         void SetLastViewUs(uint64_t us);
 
@@ -120,6 +132,12 @@ namespace imageloader
         }
 
     private:
+        IvpStatus GetTileImpl(uint32_t level, uint32_t tx, uint32_t ty,
+            uint32_t format, uint64_t max_pixels, bool no_cache, bool transient,
+            std::shared_ptr<const DecodedTile>& out, bool& cache_hit,
+            uint64_t& bytes_read, std::string& error,
+            const std::function<bool()>& cancelled, bool pin);
+
         std::unique_ptr<FormatAdapter> adapter_;
         uint32_t container_ = 0;
         uint32_t source_flags_ = 0;

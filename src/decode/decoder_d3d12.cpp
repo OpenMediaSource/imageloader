@@ -1514,6 +1514,25 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         };
 
+        // Holds a read-back buffer that a transient tile is still reading. The
+        // lease's destructor returns the buffer to the pool only after the frame
+        // is unmapped, so the pool never hands out a mapped buffer.
+        struct ReadbackFrame
+        {
+            BufferLease readback;
+            void* mapped = nullptr;
+            // Bytes this frame keeps on the in-flight account until it dies.
+            uint64_t bytes = 0;
+
+            ~ReadbackFrame()
+            {
+                if (mapped != nullptr && readback.Get() != nullptr)
+                    readback.Get()->Unmap(0, nullptr);
+                if (bytes != 0)
+                    GpuContext::Instance().ReleaseBytes(bytes);
+            }
+        };
+
         // One picture, start to finish. The caller serialises on the session
         // mutex, so this can assume the queue is idle.
         IvpStatus DecodePicture(ID3D12Device* device, ID3D12VideoDevice* video,
@@ -1634,7 +1653,12 @@ void main(uint3 id : SV_DispatchThreadID)
             const bool gpu_convert = session.gpu_convert.ready;
             const uint64_t rgba_bytes =
                 static_cast<uint64_t>(width) * height * 4;
-            BufferLease readback;
+            // The read-back can outlive this call: a transient tile borrows the
+            // mapped rows instead of copying them, so the lease rides along in a
+            // shared holder that unmaps and returns the buffer when the tile dies
+            // (design §7.2.6).
+            auto readback_frame = std::make_shared<ReadbackFrame>();
+            BufferLease& readback = readback_frame->readback;
             if (!ResidentPool::Instance().AcquireBuffer(device,
                     gpu_convert ? rgba_bytes : total_bytes,
                     D3D12_HEAP_TYPE_READBACK, readback.buffer, error))
@@ -1807,26 +1831,51 @@ void main(uint3 id : SV_DispatchThreadID)
                         "); the driver accepted the submission but produced no "
                         "picture (design §7.2.2)");
                 }
-                out.pixels.assign(base, base + rgba_bytes);
-                readback.Get()->Unmap(0, nullptr);
-                StageTraceSay("assign", trace0.Lap());
-                out.width = width;
-                out.height = height;
-                out.stride = width * 4;
-                out.format = IVP_FORMAT_RGBA8;
-                out.source_bytes = 0;
-                GpuContext::Instance().ReleaseBytes(gpu_bytes);
-                output.pool = true;
-                readback.pool = true;
-                bitstream_buffer.pool = true;
-                decoder.pool = true;
-                command.pool = true;
                 const uint32_t display_width = submission.display_width != 0
                     ? submission.display_width
                     : width;
                 const uint32_t display_height = submission.display_height != 0
                     ? submission.display_height
                     : height;
+                const bool no_crop =
+                    display_width == width && display_height == height;
+                out.width = width;
+                out.height = height;
+                out.stride = width * 4;
+                out.format = IVP_FORMAT_RGBA8;
+                out.source_bytes = 0;
+                if (out.transient && no_crop)
+                {
+                    // The tile is read once by its caller, so hand over the
+                    // mapped rows instead of copying 33 MB into owned pixels
+                    // (design §7.2.6). The read-back stays out of the pool and
+                    // mapped for as long as the tile lives; everything else is
+                    // already finished with and goes back now.
+                    out.pixels.clear();
+                    out.borrowed = base;
+                    readback_frame->mapped = mapped;
+                    readback_frame->bytes = readback.buffer.bytes;
+                    out.keep_alive = readback_frame;
+                    StageTraceSay("borrow", trace0.Lap());
+                    GpuContext::Instance().ReleaseBytes(
+                        gpu_bytes - readback.buffer.bytes);
+                    output.pool = true;
+                    readback.pool = true;
+                    bitstream_buffer.pool = true;
+                    decoder.pool = true;
+                    command.pool = true;
+                    GpuContext::Instance().NoteDecode();
+                    return IVP_STATUS_OK;
+                }
+                out.pixels.assign(base, base + rgba_bytes);
+                readback.Get()->Unmap(0, nullptr);
+                StageTraceSay("assign", trace0.Lap());
+                GpuContext::Instance().ReleaseBytes(gpu_bytes);
+                output.pool = true;
+                readback.pool = true;
+                bitstream_buffer.pool = true;
+                decoder.pool = true;
+                command.pool = true;
                 if (!CropToDisplay(display_width, display_height, out, error))
                     return IVP_STATUS_UNSUPPORTED;
                 StageTraceSay("crop", trace0.Lap());
