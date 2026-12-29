@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -394,6 +395,35 @@ void main(uint3 id : SV_DispatchThreadID)
     outRgba.Store((id.y * gWidth + id.x) * 4, r | (g << 8) | (b << 16) | 0xff000000u);
 }
 )";
+
+        // Per-block stage timings for `IMAGELOADER_D3D12_TRACE` builds: the same
+        // instrument the pool and Q32 work were measured with, kept behind an
+        // environment variable because it costs a clock read per stage.
+        struct StageTrace
+        {
+            std::chrono::steady_clock::time_point start;
+            StageTrace() : start(std::chrono::steady_clock::now()) {}
+            double Now() const
+            {
+                return std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+            }
+        };
+
+        bool StageTraceOn()
+        {
+            static const bool on = []() {
+                const char* text = std::getenv("IMAGELOADER_D3D12_TRACE");
+                return text != nullptr && std::strcmp(text, "0") != 0;
+            }();
+            return on;
+        }
+
+        void StageTraceSay(const char* stage, double ms)
+        {
+            if (StageTraceOn())
+                std::fprintf(stderr, "[trace] %-16s %6.2f ms\n", stage, ms);
+        }
 
         // `IMAGELOADER_D3D12_GPU_CONVERT=0` keeps the CPU path reachable for A/B
         // measurement, the same way the pool switch does.
@@ -1014,6 +1044,17 @@ void main(uint3 id : SV_DispatchThreadID)
             Com<ID3D12Resource> resource;
         };
 
+        // The video-decode allocator and its list, which a decode rebuilds every
+        // block: creating them costs 8~9 ms at 4K (§7.2.4), more than the decode
+        // itself. Both are driver objects with no pixel memory of their own, so
+        // they are charged the same slack as a decoder heap.
+        struct PooledCommandPair
+        {
+            uint64_t bytes = 0;
+            Com<ID3D12CommandAllocator> allocator;
+            Com<ID3D12VideoDecodeCommandList> list;
+        };
+
         uint64_t Nv12Bytes(uint32_t width, uint32_t height)
         {
             return static_cast<uint64_t>(width) * height * 3 / 2;
@@ -1216,6 +1257,95 @@ void main(uint3 id : SV_DispatchThreadID)
                 Trim();
             }
 
+            // Hands back a closed pair whose allocator is idle (the caller only
+            // returns one after the fence that guards it has been signalled).
+            bool AcquireCommandPair(ID3D12Device* device, PooledCommandPair& out,
+                std::string& error)
+            {
+                PooledCommandPair item;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    SyncGeneration();
+                    if (!commands_.empty())
+                    {
+                        item = std::move(commands_.front());
+                        commands_.erase(commands_.begin());
+                        GpuContext::Instance().ReleaseResidentBytes(item.bytes);
+                        GpuContext::Instance().NotePoolHit();
+                    }
+                }
+                if (!item.allocator || !item.list)
+                {
+                    GpuContext::Instance().NotePoolMiss();
+                    HRESULT hr = device->CreateCommandAllocator(
+                        D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
+                        __uuidof(ID3D12CommandAllocator),
+                        reinterpret_cast<void**>(item.allocator.Put()));
+                    if (FAILED(hr))
+                    {
+                        error = "d3d12-video: CreateCommandAllocator failed " +
+                            Hex(hr);
+                        return false;
+                    }
+                    // Video command lists are created by the device, not by the
+                    // video interface. The list comes back recording, so it is
+                    // closed at once: an open list keeps its allocator busy and
+                    // the next Reset would fail with E_FAIL.
+                    hr = device->CreateCommandList(0,
+                        D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
+                        item.allocator.Get(), nullptr,
+                        __uuidof(ID3D12VideoDecodeCommandList),
+                        reinterpret_cast<void**>(item.list.Put()));
+                    if (FAILED(hr))
+                    {
+                        error = "d3d12-video: video decode command list creation "
+                            "failed " + Hex(hr);
+                        return false;
+                    }
+                    hr = item.list->Close();
+                    if (FAILED(hr))
+                    {
+                        error = "d3d12-video: closing the video decode list failed " +
+                            Hex(hr);
+                        return false;
+                    }
+                    item.bytes = kDecoderHeapSlack;
+                }
+                // Both a reused and a fresh pair leave here ready to record.
+                HRESULT hr = item.allocator->Reset();
+                if (FAILED(hr))
+                {
+                    error = "d3d12-video: video decode allocator reset failed " +
+                        Hex(hr);
+                    return false;
+                }
+                // A video decode list takes no pipeline state, unlike a graphics
+                // list's two-argument Reset.
+                hr = item.list->Reset(item.allocator.Get());
+                if (FAILED(hr))
+                {
+                    error = "d3d12-video: video decode list reset failed " + Hex(hr);
+                    return false;
+                }
+                out = std::move(item);
+                return true;
+            }
+
+            void ReleaseCommandPair(PooledCommandPair& item)
+            {
+                if (!item.allocator || !item.list)
+                    return;
+                if (item.bytes == 0)
+                    item.bytes = kDecoderHeapSlack;
+                std::lock_guard<std::mutex> lock(mutex_);
+                SyncGeneration();
+                if (budget_ == 0)
+                    return;
+                GpuContext::Instance().AddResidentBytes(item.bytes);
+                commands_.push_back(std::move(item));
+                Trim();
+            }
+
         private:
             ResidentPool() : budget_(ReadPoolBudget()),
                 generation_(GpuContext::Instance().Generation())
@@ -1242,9 +1372,12 @@ void main(uint3 id : SV_DispatchThreadID)
                     GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
                 for (PooledBuffer& entry : buffers_)
                     GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
+                for (PooledCommandPair& entry : commands_)
+                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
                 decoders_.clear();
                 surfaces_.clear();
                 buffers_.clear();
+                commands_.clear();
             }
 
             // Evicts the oldest idle object until the resident bytes fit the
@@ -1273,6 +1406,12 @@ void main(uint3 id : SV_DispatchThreadID)
                         surfaces_.erase(surfaces_.begin());
                         continue;
                     }
+                    if (!commands_.empty())
+                    {
+                        gpu.ReleaseResidentBytes(commands_.front().bytes);
+                        commands_.erase(commands_.begin());
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1283,6 +1422,7 @@ void main(uint3 id : SV_DispatchThreadID)
             std::vector<PooledDecoderPair> decoders_;
             std::vector<PooledSurface> surfaces_;
             std::vector<PooledBuffer> buffers_;
+            std::vector<PooledCommandPair> commands_;
         };
 
         // Leases: every object a decode borrows goes back to the pool when the
@@ -1325,6 +1465,24 @@ void main(uint3 id : SV_DispatchThreadID)
             ID3D12Resource* Get() const { return buffer.resource.Get(); }
         };
 
+        // An allocator/list pair whose list is recording when the lease is handed
+        // out. It goes back to the pool only after the fence wait, so a failed or
+        // abandoned decode drops it instead of handing a busy pair out.
+        struct CommandLease
+        {
+            PooledCommandPair command;
+            bool pool = false;
+            ~CommandLease()
+            {
+                if (pool)
+                    ResidentPool::Instance().ReleaseCommandPair(command);
+            }
+            ID3D12VideoDecodeCommandList* List() const
+            {
+                return command.list.Get();
+            }
+        };
+
         // One picture, start to finish. The caller serialises on the session
         // mutex, so this can assume the queue is idle.
         IvpStatus DecodePicture(ID3D12Device* device, ID3D12VideoDevice* video,
@@ -1333,6 +1491,7 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             const uint32_t width = submission.coded_width;
             const uint32_t height = submission.coded_height;
+            const StageTrace trace0;
             if (width == 0 || height == 0 || (width & 1u) != 0 ||
                 (height & 1u) != 0)
             {
@@ -1372,6 +1531,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     " NV12 decode for this profile";
                 return IVP_STATUS_UNSUPPORTED;
             }
+            StageTraceSay("support-query", trace0.Now());
 
             SurfaceLease output;
             if (!ResidentPool::Instance().AcquireSurface(device, width, height,
@@ -1454,35 +1614,20 @@ void main(uint3 id : SV_DispatchThreadID)
                 submission.bitstream_size + (gpu_convert ? rgba_bytes : 0);
             GpuContext::Instance().AddBytes(gpu_bytes);
 
-            Com<ID3D12CommandAllocator> allocator;
-            hr = device->CreateCommandAllocator(
-                D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
-                __uuidof(ID3D12CommandAllocator),
-                reinterpret_cast<void**>(allocator.Put()));
-            if (FAILED(hr))
+            // The allocator/list pair is the most expensive thing a block rebuilt:
+            // 8~9 ms at 4K, more than the decode itself (§7.2.4). It comes from
+            // the pool recording, so nothing is created here on a hit. Video
+            // command lists must be made by the device (not the video interface)
+            // with the decode list type; the pool does that on a miss.
+            CommandLease command;
+            if (!ResidentPool::Instance().AcquireCommandPair(device,
+                    command.command, error))
             {
                 GpuContext::Instance().ReleaseBytes(gpu_bytes);
-                error = "d3d12-video: CreateCommandAllocator failed " + Hex(hr);
                 return IVP_STATUS_UNSUPPORTED;
             }
-            // Video command lists are created by the device, not by the video
-            // interface: ID3D12Device::CreateCommandList takes the decode list type
-            // and hands back ID3D12VideoDecodeCommandList through the IID.
-            Com<ID3D12VideoDecodeCommandList> list;
-            hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
-                allocator.Get(), nullptr, __uuidof(ID3D12VideoDecodeCommandList),
-                reinterpret_cast<void**>(list.Put()));
-            if (FAILED(hr))
-            {
-                GpuContext::Instance().ReleaseBytes(gpu_bytes);
-                error = "d3d12-video: video decode command list creation failed " +
-                    Hex(hr);
-                return IVP_STATUS_UNSUPPORTED;
-            }
-
-            // CreateCommandList leaves the new list open for recording, so it must
-            // not be reset here (a reset on an open list fails with E_FAIL). A
-            // fresh allocator and list per decode make the reset unnecessary.
+            ID3D12VideoDecodeCommandList* list = command.List();
+            StageTraceSay("pool+record", trace0.Now());
 
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1545,7 +1690,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: command list close failed " + Hex(hr);
                 return IVP_STATUS_UNSUPPORTED;
             }
-            ID3D12CommandList* lists[] = {list.Get()};
+            ID3D12CommandList* lists[] = {list};
             session.decode_queue->ExecuteCommandLists(1, lists);
             if (!WaitForQueue(session, error))
             {
@@ -1565,6 +1710,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: the device was removed during the decode";
                 return IVP_STATUS_UNSUPPORTED;
             }
+            StageTraceSay("decode+wait", trace0.Now());
 
             // The decode queue is idle, so the conversion (or, when the shader
             // path is unavailable, the copy) can start without a cross-queue
@@ -1606,6 +1752,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 return IVP_STATUS_UNSUPPORTED;
             }
+            StageTraceSay("convert+readback", trace0.Now());
 
             void* mapped = nullptr;
             hr = readback.Get()->Map(0, nullptr, &mapped);
@@ -1615,6 +1762,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: mapping the read-back failed " + Hex(hr);
                 return IVP_STATUS_UNSUPPORTED;
             }
+            StageTraceSay("map", trace0.Now());
 
             const uint8_t* base = static_cast<const uint8_t*>(mapped);
             if (converted_on_gpu)
@@ -1630,6 +1778,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 out.pixels.assign(base, base + rgba_bytes);
                 readback.Get()->Unmap(0, nullptr);
+                StageTraceSay("assign", trace0.Now());
                 out.width = width;
                 out.height = height;
                 out.stride = width * 4;
@@ -1640,6 +1789,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 readback.pool = true;
                 bitstream_buffer.pool = true;
                 decoder.pool = true;
+                command.pool = true;
                 const uint32_t display_width = submission.display_width != 0
                     ? submission.display_width
                     : width;
@@ -1648,6 +1798,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     : height;
                 if (!CropToDisplay(display_width, display_height, out, error))
                     return IVP_STATUS_UNSUPPORTED;
+                StageTraceSay("crop", trace0.Now());
                 GpuContext::Instance().NoteDecode();
                 return IVP_STATUS_OK;
             }
@@ -1686,13 +1837,15 @@ void main(uint3 id : SV_DispatchThreadID)
 
             // Everything borrowed is in a state the next decode can start from:
             // the copy list left the surface in COMMON, the read-back was unmapped,
-            // the upload buffer was unmapped, and the decoder/heap pair finished a
-            // complete frame. Only now do the leases hand them back, so an abort
-            // earlier on still drops its objects instead of poisoning the pool.
+            // the upload buffer was unmapped, the decode list was closed and its
+            // fence has been passed, and the decoder/heap pair finished a complete
+            // frame. Only now do the leases hand them back, so an abort earlier on
+            // still drops its objects instead of poisoning the pool.
             output.pool = true;
             readback.pool = true;
             bitstream_buffer.pool = true;
             decoder.pool = true;
+            command.pool = true;
 
             // The codec's own padding (HEVC conformance window, AV1 render size)
             // is not image content: crop it here instead of pushing it to the
@@ -1799,6 +1952,8 @@ void main(uint3 id : SV_DispatchThreadID)
             IvpStatus DecodePixels(const DecodeBlockRequest& request,
                 DecodedTile& out, std::string& error) override
             {
+                const StageTrace trace_in;
+                StageTraceSay("body-in", trace_in.Now());
                 if (request.codec != IVP_LOAD_CODEC_HEVC &&
                     request.codec != IVP_LOAD_CODEC_AV1)
                 {
@@ -1822,6 +1977,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
 
                 GpuDeviceHandles handles;
+                const StageTrace trace_backend;
                 GpuContext& gpu = GpuContext::Instance();
                 if (!gpu.BindDevices(handles))
                 {
@@ -1835,6 +1991,7 @@ void main(uint3 id : SV_DispatchThreadID)
                         "for codec " + std::to_string(request.codec);
                     return IVP_STATUS_UNSUPPORTED;
                 }
+                StageTraceSay("bind+profile", trace_backend.Now());
 
                 Submission submission;
                 submission.codec = request.codec;
@@ -1921,10 +2078,13 @@ void main(uint3 id : SV_DispatchThreadID)
 
                 Session& session = GetSession();
                 std::lock_guard<std::mutex> lock(session.mutex);
+                StageTraceSay("parse+lock", trace_backend.Now());
                 if (!EnsureSession(session, handles.device, error))
                     return IVP_STATUS_UNSUPPORTED;
-                return DecodePicture(handles.device, handles.video, session,
-                    profile, submission, out, error);
+                const IvpStatus status = DecodePicture(handles.device,
+                    handles.video, session, profile, submission, out, error);
+                StageTraceSay("backend-total", trace_backend.Now());
+                return status;
             }
         };
     } // namespace
@@ -1976,6 +2136,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return std::make_shared<D3d12Backend>();
     }
 } // namespace imageloader
+
 
 
 
