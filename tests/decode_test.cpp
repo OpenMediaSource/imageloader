@@ -4458,6 +4458,88 @@ int main()
     }
 #endif // IMAGELOADER_HAS_D3D12
 
+    // Cache admission across the two tile kinds (design §7.2.6): a tile reached
+    // through GetTile owns its pixels and is cached; a transient read still uses
+    // the cache when it hits, and on a miss it must not be admitted, because the
+    // borrowed read-back would then be sampled at PCIe speed forever.
+#ifdef IMAGELOADER_HAS_D3D12
+    if (imageloader::CreateD3d12Backend()->SupportsPixels(IVP_LOAD_CODEC_HEVC))
+    {
+        std::filesystem::path path(IMAGELOADER_TEST_DATA_DIR);
+        path /= "hevc_still.265";
+        const uint64_t tile_bytes = 128ull * 72ull * 4ull;
+        const std::function<bool()> no_cancel;
+
+        std::shared_ptr<imageloader::Source> source;
+        std::string error;
+        Check(imageloader::Source::Open(path.string(),
+                  imageloader::kDefaultCacheBytes, source, error) == IVP_STATUS_OK,
+            "the HEVC source opens for the cache test");
+        if (source)
+        {
+            std::shared_ptr<const imageloader::DecodedTile> first;
+            bool hit = false;
+            uint64_t bytes_read = 0;
+            Check(source->GetTile(0, 0, 0, IVP_FORMAT_RGBA8, 0, false, first, hit,
+                      bytes_read, error, no_cancel) == IVP_STATUS_OK,
+                "a normal HEVC tile decodes");
+            Check(first != nullptr && first->Owned(),
+                "a tile served through GetTile owns its pixels");
+            Check(!hit, "the first decode is a miss");
+            Check(first != nullptr && first->pixels.size() == tile_bytes,
+                "the owned tile holds a whole 128x72 block");
+            Check(source->Stats().cache_bytes >= tile_bytes,
+                "an owned tile is admitted to the cache");
+
+            std::shared_ptr<const imageloader::DecodedTile> second;
+            bool second_hit = false;
+            Check(source->GetTile(0, 0, 0, IVP_FORMAT_RGBA8, 0, false, second,
+                      second_hit, bytes_read, error, no_cancel) == IVP_STATUS_OK,
+                "the second HEVC tile decodes from the cache");
+            Check(second_hit && second == first,
+                "a repeat request returns the cached tile itself");
+
+            std::shared_ptr<const imageloader::DecodedTile> cached_transient;
+            bool transient_hit = false;
+            Check(source->GetTileTransient(0, 0, 0, IVP_FORMAT_RGBA8, 0,
+                      cached_transient, transient_hit, bytes_read, error,
+                      no_cancel) == IVP_STATUS_OK,
+                "a transient read of a cached tile succeeds");
+            Check(transient_hit && cached_transient == first &&
+                    cached_transient->Owned(),
+                "a transient read is served from the cache, not borrowed");
+        }
+
+        // A fresh source has an empty cache, so the transient read is a miss: the
+        // hardware block hands over its read-back rows and nothing is admitted.
+        std::shared_ptr<imageloader::Source> fresh;
+        std::string fresh_error;
+        Check(imageloader::Source::Open(path.string(),
+                  imageloader::kDefaultCacheBytes, fresh, fresh_error) ==
+                IVP_STATUS_OK,
+            "a second HEVC source opens with an empty cache");
+        if (fresh)
+        {
+            std::shared_ptr<const imageloader::DecodedTile> borrowed;
+            bool hit = false;
+            uint64_t bytes_read = 0;
+            Check(fresh->GetTileTransient(0, 0, 0, IVP_FORMAT_RGBA8, 0, borrowed,
+                      hit, bytes_read, fresh_error, no_cancel) == IVP_STATUS_OK,
+                "a transient miss still serves the block");
+            Check(!hit, "an empty cache makes the transient read a miss");
+            Check(borrowed != nullptr && borrowed->Bytes() == tile_bytes,
+                "the borrowed tile reports the whole block");
+            if (borrowed != nullptr && !borrowed->Owned())
+            {
+                Check(borrowed->keep_alive != nullptr,
+                    "the borrowed tile keeps its read-back alive");
+            }
+            Check(fresh->Stats().cache_bytes == 0,
+                "a borrowed tile is never admitted to the cache");
+        }
+    }
+#endif // IMAGELOADER_HAS_D3D12
+
     if (g_failures == 0)
         std::printf("imageloader decode test: OK\n");
     else

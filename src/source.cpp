@@ -198,7 +198,7 @@ namespace imageloader
         uint64_t& bytes_read, std::string& error,
         const std::function<bool()>& cancelled)
     {
-        return GetTileImpl(level, tx, ty, format, max_pixels, true, true, out,
+        return GetTileImpl(level, tx, ty, format, max_pixels, false, true, out,
             cache_hit, bytes_read, error, cancelled, false);
     }
 
@@ -273,8 +273,11 @@ namespace imageloader
         }
         // A borrowed tile may only leave this function to a caller that reads it
         // once; everything else (the cache, the sampler) needs owned pixels, so
-        // the single copy happens here rather than at every reader.
-        const bool keep_borrowed = transient && no_cache;
+        // the single copy happens here rather than at every reader. A transient
+        // miss is never admitted either: the cache would then hand the borrowed
+        // read-back to the sampler, which reads it at PCIe speed. A transient
+        // *hit* returned above, from the cache, and stays owned.
+        const bool keep_borrowed = transient;
         if (!keep_borrowed && !tile->Owned())
             tile->Materialize();
         if (!keep_borrowed)
