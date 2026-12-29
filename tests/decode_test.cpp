@@ -3881,40 +3881,77 @@ int main()
 
     // Recycled tile buffers: a 4K tile handed back to the pool must come out of
     // the next tile with the same capacity, and the pool must stay at two slots
-    // so it cannot hoard memory (design §7.2.6).
+    // so it cannot hoard memory (design §7.2.6). IMAGELOADER_TILE_POOL_MB=0
+    // disables the recycle on purpose, so the assertions step aside for it.
     {
         imageloader::TileBufferPool& pool = imageloader::TileBufferPool::Instance();
-        const uint64_t taken_before = pool.Taken();
-        const uint64_t given_before = pool.Given();
-        pool.Clear();
-        Check(pool.Bytes() == 0 && pool.Slots() == 0, "pool starts empty after Clear");
+        if (pool.LimitBytes() == 0)
+        {
+            std::printf("host tile pool: recycle disabled by "
+                        "IMAGELOADER_TILE_POOL_MB=0, assertions skipped\n");
+        }
+        else
+        {
+            const uint64_t taken_before = pool.Taken();
+            const uint64_t given_before = pool.Given();
+            pool.Clear();
+            Check(pool.Bytes() == 0 && pool.Slots() == 0, "pool starts empty after Clear");
 
-        std::vector<uint8_t> first(4096, 7);
-        pool.Give(std::move(first));
-        Check(pool.Slots() == 1, "pool takes one buffer back");
-        std::vector<uint8_t> warm = pool.Take();
-        Check(warm.size() == 0 && warm.capacity() >= 4096,
-            "Take hands out capacity, not size");
-        Check(pool.Slots() == 0, "Take empties the slot");
-        Check(pool.Taken() == taken_before + 1, "Take counts the recycle");
-        Check(pool.Given() == given_before + 1, "Give counts the return");
+            std::vector<uint8_t> first(4096, 7);
+            pool.Give(std::move(first));
+            Check(pool.Slots() == 1, "pool takes one buffer back");
+            std::vector<uint8_t> warm = pool.Take();
+            Check(warm.size() == 0 && warm.capacity() >= 4096,
+                "Take hands out capacity, not size");
+            Check(pool.Slots() == 0, "Take empties the slot");
+            Check(pool.Taken() == taken_before + 1, "Take counts the recycle");
+            Check(pool.Given() == given_before + 1, "Give counts the return");
 
-        pool.Give(std::move(warm));
-        pool.Give(std::vector<uint8_t>(4096, 1));
-        pool.Give(std::vector<uint8_t>(4096, 2));
-        Check(pool.Slots() == imageloader::TileBufferPool::kSlots,
-            "pool caps at two slots");
-        const uint64_t dropped_before = pool.Dropped();
-        pool.Give(std::vector<uint8_t>(4096, 3));
-        Check(pool.Dropped() == dropped_before + 1,
-            "a third buffer is dropped instead of kept");
-        pool.Give(std::vector<uint8_t>(
-            imageloader::TileBufferPool::kMaxBufferBytes + 1, 0));
-        Check(pool.Slots() == imageloader::TileBufferPool::kSlots,
-            "an oversized buffer is not admitted");
-        pool.Clear();
-        Check(pool.Bytes() == 0 && pool.Slots() == 0, "Clear empties the pool again");
+            pool.Give(std::move(warm));
+            pool.Give(std::vector<uint8_t>(4096, 1));
+            pool.Give(std::vector<uint8_t>(4096, 2));
+            Check(pool.Slots() == imageloader::TileBufferPool::kSlots,
+                "pool caps at two slots");
+            const uint64_t dropped_before = pool.Dropped();
+            pool.Give(std::vector<uint8_t>(4096, 3));
+            Check(pool.Dropped() == dropped_before + 1,
+                "a third buffer is dropped instead of kept");
+            pool.Give(std::vector<uint8_t>(
+                imageloader::TileBufferPool::kMaxBufferBytes + 1, 0));
+            Check(pool.Slots() == imageloader::TileBufferPool::kSlots,
+                "an oversized buffer is not admitted");
+            const char* pool_env = std::getenv("IMAGELOADER_TILE_POOL_MB");
+            Check(pool.LimitBytes() <= imageloader::TileBufferPool::kMaxTotalBytes,
+                "the resident ceiling never exceeds the default");
+            if (pool_env == nullptr || pool_env[0] == '\0')
+            {
+                Check(pool.LimitBytes() ==
+                        imageloader::TileBufferPool::kMaxTotalBytes,
+                    "without IMAGELOADER_TILE_POOL_MB the ceiling is two slots");
+            }
+            Check(pool.Bytes() <= pool.LimitBytes(),
+                "the resident bytes never exceed the ceiling");
+            pool.Clear();
+            Check(pool.Bytes() == 0 && pool.Slots() == 0, "Clear empties the pool again");
+        }
     }
+
+    // The recycle is scratch memory the host budget does not see, so its
+    // residency has to be reported somewhere: one line, at the end, next to the
+    // other counters an operator needs when a run holds more than expected.
+    std::printf("host tile pool: limit %llu B, resident %llu B, slots %zu, "
+                "taken %llu, given %llu, dropped %llu\n",
+        static_cast<unsigned long long>(
+            imageloader::TileBufferPool::Instance().LimitBytes()),
+        static_cast<unsigned long long>(
+            imageloader::TileBufferPool::Instance().Bytes()),
+        imageloader::TileBufferPool::Instance().Slots(),
+        static_cast<unsigned long long>(
+            imageloader::TileBufferPool::Instance().Taken()),
+        static_cast<unsigned long long>(
+            imageloader::TileBufferPool::Instance().Given()),
+        static_cast<unsigned long long>(
+            imageloader::TileBufferPool::Instance().Dropped()));
 
     // Pinned tiles survive traffic-driven eviction; the host budget still wins
     // over a pin, because the contract promises cpu_cache_bytes <= budget.
