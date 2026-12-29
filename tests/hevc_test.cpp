@@ -25,6 +25,7 @@
 #include "gpu_context.h"
 #endif
 #include "imageloader/loader_contract.h"
+#include "hevc_headers.h"
 #include "pixel_format.h"
 
 using namespace imageloader;
@@ -55,6 +56,25 @@ namespace
 
     constexpr uint32_t kWidth = 128;
     constexpr uint32_t kHeight = 72;
+
+    // Geometry comes out of the stream's own SPS rather than a constant, so a
+    // fixture can be replaced (a 4K or multi-slice stream, say) without editing
+    // the test: only the plane-based reference below is tied to 128x72.
+    bool ReadSpsGeometry(const std::vector<uint8_t>& stream, HevcSequenceParams& sps)
+    {
+        if (stream.empty())
+            return false;
+        bool found = false;
+        std::string error;
+        if (!FindHevcSps(stream.data(), stream.size(), sps, found, error) || !found)
+        {
+            std::printf("FAIL HEVC fixture carries no parseable SPS: %s\n",
+                error.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        return true;
+    }
 
     double LimitedUnit(int sample, int black, int span)
     {
@@ -106,6 +126,13 @@ namespace
         if (stream.empty() || yuv.size() != static_cast<size_t>(kWidth) * kHeight * 3 / 2)
             return;
         Check(HevcSoftwareDecoderAvailable(), "libde265 is not built in");
+
+        // The plane reference above is 128x72; if the fixture ever moves, this
+        // says so instead of letting the comparison fail on geometry later.
+        HevcSequenceParams sps;
+        if (ReadSpsGeometry(stream, sps))
+            Check(sps.display_width == kWidth && sps.display_height == kHeight,
+                "HEVC still fixture no longer matches the 128x72 plane reference");
 
         BackendSet backends;
         DecodeBlockRequest request;
@@ -209,6 +236,7 @@ namespace
         };
         const Case cases[] = {
             {"hevc_still_10bit.265", "10-bit 4:2:0"},
+            {"hevc_still_12bit.265", "12-bit 4:2:0"},
             {"hevc_still_422.265", "8-bit 4:2:2"},
         };
         for (const Case& c : cases)
@@ -218,13 +246,19 @@ namespace
             if (stream.empty())
                 continue;
 
+            // Take the geometry from the stream: these fixtures exist to prove
+            // the refusal, so nothing here should depend on a lucky constant.
+            HevcSequenceParams sps;
+            if (!ReadSpsGeometry(stream, sps))
+                continue;
+
             BackendSet backends;
             DecodeBlockRequest request;
             request.codec = IVP_LOAD_CODEC_HEVC;
             request.data = stream.data();
             request.size = stream.size();
-            request.width = kWidth;
-            request.height = kHeight;
+            request.width = sps.display_width;
+            request.height = sps.display_height;
             request.target_format = IVP_FORMAT_RGBA8;
 
             DecodedTile tile;
@@ -238,7 +272,9 @@ namespace
                 ++g_failures;
                 continue;
             }
-            std::printf("hevc %s: served by %s\n", c.label,
+            std::printf("hevc %s %ux%u (%u-bit, chroma idc %u): served by %s\n",
+                c.label, sps.display_width, sps.display_height,
+                sps.bit_depth_luma, sps.chroma_format_idc,
                 backends.LastBackend() == IVP_LOAD_BACKEND_CPU ? "cpu"
                                                                : "hardware");
             std::fflush(stdout);
