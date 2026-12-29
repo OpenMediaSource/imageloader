@@ -750,6 +750,20 @@ namespace imageloader
                 error = "d3d12-video: HEVC scaling lists are not supported";
                 return false;
             }
+            // NV12 is 8-bit 4:2:0, and the driver does not fail on a stream that
+            // needs more: it decodes 10/12-bit or 4:2:2/4:4:4 into the same
+            // surface and hands back garbage (measured `mean |delta|` 66~88
+            // against libde265, i.e. no visible error, just a wrong picture).
+            // Rejecting here is what makes `BackendSet` fall back to the CPU
+            // backends (§7.1) instead of presenting that garbage as success.
+            if (unit.params.bit_depth_luma_minus8 != 0 ||
+                unit.params.bit_depth_chroma_minus8 != 0 ||
+                unit.params.chroma_format_idc != 1u)
+            {
+                error = "d3d12-video: only 8-bit 4:2:0 (NV12) is supported; "
+                        "this stream needs the CPU backends";
+                return false;
+            }
             buffer.clear();
             slices.clear();
             slices.reserve(unit.slices.size());

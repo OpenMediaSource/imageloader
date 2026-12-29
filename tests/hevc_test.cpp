@@ -195,6 +195,58 @@ namespace
             "HEVC samples drifted on more than 0.1% of channels");
     }
 
+    // NV12 is the only surface the hardware path carries, so a 10-bit or 4:2:2
+    // stream must stay on the CPU even when the per-codec claim is on. The
+    // driver does not fail such a stream — it decodes it into NV12 and returns a
+    // wrong picture (measured mean |delta| 66~88 against libde265) — so this
+    // pins the backend's own refusal (design §7.2.2), not a driver limit.
+    void TestNonNv12FormatsStayOnTheCpu()
+    {
+        struct Case
+        {
+            const char* file;
+            const char* label;
+        };
+        const Case cases[] = {
+            {"hevc_still_10bit.265", "10-bit 4:2:0"},
+            {"hevc_still_422.265", "8-bit 4:2:2"},
+        };
+        for (const Case& c : cases)
+        {
+            const std::vector<uint8_t> stream = ReadFixture(c.file);
+            Check(!stream.empty(), "HEVC format fixture is missing");
+            if (stream.empty())
+                continue;
+
+            BackendSet backends;
+            DecodeBlockRequest request;
+            request.codec = IVP_LOAD_CODEC_HEVC;
+            request.data = stream.data();
+            request.size = stream.size();
+            request.width = kWidth;
+            request.height = kHeight;
+            request.target_format = IVP_FORMAT_RGBA8;
+
+            DecodedTile tile;
+            std::string error;
+            const IvpStatus status = backends.DecodePixels(request, tile, error);
+            if (status != IVP_STATUS_OK)
+            {
+                std::printf("FAIL %s did not decode at all: %s\n", c.label,
+                    error.c_str());
+                std::fflush(stdout);
+                ++g_failures;
+                continue;
+            }
+            std::printf("hevc %s: served by %s\n", c.label,
+                backends.LastBackend() == IVP_LOAD_BACKEND_CPU ? "cpu"
+                                                               : "hardware");
+            std::fflush(stdout);
+            Check(backends.LastBackend() == IVP_LOAD_BACKEND_CPU,
+                "a non-NV12 HEVC stream was served by hardware");
+        }
+    }
+
     void TestUnknownCodecsAreNotClaimed()
     {
         BackendSet backends;
@@ -282,6 +334,7 @@ namespace
 int main()
 {
     TestStillDecodes();
+    TestNonNv12FormatsStayOnTheCpu();
     TestUnknownCodecsAreNotClaimed();
     TestGarbageIsRejected();
     TestGeometryMismatchIsRejected();
