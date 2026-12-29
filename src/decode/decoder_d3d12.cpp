@@ -401,12 +401,17 @@ void main(uint3 id : SV_DispatchThreadID)
         // environment variable because it costs a clock read per stage.
         struct StageTrace
         {
-            std::chrono::steady_clock::time_point start;
-            StageTrace() : start(std::chrono::steady_clock::now()) {}
-            double Now() const
+            mutable std::chrono::steady_clock::time_point at;
+            StageTrace() : at(std::chrono::steady_clock::now()) {}
+            // Milliseconds since the previous lap (the first one: since the trace
+            // was started), so every printed line is one stage on its own.
+            double Lap() const
             {
-                return std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - start).count();
+                const auto now = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(
+                    now - at).count();
+                at = now;
+                return ms;
             }
         };
 
@@ -633,6 +638,7 @@ void main(uint3 id : SV_DispatchThreadID)
             uint32_t height, std::string& error)
         {
             GpuConvertState& state = session.gpu_convert;
+            const StageTrace trace;
             if (!EnsureGpuConvert(device, state, error))
                 return false;
 
@@ -716,6 +722,7 @@ void main(uint3 id : SV_DispatchThreadID)
             cpu.ptr += increment;
             device->CreateUnorderedAccessView(state.target.Get(), nullptr,
                 &target_view, cpu);
+            StageTraceSay("convert-setup", trace.Lap());
 
             hr = state.allocator->Reset();
             if (FAILED(hr))
@@ -787,6 +794,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: GPU convert fence signal failed " + Hex(hr);
                 return false;
             }
+            StageTraceSay("convert-record", trace.Lap());
             HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (event == nullptr)
             {
@@ -807,6 +815,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: the GPU convert queue did not finish in time";
                 return false;
             }
+            StageTraceSay("convert-wait", trace.Lap());
             return true;
         }
 
@@ -1380,40 +1389,62 @@ void main(uint3 id : SV_DispatchThreadID)
                 commands_.clear();
             }
 
-            // Evicts the oldest idle object until the resident bytes fit the
-            // budget. Objects in use are not in these containers at all, so the
-            // budget bounds what is idle, not what a decode is using.
+            // Evicts the oldest idle object until what is idle fits the budget.
+            // Only the pool's own containers are counted: the global resident
+            // total also carries resources the pool cannot evict (the GPU convert
+            // target), and comparing against that made a 4K working set look
+            // over-budget and evicted the surface, decoder and read-back every
+            // block (3 ms of rebuilding per block, design §7.2.6).
             void Trim()
             {
                 GpuContext& gpu = GpuContext::Instance();
-                while (gpu.ResidentBytes() > budget_)
+                uint64_t idle = IdleBytes();
+                while (idle > budget_)
                 {
                     if (!decoders_.empty())
                     {
                         gpu.ReleaseResidentBytes(decoders_.front().bytes);
+                        idle -= decoders_.front().bytes;
                         decoders_.erase(decoders_.begin());
                         continue;
                     }
                     if (!buffers_.empty())
                     {
                         gpu.ReleaseResidentBytes(buffers_.front().bytes);
+                        idle -= buffers_.front().bytes;
                         buffers_.erase(buffers_.begin());
                         continue;
                     }
                     if (!surfaces_.empty())
                     {
                         gpu.ReleaseResidentBytes(surfaces_.front().bytes);
+                        idle -= surfaces_.front().bytes;
                         surfaces_.erase(surfaces_.begin());
                         continue;
                     }
                     if (!commands_.empty())
                     {
                         gpu.ReleaseResidentBytes(commands_.front().bytes);
+                        idle -= commands_.front().bytes;
                         commands_.erase(commands_.begin());
                         continue;
                     }
                     break;
                 }
+            }
+
+            uint64_t IdleBytes() const
+            {
+                uint64_t idle = 0;
+                for (const PooledDecoderPair& entry : decoders_)
+                    idle += entry.bytes;
+                for (const PooledSurface& entry : surfaces_)
+                    idle += entry.bytes;
+                for (const PooledBuffer& entry : buffers_)
+                    idle += entry.bytes;
+                for (const PooledCommandPair& entry : commands_)
+                    idle += entry.bytes;
+                return idle;
             }
 
             std::mutex mutex_;
@@ -1531,7 +1562,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     " NV12 decode for this profile";
                 return IVP_STATUS_UNSUPPORTED;
             }
-            StageTraceSay("support-query", trace0.Now());
+            StageTraceSay("support-query", trace0.Lap());
 
             SurfaceLease output;
             if (!ResidentPool::Instance().AcquireSurface(device, width, height,
@@ -1627,7 +1658,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 return IVP_STATUS_UNSUPPORTED;
             }
             ID3D12VideoDecodeCommandList* list = command.List();
-            StageTraceSay("pool+record", trace0.Now());
+            StageTraceSay("pool+record", trace0.Lap());
 
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1710,7 +1741,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: the device was removed during the decode";
                 return IVP_STATUS_UNSUPPORTED;
             }
-            StageTraceSay("decode+wait", trace0.Now());
+            StageTraceSay("decode+wait", trace0.Lap());
 
             // The decode queue is idle, so the conversion (or, when the shader
             // path is unavailable, the copy) can start without a cross-queue
@@ -1752,7 +1783,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 return IVP_STATUS_UNSUPPORTED;
             }
-            StageTraceSay("convert+readback", trace0.Now());
+            StageTraceSay("convert+readback", trace0.Lap());
 
             void* mapped = nullptr;
             hr = readback.Get()->Map(0, nullptr, &mapped);
@@ -1762,7 +1793,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 error = "d3d12-video: mapping the read-back failed " + Hex(hr);
                 return IVP_STATUS_UNSUPPORTED;
             }
-            StageTraceSay("map", trace0.Now());
+            StageTraceSay("map", trace0.Lap());
 
             const uint8_t* base = static_cast<const uint8_t*>(mapped);
             if (converted_on_gpu)
@@ -1778,7 +1809,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 out.pixels.assign(base, base + rgba_bytes);
                 readback.Get()->Unmap(0, nullptr);
-                StageTraceSay("assign", trace0.Now());
+                StageTraceSay("assign", trace0.Lap());
                 out.width = width;
                 out.height = height;
                 out.stride = width * 4;
@@ -1798,7 +1829,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     : height;
                 if (!CropToDisplay(display_width, display_height, out, error))
                     return IVP_STATUS_UNSUPPORTED;
-                StageTraceSay("crop", trace0.Now());
+                StageTraceSay("crop", trace0.Lap());
                 GpuContext::Instance().NoteDecode();
                 return IVP_STATUS_OK;
             }
@@ -1953,7 +1984,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 DecodedTile& out, std::string& error) override
             {
                 const StageTrace trace_in;
-                StageTraceSay("body-in", trace_in.Now());
+                StageTraceSay("body-in", trace_in.Lap());
                 if (request.codec != IVP_LOAD_CODEC_HEVC &&
                     request.codec != IVP_LOAD_CODEC_AV1)
                 {
@@ -1991,7 +2022,7 @@ void main(uint3 id : SV_DispatchThreadID)
                         "for codec " + std::to_string(request.codec);
                     return IVP_STATUS_UNSUPPORTED;
                 }
-                StageTraceSay("bind+profile", trace_backend.Now());
+                StageTraceSay("bind+profile", trace_backend.Lap());
 
                 Submission submission;
                 submission.codec = request.codec;
@@ -2078,12 +2109,12 @@ void main(uint3 id : SV_DispatchThreadID)
 
                 Session& session = GetSession();
                 std::lock_guard<std::mutex> lock(session.mutex);
-                StageTraceSay("parse+lock", trace_backend.Now());
+                StageTraceSay("parse+lock", trace_backend.Lap());
                 if (!EnsureSession(session, handles.device, error))
                     return IVP_STATUS_UNSUPPORTED;
                 const IvpStatus status = DecodePicture(handles.device,
                     handles.video, session, profile, submission, out, error);
-                StageTraceSay("backend-total", trace_backend.Now());
+                StageTraceSay("backend-total", trace_backend.Lap());
                 return status;
             }
         };
