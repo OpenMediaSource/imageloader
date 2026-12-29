@@ -19,6 +19,11 @@
 #include "backend_select.h"
 #include "decoder_dav1d.h"
 #include "decoder_hevc_cpu.h"
+#if defined(IMAGELOADER_D3D12_DECODE_HEVC)
+// Only a verification build that turns the per-codec claim on needs the device
+// probe; the delivery build must not even pull the header in.
+#include "gpu_context.h"
+#endif
 #include "imageloader/loader_contract.h"
 #include "pixel_format.h"
 
@@ -128,12 +133,40 @@ namespace
         Check(tile.stride == kWidth * 4, "HEVC still has the wrong stride");
         Check(tile.pixels.size() == static_cast<size_t>(kWidth) * kHeight * 4,
             "HEVC still has the wrong pixel count");
+        // Which backend serves this block depends on the build, not on the
+        // machine alone: the delivery build keeps the per-codec claim off, so
+        // the CPU path must serve it and nothing may be advertised as
+        // accelerated (§7.1). A verification build that turns
+        // IMAGELOADER_D3D12_DECODE_HEVC on must instead prove the claim is not
+        // a lie — the hardware really served the block — and the pixel checks
+        // below then prove the two rasters are interchangeable (measured
+        // mean |delta| 0 on UHD 630, §7.2.5).
+#if defined(IMAGELOADER_D3D12_DECODE_HEVC)
+        if (GpuContext::Instance().HasProfile(IVP_LOAD_CODEC_HEVC))
+        {
+            Check(backends.LastBackend() == IVP_LOAD_BACKEND_HARDWARE,
+                "HEVC was claimed by D3D12 but the hardware did not serve it");
+            Check(backends.HasAcceleratedCodec(IVP_LOAD_CODEC_HEVC),
+                "HEVC was served by hardware but is not advertised as accelerated");
+        }
+        else
+        {
+            // The switch only says "this build may claim"; the device still has
+            // the last word, and then the block has to land back on the CPU.
+            std::printf("hevc: no D3D12 HEVC profile on this machine, the claim "
+                        "fell back to the CPU path\n");
+            std::fflush(stdout);
+            Check(backends.LastBackend() == IVP_LOAD_BACKEND_CPU,
+                "HEVC claimed by D3D12 without a profile still did not fall back");
+        }
+#else
         // A software decode is the reference path: never a hardware fallback, and
         // never advertised as accelerated (§7.1).
         Check(backends.LastBackend() == IVP_LOAD_BACKEND_CPU,
             "HEVC still was not served by the CPU path");
         Check(!backends.HasAcceleratedCodec(IVP_LOAD_CODEC_HEVC),
             "HEVC is advertised as accelerated on this machine");
+#endif
 
         const std::vector<uint8_t> expected = ExpectedRgba(yuv);
         double sum = 0.0;
