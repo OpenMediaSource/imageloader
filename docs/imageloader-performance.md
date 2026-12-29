@@ -36,6 +36,35 @@ cmake --build build --config Release --parallel
 耗时口径：`ms` 是单次 `READ_VIEW` 的端到端时间（含缺块解码 + 采样 + 直接写宿主缓冲），
 `first frame` 是第一个视口的耗时，`p50/p95/max` 是同一轮所有视口的分布。
 
+### 硬件块（`imageloader_hw_bench`）
+
+D3D12 一块的耗时按形态拆开量，三种形态对应三次改动（`-DIMAGELOADER_BUILD_HW_BENCH=ON` 且
+`IMAGELOADER_WITH_D3D12=ON`，不进 CTest）：
+
+```powershell
+cmake -S . -B build-d3d12 -G Ninja -DIMAGELOADER_WITH_D3D12=ON `
+      -DIMAGELOADER_D3D12_DECODE_HEVC=ON -DIMAGELOADER_BUILD_TESTS=ON `
+      -DIMAGELOADER_BUILD_HW_BENCH=ON
+cmake --build build-d3d12 --target imageloader_hw_bench --parallel 4
+.\build-d3d12\openjpeg\bin\imageloader_hw_bench.exe s_3840x2160_8b_420.265 3840 2160 20
+```
+
+`fresh` = 每轮新建 33 MB 瓦片（回收池之前的样子）、`warm` = 复用暖缓冲（方案 A）、
+`borrow + host copy` = transient 借用映射区 + 一次行拷（方案 B，`READ_TILE` 未命中的真实路径）。
+四行 FNV-1a 必须完全一致（4K 为 `bd355551e739db71`），否则比较无效。低于 4K 时它自己也提示无意义。
+
+| 日期 | 构建/改动 | fresh | warm | borrow + 行拷 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-2x | GPU 换算（Q32）落地后 | 47.60 | — | — | allocator/list 每块新建，`pool+record` 8.6~9.8 ms |
+| 2026-12-2x | 池化 allocator+command list | 30.9~31.1 | — | — | `pool+record` → 0.04 ms |
+| 2026-12-2x | 池预算只比 `IdleBytes()` | 29.3 | — | — | 4K 工作集 ≈60 MB 卡进 64 MiB |
+| 2026-12-29 | 方案 A + 方案 B（`32d4a3e`） | 27.54 | 21.45 | 22.25 | 三条路径同哈希 |
+| 2026-12-29 | 同上，同日复测三次取中位 | 30.6~35.7 | 22.7~26.5 | 23.6~25.3 | 整机偏慢 5~15%，三条同时变慢、哈希不变 → 机器状态而非回归 |
+
+（同一块在 1080p 上 `convert-wait` 2.5 GB/s、4K 2.8 GB/s，与暖目标 memcpy 8.4 GB/s 的差距说明回读
+已经是 PCIe 带宽地板；`assign` 从 7~9 ms 降到 0（借用）或 ~4 ms（暖缓冲）后，剩下的就是解码 3.7 ms
+加回读 12~13.9 ms。）
+
 ## 汇总（每次改动只追加行，不改旧数字）
 
 | 日期 | 改动 | 图 | 视口 | 1:1 首屏 | 4× 缩小 | 均值 | 瓦片（hit/decoded） | 读盘 |

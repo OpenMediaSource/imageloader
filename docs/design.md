@@ -980,7 +980,7 @@ third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头�
 | 视口 | `src/view_renderer.*`、`src/pixel_format.*` | 选层、最近邻/双线性/AREA、旋转与翻转、`NATIVE_CROP`、`ALLOW_UPSCALE`、越界、`PARTIAL`、`NO_CACHE`、可选元数据；相邻层混合（`LOD_BLEND`，按 `log2(footprint)` 加权、预乘 alpha 混合）；采样直接写宿主输出缓冲（按宿主 stride，行尾 padding 不动） |
 | 缓存 | `src/tile_cache.*` | CPU LRU（512 MiB，单块 > 预算/8 不入缓存） |
 | 调度 | `src/thread_pool.*`、`src/loader_session.*` | 每 Session 一个工作池（`clamp(hw-1,1,8)`）；`READ_VIEW` 的缺块在池里并行解码、主线程按 `(level,tx,ty)` 聚合，采样阶段再按目标行带投回同一个池（P1-9）；`PREFETCH` 改为投递队列（128 MiB 预算截断）而非在 `invoke` 线程解码；`view_id` 代次（单调递增）落地：过期视口丢块并报 `PARTIAL`，排队中的预取随新代次提前结束 |
-| 测试与流水线 | `tests/contract_test.cpp`、`tests/decode_test.cpp`、`tests/bench_view.cpp`、`scripts/build_windows.cmd`、`.github/workflows/ci.yml` | 契约一致性与 TIFF/PNG/JPEG/视口 fixture；三平台编译 + 原生平台跑测试；`imageloader_bench`（`IMAGELOADER_BUILD_BENCH=ON`）生成合成大图并量首屏/命中/传输量，不进 CTest |
+| 测试与流水线 | `tests/contract_test.cpp`、`tests/decode_test.cpp`、`tests/bench_view.cpp`、`tests/bench_hardware.cpp`、`scripts/build_windows.cmd`、`.github/workflows/ci.yml` | 契约一致性与 TIFF/PNG/JPEG/视口 fixture；三平台编译 + 原生平台跑测试；`imageloader_bench`（`IMAGELOADER_BUILD_BENCH=ON`）生成合成大图并量首屏/命中/传输量，`imageloader_hw_bench`（`IMAGELOADER_BUILD_HW_BENCH=ON` 且 D3D12）把一块拆成 fresh/warm/borrow 三形态并带字节哈希，两者都不进 CTest |
 
 ### 18.2 差距与优先级
 

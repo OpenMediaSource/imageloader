@@ -656,3 +656,17 @@ if(IMAGELOADER_BUILD_BENCH)
         target_compile_definitions(imageloader_bench PRIVATE IMAGELOADER_HAVE_ZLIB=1)
     endif()
 endif()
+
+# --- Hardware block benchmark -----------------------------------------------
+# Splits one hardware block into fresh / warm / borrow, the three shapes a
+# pooling or borrow change moves (design §7.2.4/§7.2.6), and hashes the pixels
+# so a speedup is always reported next to byte equivalence. It needs a GPU that
+# claims HEVC, so it is opt-in and deliberately not a CTest entry.
+option(IMAGELOADER_BUILD_HW_BENCH "Build the hardware block benchmark" OFF)
+if(IMAGELOADER_BUILD_HW_BENCH AND IMAGELOADER_WITH_D3D12)
+    add_executable(imageloader_hw_bench tests/bench_hardware.cpp)
+    target_include_directories(imageloader_hw_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_hw_bench PRIVATE imageloader_core ImagePluginSdk)
+endif()

@@ -140,6 +140,8 @@ BigTIFF 解析 IFD/SubIFD、tile 索引、Predictor/Planar/JPEGTables 等；JPEG
 
 大图基准（`-DIMAGELOADER_BUILD_BENCH=ON`，不进 CTest）：`imageloader_bench` 流式生成合成 tiled BigTIFF（默认 32768×32768、256 瓦片，约 3.2 GiB，空间不足时拒绝并提示 `--size`），再量 `OPEN` 耗时、各视口 p50/p95/max、`tiles_hit/decoded/missing`、`source_bytes` 与读盘吞吐，并用 1:1 `NEAREST` 小窗对照生成公式抽查像素。小尺寸自测：`imageloader_bench --size 4096 --views 8`。
 
+硬件块基准（`-DIMAGELOADER_BUILD_HW_BENCH=ON` 且 `IMAGELOADER_WITH_D3D12=ON`，不进 CTest）：`imageloader_hw_bench <stream.265> <宽> <高> [次数] [线程]` 把一个硬件块拆成三种形态计时——`fresh`（每轮新建 33 MB 瓦片，回收池之前的样子）、`warm`（复用暖缓冲，方案 A）、`borrow + host copy`（transient 借用 + 一次行拷，方案 B，即 `READ_TILE` 未命中的真实路径），并同时打印 libde265 对照与四条 FNV-1a，所以任何提速都必须带着“字节没变”的证据一起出现。只对 ≥4K 有意义。
+
 ## 路线图
 
 | 版本 | 内容 |
@@ -216,6 +218,7 @@ git -C third_party\libjxl submodule update --init --depth 1 third_party/brotli t
 
 - `IMAGELOADER_BUILD_TESTS`（默认 `OFF`）：额外产出 `imageloader_contract_test`、`imageloader_decode_test`、`imageloader_isobmff_test`、`imageloader_jpeg2000_test`、`imageloader_jpegxl_test`、`imageloader_dicom_test`，以及构建了 libde265 时的 `imageloader_hevc_test`。契约测试校验 opcode 编号、config kind 与契约版本一致性；其余测试用临时文件与 `tests/data` 夹具覆盖 TIFF/BigTIFF/PNG/JPEG/HEVC/AVIF/HEIF/JP2/JXL/DICOM 解码与探测、瓦片访问与 `READ_VIEW`。
 - `IMAGELOADER_BUILD_BENCH`（默认 `OFF`）：额外产出 `imageloader_bench`，大图视口基准；生成多 GB 临时文件，故意不注册为 CTest 用例。
+- `IMAGELOADER_BUILD_HW_BENCH`（默认 `OFF`，需 `IMAGELOADER_WITH_D3D12=ON`）：额外产出 `imageloader_hw_bench`，硬件块基准（fresh / warm / borrow 三形态 + 字节哈希 + libde265 对照）；需要认领 HEVC 的 GPU，故意不注册为 CTest 用例。
 - `IMAGELOADER_WITH_LIBDE265` / `IMAGELOADER_WITH_DAV1D` / `IMAGELOADER_WITH_OPENJPEG` / `IMAGELOADER_WITH_OPENJPH`（默认 `ON`）：控制 HEVC / AV1 / JPEG 2000 / HTJ2K CPU 软件后端；缺失对应子模块或静态库时降级为不支持对应 codec（`DecodeTile` 明确 `UNSUPPORTED`），而不是半链接。
 - `IMAGELOADER_WITH_LIBJXL`（默认 `ON`）：控制 JPEG XL CPU 软件后端（`src/decode/decoder_libjxl.*`）；子模块或其嵌套 brotli/highway/skcms 缺失时同样只降级为不支持 JPEG XL。
 - `IMAGELOADER_BUNDLED_ZLIB`（默认 `ON`）：`find_package(ZLIB)` 找不到系统 zlib 时，用 `third_party/zlib` 子模块（pin `v1.3.1`）静态编进来供 TIFF Deflate 使用；关掉它又没有系统 zlib 时，Deflate tile 明确报不支持。子模块只编 `imageloader_zlib` 一个静态目标（直接编译 zlib 的 C 源，不跑它自己的 CMakeLists），产物仍是单个 `.lib`，绿色包不多带文件。

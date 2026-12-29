@@ -4537,6 +4537,59 @@ int main()
             Check(fresh->Stats().cache_bytes == 0,
                 "a borrowed tile is never admitted to the cache");
         }
+
+        // The order the host actually uses: render the viewport first, then read
+        // the same block as a tile. The tile read has to be a cache hit, or every
+        // viewport would pay one extra hardware decode (design §7.2.6).
+        std::shared_ptr<imageloader::Source> rendered;
+        std::string render_error;
+        Check(imageloader::Source::Open(path.string(),
+                  imageloader::kDefaultCacheBytes, rendered, render_error) ==
+                IVP_STATUS_OK,
+            "a third HEVC source opens for the render-then-tile order");
+        if (rendered)
+        {
+            IvpLoadViewRequest rv{};
+            rv.struct_size = sizeof(rv);
+            rv.src_width = 128.0;
+            rv.src_height = 72.0;
+            rv.dst_width = 128;
+            rv.dst_height = 72;
+            rv.format = IVP_FORMAT_RGBA8;
+            rv.filter = IVP_LOAD_FILTER_NEAREST;
+            rv.quality = IVP_LOAD_QUALITY_NORMAL;
+            imageloader::ViewPlan plan;
+            Check(imageloader::PlanView(*rendered, rv, plan, render_error) ==
+                    IVP_STATUS_OK,
+                "the render-then-tile plan succeeds");
+            imageloader::ThreadPool pool(1);
+            std::vector<uint8_t> pixels;
+            IvpLoadViewInfo meta{};
+            Check(imageloader::RenderView(*rendered, plan, &pool, pixels, meta,
+                      no_cancel, no_cancel, render_error) == IVP_STATUS_OK,
+                "the render-then-tile view renders");
+            const imageloader::SourceStats after_render = rendered->Stats();
+            Check(after_render.cache_misses >= 1,
+                "rendering admits the block to the cache");
+
+            std::shared_ptr<const imageloader::DecodedTile> tile_after_render;
+            bool tile_hit = false;
+            uint64_t bytes_read = 0;
+            Check(rendered->GetTileTransient(0, 0, 0, IVP_FORMAT_RGBA8, 0,
+                      tile_after_render, tile_hit, bytes_read, render_error,
+                      no_cancel) == IVP_STATUS_OK,
+                "the tile read after a render succeeds");
+            const imageloader::SourceStats after_tile = rendered->Stats();
+            Check(tile_hit,
+                "a tile read after a render hits the cache instead of decoding");
+            Check(after_tile.cache_misses == after_render.cache_misses,
+                "the tile read after a render decodes nothing");
+            Check(after_tile.cache_hits == after_render.cache_hits + 1,
+                "the tile read after a render counts as a cache hit");
+            Check(tile_after_render != nullptr &&
+                    tile_after_render->Owned(),
+                "the cached tile handed to the read is owned");
+        }
     }
 #endif // IMAGELOADER_HAS_D3D12
 
