@@ -2021,12 +2021,19 @@ void main(uint3 id : SV_DispatchThreadID)
             // A codec is claimed only when this build's switch is on *and* the
             // driver exposes its profile: the switch alone would advertise a
             // codec the machine cannot decode.
+            // A codec is claimed only when this build's switch is on, the driver
+            // exposes its profile, and the driver has not already refused it three
+            // times: after that the claim is withdrawn and the source goes straight
+            // to the software decoder (§7.1, the CPU path is the answer, not a
+            // retry). Withdrawing it here also drops INFO's HARDWARE_DECODE bit for
+            // a codec nothing can decode.
             bool SupportsPixels(uint32_t codec) const override
             {
                 if (!Claimed(codec))
                     return false;
                 GpuContext& gpu = GpuContext::Instance();
-                return gpu.Available() && gpu.HasProfile(codec);
+                return gpu.Available() && gpu.HasProfile(codec) &&
+                    !gpu.Disabled(codec);
             }
 
             IvpStatus DecodePixels(const DecodeBlockRequest& request,
@@ -2059,6 +2066,22 @@ void main(uint3 id : SV_DispatchThreadID)
                 GpuDeviceHandles handles;
                 const StageTrace trace_backend;
                 GpuContext& gpu = GpuContext::Instance();
+                // A profile can exist while this block is too large for the
+                // driver's decoder surfaces. Asking before the submission saves a
+                // full bind+parse+query per tile and answers with the same words
+                // the CPU fallback would; the answer is memoised per codec, so the
+                // burst of same-geometry tiles pays one driver call, not one each.
+                if (request.width != 0 && request.height != 0)
+                {
+                    uint32_t tier = 0;
+                    std::string support_error;
+                    if (!gpu.DecodeSupport(request.codec, request.width,
+                            request.height, tier, support_error))
+                    {
+                        error = support_error;
+                        return IVP_STATUS_UNSUPPORTED;
+                    }
+                }
                 if (!gpu.BindDevices(handles))
                 {
                     error = "d3d12-video: " + gpu.LastError();
@@ -2164,6 +2187,19 @@ void main(uint3 id : SV_DispatchThreadID)
                 const IvpStatus status = DecodePicture(handles.device,
                     handles.video, session, profile, submission, out, error);
                 StageTraceSay("backend-total", trace_backend.Lap());
+                if (status == IVP_STATUS_OK)
+                {
+                    gpu.NoteDecodeSuccess(request.codec);
+                }
+                else
+                {
+                    // The block is retried on the software decoder by the backend
+                    // set, so this is not a failure the caller sees. Three such
+                    // refusals in a row mean the driver will not serve this codec
+                    // at all: the claim is withdrawn and later blocks skip the
+                    // hardware path entirely.
+                    gpu.NoteDecodeFailure(request.codec, error);
+                }
                 return status;
             }
         };

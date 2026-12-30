@@ -43,6 +43,33 @@ namespace imageloader
                 static_cast<unsigned long>(hr));
             return buffer;
         }
+
+        // Room for every IVP_LOAD_CODEC_* the contract defines (1..15) with slack,
+        // so a codec id from a future adapter can never index out of bounds.
+        constexpr uint32_t kCodecSlots = 32;
+
+        // Failed submissions before the hardware claim is withdrawn. One failure
+        // is already retried on the CPU for that block; three in a row means the
+        // driver will not serve this codec and retrying only costs time.
+        constexpr uint32_t kCodecFailureLimit = 3;
+
+        struct CodecFailure
+        {
+            uint32_t failures = 0;
+            bool disabled = false;
+        };
+
+        // Last answer for one codec's block geometry. A source asks the same
+        // question once per tile, and CheckFeatureSupport is a driver call, so the
+        // per-block gate in §7.1 must not become a per-tile round trip.
+        struct SupportMemo
+        {
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t tier = 0;
+            bool queried = false;
+            bool supported = false;
+        };
     } // namespace
 
     struct GpuContext::State
@@ -56,6 +83,10 @@ namespace imageloader
         ID3D12Device* device = nullptr;
         ID3D12VideoDevice* video = nullptr;
         std::vector<GUID> profiles;
+        // Per-codec withdrawal and per-codec geometry memo, both keyed by
+        // IVP_LOAD_CODEC_* and both cleared when a new device is built.
+        CodecFailure codecs[kCodecSlots];
+        SupportMemo support[kCodecSlots];
         uint64_t bytes = 0;
         uint64_t peak = 0;
         uint64_t resident = 0;
@@ -190,6 +221,15 @@ namespace imageloader
 
             EnumerateProfiles(state);
 
+            // A new device is a new set of answers: clear the per-codec withdrawal
+            // and the geometry memo, so a codec that failed on the previous device
+            // gets a fair attempt on this one.
+            for (uint32_t slot = 0; slot < kCodecSlots; ++slot)
+            {
+                state->codecs[slot] = CodecFailure{};
+                state->support[slot] = SupportMemo{};
+            }
+
             // A new device invalidates every pooled object the previous one handed
             // out, so the generation moves with it (§9: a lost device must never
             // be reused through a stale surface).
@@ -227,6 +267,22 @@ namespace imageloader
                 error = "d3d12-video: block geometry is empty";
                 return false;
             }
+            // One entry per codec: a source decodes tiles of a single geometry in
+            // a burst, so the last answer is the answer it is about to ask for
+            // again. A driver refusal is remembered too — asking again cannot make
+            // a 4K block fit, it only makes every tile pay a round trip.
+            SupportMemo* memo = codec < kCodecSlots ? &state->support[codec] : nullptr;
+            if (memo != nullptr && memo->queried && memo->width == width &&
+                memo->height == height)
+            {
+                tier = memo->tier;
+                if (memo->supported)
+                    return true;
+                error = "d3d12-video: driver does not support " +
+                    std::to_string(width) + "x" + std::to_string(height) +
+                    " NV12 decode";
+                return false;
+            }
             const GUID* profile = nullptr;
             if (!FindProfile(state, codec, &profile))
             {
@@ -259,12 +315,28 @@ namespace imageloader
             if ((support.SupportFlags &
                     D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED) == 0)
             {
+                if (memo != nullptr)
+                {
+                    memo->width = width;
+                    memo->height = height;
+                    memo->tier = 0;
+                    memo->queried = true;
+                    memo->supported = false;
+                }
                 error = "d3d12-video: driver does not support " +
                     std::to_string(width) + "x" + std::to_string(height) +
                     " NV12 decode";
                 return false;
             }
             tier = static_cast<uint32_t>(support.DecodeTier);
+            if (memo != nullptr)
+            {
+                memo->width = width;
+                memo->height = height;
+                memo->tier = tier;
+                memo->queried = true;
+                memo->supported = true;
+            }
             return true;
         }
     } // namespace
@@ -465,6 +537,12 @@ namespace imageloader
         state_->tried = false;
         // Anything the pool still holds came from a device that is gone.
         ++state_->generation;
+        // Withdrawal and memo described the dead device, not the next one.
+        for (uint32_t slot = 0; slot < kCodecSlots; ++slot)
+        {
+            state_->codecs[slot] = CodecFailure{};
+            state_->support[slot] = SupportMemo{};
+        }
         state_->error = "d3d12-video: device lost";
         ReleaseState(state_);
     }
@@ -486,6 +564,44 @@ namespace imageloader
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         return state_->warnings;
+    }
+
+    void GpuContext::NoteDecodeFailure(uint32_t codec, const std::string& reason)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (codec >= kCodecSlots)
+            return;
+        CodecFailure& slot = state_->codecs[codec];
+        if (slot.disabled)
+            return;
+        ++slot.failures;
+        if (slot.failures < kCodecFailureLimit)
+            return;
+        slot.disabled = true;
+        // Withdrawing the claim is the fallback itself, not a decode failure: the
+        // block was already served by the software decoder. Recorded through the
+        // warning channel (a log line, not INFO.hardware_fallbacks) so the reason
+        // the machine stopped using its GPU stays visible.
+        state_->warning = "d3d12-video: codec " + std::to_string(codec) +
+            " falls back to software after " + std::to_string(slot.failures) +
+            " failed decodes (" + reason + ")";
+        ++state_->warnings;
+    }
+
+    void GpuContext::NoteDecodeSuccess(uint32_t codec)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (codec >= kCodecSlots)
+            return;
+        state_->codecs[codec].failures = 0;
+    }
+
+    bool GpuContext::Disabled(uint32_t codec)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (codec >= kCodecSlots)
+            return false;
+        return state_->codecs[codec].disabled;
     }
 
     void GpuContext::NoteDecode()

@@ -129,6 +129,20 @@ namespace imageloader
         bool Lost();
         void MarkLost();
 
+        // A codec the hardware path has stopped claiming on this device. The CPU
+        // path is already the retry target for a single failed submission, but a
+        // driver that cannot serve a codec fails every block of it the same way,
+        // so after kCodecFailureLimit consecutive failures the claim itself is
+        // withdrawn: the source goes straight to the software decoder instead of
+        // paying a doomed submission per tile, and INFO stops advertising
+        // HARDWARE_DECODE for a codec nothing will decode. Missing is still not
+        // failed (§7.1): a machine without a device never reaches this counter.
+        bool Disabled(uint32_t codec);
+        void NoteDecodeFailure(uint32_t codec, const std::string& reason);
+        // One decoded picture: clears the failure streak, because the driver just
+        // proved it serves this codec.
+        void NoteDecodeSuccess(uint32_t codec);
+
         // Something the decode path noticed but must not treat as a failure:
         // today that is a driver that reports success and then hands back an
         // all-zero surface (measured on Intel HD Graphics 530 for HEVC). The
