@@ -30,6 +30,10 @@ namespace imageloader
         // D3D12_VIDEO_DECODE_TIER of each answer; 0 when unsupported.
         uint32_t hevc_decode_tier = 0;
         uint32_t av1_decode_tier = 0;
+        // One line per enumerated profile with the driver's own answer per geometry
+        // (GpuContext::ProfileReport): what this machine offers, including profiles
+        // the catalog does not register.
+        std::string profile_report;
         std::string error;
     };
 

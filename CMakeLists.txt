@@ -640,6 +640,18 @@ if(IMAGELOADER_BUILD_TESTS)
     )
     target_link_libraries(imageloader_nv12_test PRIVATE imageloader_core ImagePluginSdk)
     add_test(NAME imageloader_nv12_test COMMAND imageloader_nv12_test)
+
+    # Profile selection (design §7.2.2): the catalog is standards-only and the rule
+    # takes the enumerated list as an argument, so this runs without a GPU and in a
+    # CPU-only build too.
+    add_executable(imageloader_profile_catalog_test tests/profile_catalog_test.cpp)
+    target_include_directories(imageloader_profile_catalog_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_profile_catalog_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_profile_catalog_test
+        COMMAND imageloader_profile_catalog_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

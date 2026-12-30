@@ -9,13 +9,15 @@
 //
 // D3D12 is the only graphics API the hardware path drives (P1-2): one device
 // covers HEVC and AV1 and there is no second API to keep in sync. JPEG is
-// deliberately absent from the profile table: the video decode profiles contain
+// deliberately absent from the profile catalog: the video decode profiles contain
 // no JPEG entry at all (§7.2.1), so JPEG never leaves the CPU path.
 
 #include <cstdint>
 #include <string>
 
 #include <guiddef.h>
+
+#include "decode/profile_catalog.h"
 
 // d3d12.h is deliberately not included here: it drags in windows/rpcndr headers
 // whose macros collide with ordinary identifiers in the decode tests. The two
@@ -65,8 +67,9 @@ namespace imageloader
         const GpuAdapterInfo& Adapter();
         std::string LastError();
 
-        // IVP_LOAD_CODEC_* the driver exposes a decoder profile for. JPEG answers
-        // false by construction; see the note at the top of this file.
+        // IVP_LOAD_CODEC_* the driver exposes a decoder profile for, resolved for
+        // the 8-bit 4:2:0 shape this build submits. JPEG answers false by
+        // construction; see the note at the top of this file.
         bool HasProfile(uint32_t codec);
 
         // Whether the driver accepts a decoder configuration for a block of this
@@ -85,8 +88,28 @@ namespace imageloader
         bool BindDevices(GpuDeviceHandles& out);
 
         // The profile GUID the driver exposes for this codec, which the decoder
-        // descriptor and the decoder heap descriptor must carry.
+        // descriptor and the decoder heap descriptor must carry. This is the
+        // resolution for the shape the backend submits today (8-bit 4:2:0);
+        // ResolveProfile answers for any shape.
         bool DecoderProfile(uint32_t codec, GUID& profile);
+
+        // The catalog row this driver can serve for a stream of the given shape
+        // (codec + bit depth + chroma, read off the bitstream). Capability
+        // discovery is split in two here on purpose (§7.2.2): the catalog
+        // (decode/profile_catalog.h) is hardware-free and standards-only, and only
+        // this half knows what the machine enumerated. A refusal names its reason
+        // (no-profile-on-this-driver / profile-not-supported-for-this-stream), so a
+        // log tells "this machine cannot" from "this stream does not fit".
+        bool ResolveProfile(const profile::Request& request,
+            profile::Entry& out, std::string& error);
+
+        // One line per decoder profile the driver enumerated: its GUID, the catalog
+        // row if this build knows it, and the driver's own NV12 answer at 1080p and
+        // 4K asked with that GUID (N-17b). Empty when the context is unavailable.
+        // This is the triage view for a machine nothing decodes on: a profile the
+        // catalog does not register shows up here by GUID instead of disappearing
+        // into "no hardware".
+        std::string ProfileReport();
 
         // Byte accounting for the GPU half of INFO.gpu_peak_bytes and the
         // GPU texture budget (P1-4b). Surfaces, staging copies and decoder scratch

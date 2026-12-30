@@ -19,6 +19,7 @@
 #include "hevc_parser.h"
 #include "imageloader/loader_contract.h"
 #include "nv12_convert.h"
+#include "profile_catalog.h"
 
 namespace imageloader
 {
@@ -91,6 +92,15 @@ namespace imageloader
             return left.Data1 == right.Data1 && left.Data2 == right.Data2 &&
                 left.Data3 == right.Data3 &&
                 std::memcmp(left.Data4, right.Data4, sizeof(left.Data4)) == 0;
+        }
+
+        // profile_catalog.h keeps a profile identity platform-neutral (16 bytes,
+        // same field order); the descriptors want the GUID spelling.
+        GUID ProfileGuid(const profile::ProfileId& id)
+        {
+            GUID out{};
+            std::memcpy(&out, &id, sizeof(out));
+            return out;
         }
 
         // Whether this build is willing to claim the codec at all. The switch is
@@ -2087,17 +2097,18 @@ void main(uint3 id : SV_DispatchThreadID)
                     error = "d3d12-video: " + gpu.LastError();
                     return IVP_STATUS_UNSUPPORTED;
                 }
-                GUID profile{};
-                if (!gpu.DecoderProfile(request.codec, profile))
-                {
-                    error = "d3d12-video: the driver exposes no decoder profile "
-                        "for codec " + std::to_string(request.codec);
-                    return IVP_STATUS_UNSUPPORTED;
-                }
-                StageTraceSay("bind+profile", trace_backend.Lap());
+                StageTraceSay("bind", trace_backend.Lap());
 
                 Submission submission;
                 submission.codec = request.codec;
+                // The profile is resolved *after* the stream has described itself
+                // below (§7.2.2): what the driver is asked for is then a property of
+                // this bitstream — codec, bit depth, chroma — and not a constant
+                // compiled into the backend. The defaults are what this build can
+                // read back today, and they are also what the AV1 path is left with
+                // because Av1DxvaSupported already limits it to Profile0/8-bit/4:2:0.
+                profile::Request shape;
+                shape.codec = request.codec;
                 std::vector<uint8_t> hevc_buffer;
                 std::vector<DXVA_Slice_HEVC_Short> hevc_slices;
                 DXVA_PicParams_AV1 av1_params{};
@@ -2105,7 +2116,6 @@ void main(uint3 id : SV_DispatchThreadID)
 
                 if (request.codec == IVP_LOAD_CODEC_HEVC)
                 {
-                    submission.label = "hevc";
                     HevcDecodeUnit unit;
                     std::string parse_error;
                     if (!ParseHevcAccessUnit(request.data, request.size, unit,
@@ -2114,6 +2124,12 @@ void main(uint3 id : SV_DispatchThreadID)
                         error = parse_error;
                         return IVP_STATUS_UNSUPPORTED;
                     }
+                    // What the stream says, before anything gates it: the catalog
+                    // then picks Main or Main10 for this picture instead of the
+                    // backend naming one of them up front.
+                    shape.bit_depth = 8 + unit.params.bit_depth_luma_minus8;
+                    shape.chroma = static_cast<profile::Chroma>(
+                        unit.params.chroma_format_idc);
                     if (!PrepareHevc(unit, hevc_buffer, hevc_slices, error))
                         return IVP_STATUS_UNSUPPORTED;
                     submission.picture = &unit.params;
@@ -2130,7 +2146,6 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 else
                 {
-                    submission.label = "av1-profile0";
                     Av1Picture picture;
                     std::string parse_error;
                     if (!ParseAv1AccessUnit(request.data, request.size, picture,
@@ -2179,6 +2194,22 @@ void main(uint3 id : SV_DispatchThreadID)
                     return IVP_STATUS_UNSUPPORTED;
                 }
 
+                // Now that the stream has described itself, ask which of the
+                // profiles this driver enumerated should carry it. A refusal here is
+                // the catalog's answer (no-profile-on-this-driver /
+                // profile-not-supported-for-this-stream) and goes back to the caller
+                // as UNSUPPORTED, so BackendSet hands the block to libde265/dav1d.
+                profile::Entry entry{};
+                std::string profile_error;
+                if (!gpu.ResolveProfile(shape, entry, profile_error))
+                {
+                    error = profile_error;
+                    return IVP_STATUS_UNSUPPORTED;
+                }
+                const GUID profile = ProfileGuid(entry.id);
+                submission.label = entry.name;
+                StageTraceSay("profile", trace_backend.Lap());
+
                 Session& session = GetSession();
                 std::lock_guard<std::mutex> lock(session.mutex);
                 StageTraceSay("parse+lock", trace_backend.Lap());
@@ -2225,6 +2256,9 @@ void main(uint3 id : SV_DispatchThreadID)
         result.error = gpu.LastError();
         result.hevc_main_profile = gpu.HasProfile(IVP_LOAD_CODEC_HEVC);
         result.av1_profile0 = gpu.HasProfile(IVP_LOAD_CODEC_AV1);
+        // What the driver enumerates, one line each, including profiles this build
+        // has no row for: the report is the only place an unfamiliar GUID is visible.
+        result.profile_report = gpu.ProfileReport();
 
         std::string query_error;
         if (result.hevc_main_profile)

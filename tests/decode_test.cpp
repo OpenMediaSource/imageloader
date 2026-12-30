@@ -1732,6 +1732,8 @@ int main()
             probe.hevc_decode_supported ? "yes" : "no", probe.hevc_decode_tier,
             probe.av1_profile0 ? "yes" : "no",
             probe.av1_decode_supported ? "yes" : "no", probe.av1_decode_tier);
+        if (!probe.profile_report.empty())
+            std::printf("%s", probe.profile_report.c_str());
         if (probe.device_available)
         {
             Check(probe.hevc_decode_supported ? probe.hevc_main_profile : true,
@@ -1741,6 +1743,8 @@ int main()
             Check(probe.hevc_decode_supported ? probe.hevc_decode_tier >= 1
                                               : probe.hevc_decode_tier == 0,
                 "D3D12 reports a decode tier exactly when HEVC is decodable");
+            Check(!probe.profile_report.empty(),
+                "an available D3D12 device reports what it enumerated");
         }
         else
         {

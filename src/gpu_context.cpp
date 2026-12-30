@@ -19,24 +19,11 @@ namespace imageloader
 {
     namespace
     {
-        // Codec -> the one decode profile this build is willing to drive. Keys are
-        // the contract's IVP_LOAD_CODEC_* values, not TIFF compression codes; the
-        // format adapter maps compression before asking (see decoder_d3d12.cpp).
-        struct ProfileMap
-        {
-            uint32_t codec;
-            const GUID* profile;
-        };
-
-        const ProfileMap kProfiles[] = {
-            {IVP_LOAD_CODEC_AV1, &D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0},
-            {IVP_LOAD_CODEC_HEVC, &D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN},
-        };
-
-        bool SameGuid(const GUID& a, const GUID& b)
-        {
-            return std::memcmp(&a, &b, sizeof(GUID)) == 0;
-        }
+        // Codec -> the profile this build drives is a *catalog* (profile_catalog.h),
+        // not a row here: the catalog is hardware-free and bit-depth aware, and this
+        // file only intersects it with what the driver enumerated (§7.2.2). Keys
+        // there are the contract's IVP_LOAD_CODEC_* values, not TIFF compression
+        // codes; the format adapter maps compression before asking.
 
         std::string Hex(HRESULT hr)
         {
@@ -49,6 +36,24 @@ namespace imageloader
         // Room for every IVP_LOAD_CODEC_* the contract defines (1..15) with slack,
         // so a codec id from a future adapter can never index out of bounds.
         constexpr uint32_t kCodecSlots = 32;
+
+        // A profile identity is the 16 bytes of a GUID in both spellings, so the
+        // crossing between the driver's type and the catalog's is a copy.
+        profile::ProfileId ToProfileId(const GUID& id)
+        {
+            static_assert(sizeof(GUID) == sizeof(profile::ProfileId),
+                "a decode profile is the 16 bytes of a GUID");
+            profile::ProfileId out{};
+            std::memcpy(&out, &id, sizeof(out));
+            return out;
+        }
+
+        GUID ToGuid(const profile::ProfileId& id)
+        {
+            GUID out{};
+            std::memcpy(&out, &id, sizeof(out));
+            return out;
+        }
 
         // Failed submissions before the hardware claim is withdrawn. One failure
         // is already retried on the CPU for that block; three in a row means the
@@ -302,6 +307,16 @@ namespace imageloader
         ID3D12Device* device = nullptr;
         ID3D12VideoDevice* video = nullptr;
         std::vector<GUID> profiles;
+        // The report one line per enumerated profile (N-17b), built once per device:
+        // it answers "what did the driver actually offer", which is the question a
+        // new machine asks before anything can be driven.
+        std::string profile_report;
+        // IMAGELOADER_D3D12_PROFILE: drive this GUID instead of the catalog's pick,
+        // for a driver that speaks a profile the catalog does not register. Off
+        // unless the variable parses; never a compiled-in exception.
+        bool forced = false;
+        profile::ProfileId forced_id{};
+        profile::Entry forced_entry{};
         // Per-codec withdrawal and per-codec geometry memo, both keyed by
         // IVP_LOAD_CODEC_* and both cleared when a new device is built.
         CodecFailure codecs[kCodecSlots];
@@ -330,6 +345,41 @@ namespace imageloader
             state->video = nullptr;
             state->device = nullptr;
             state->profiles.clear();
+            state->profile_report.clear();
+            state->forced = false;
+        }
+
+        // Environment flags elsewhere in the tree spell "off" as absent or "0"; a
+        // profile report that costs nine driver queries must not be on by default.
+        bool FlagEnabled(const char* name)
+        {
+            const std::string value = EnvString(name);
+            return !value.empty() && value != "0" && value != "false";
+        }
+
+        // IMAGELOADER_D3D12_PROFILE=<guid|name>: drive that profile instead of the
+        // catalog's pick. Read once per device; a value that parses to neither is a
+        // warning rather than an error, so a typo cannot quietly take the hardware
+        // path down (§7.2.2).
+        void LoadProfileOverride(GpuContext::State* state)
+        {
+            state->forced = false;
+            state->forced_id = profile::ProfileId{0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+            const std::string text = EnvString("IMAGELOADER_D3D12_PROFILE");
+            if (text.empty())
+                return;
+            profile::ProfileId id{0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+            const profile::Entry* named = profile::FindByName(text);
+            if (named != nullptr)
+                id = named->id;
+            else if (!profile::ParseId(text, id))
+            {
+                state->warning = "IMAGELOADER_D3D12_PROFILE=" + text +
+                    " is neither a catalog profile name nor a GUID";
+                return;
+            }
+            state->forced = true;
+            state->forced_id = id;
         }
 
         bool EnumerateProfiles(GpuContext::State* state)
@@ -363,6 +413,10 @@ namespace imageloader
             }
             return true;
         }
+
+        bool CheckSupport(GpuContext::State* state, const GUID& profile,
+            uint32_t width, uint32_t height, uint32_t& tier, std::string& error);
+        std::string BuildProfileReport(GpuContext::State* state);
 
         bool EnsureDevice(GpuContext::State* state)
         {
@@ -411,6 +465,13 @@ namespace imageloader
             state->video = pick.video;
 
             EnumerateProfiles(state);
+            LoadProfileOverride(state);
+            // Built once per device: the report is what a new machine can be triaged
+            // from, so it is computed while the answers are still cheap and kept for
+            // ProbeD3d12 and the optional log line.
+            state->profile_report = BuildProfileReport(state);
+            if (FlagEnabled("IMAGELOADER_D3D12_PROFILE_REPORT"))
+                std::fprintf(stderr, "%s", state->profile_report.c_str());
 
             // A new device is a new set of answers: clear the per-codec withdrawal
             // and the geometry memo, so a codec that failed on the previous device
@@ -429,24 +490,68 @@ namespace imageloader
             return true;
         }
 
-        bool FindProfile(GpuContext::State* state, uint32_t codec,
-            const GUID** out)
+        bool CheckSupport(GpuContext::State* state, const GUID& profile,
+            uint32_t width, uint32_t height, uint32_t& tier, std::string& error);
+
+        // The catalog row this driver can serve for `request`, or false with the
+        // catalog's own reason. The intersection happens here and only here: the
+        // catalog never learns about a machine, and this device code never learns
+        // which GUID means which codec (§7.2.2).
+        bool FindProfile(GpuContext::State* state, const profile::Request& request,
+            const profile::Entry** out, std::string& error)
         {
-            for (const ProfileMap& entry : kProfiles)
+            // IMAGELOADER_D3D12_PROFILE wins over the catalog, for a driver whose
+            // profile has no row. It still has to be a profile the driver itself
+            // enumerated: an id the driver never announced is a typo or a profile
+            // from another machine, not a capability.
+            if (state->forced)
             {
-                if (entry.codec != codec)
-                    continue;
-                for (const GUID& profile : state->profiles)
+                bool enumerated = false;
+                for (const GUID& id : state->profiles)
                 {
-                    if (!SameGuid(profile, *entry.profile))
-                        continue;
+                    if (profile::Equal(ToProfileId(id), state->forced_id))
+                    {
+                        enumerated = true;
+                        break;
+                    }
+                }
+                if (!enumerated)
+                {
+                    error = "forced-profile-not-enumerated: " +
+                        profile::Format(state->forced_id) +
+                        " (IMAGELOADER_D3D12_PROFILE) is not in the driver's list";
+                    return false;
+                }
+                const profile::Entry* known = profile::Identify(state->forced_id);
+                if (known != nullptr)
+                {
                     if (out != nullptr)
-                        *out = entry.profile;
+                        *out = known;
                     return true;
                 }
-                return false;
+                // A profile the catalog does not register: report it under the codec
+                // that asked, so the submission below is exactly the diagnostic —
+                // the driver either accepts this bitstream under that GUID or it
+                // does not.
+                state->forced_entry.codec = request.codec;
+                state->forced_entry.bit_depth = request.bit_depth;
+                state->forced_entry.chroma = request.chroma;
+                state->forced_entry.id = state->forced_id;
+                state->forced_entry.name = "forced-profile";
+                if (out != nullptr)
+                    *out = &state->forced_entry;
+                return true;
             }
-            return false;
+            std::vector<profile::ProfileId> available;
+            available.reserve(state->profiles.size());
+            for (const GUID& id : state->profiles)
+                available.push_back(ToProfileId(id));
+            const profile::Entry* entry = profile::Resolve(request, available, error);
+            if (entry == nullptr)
+                return false;
+            if (out != nullptr)
+                *out = entry;
+            return true;
         }
 
         bool QuerySupport(GpuContext::State* state, uint32_t codec, uint32_t width,
@@ -461,7 +566,10 @@ namespace imageloader
             // One entry per codec: a source decodes tiles of a single geometry in
             // a burst, so the last answer is the answer it is about to ask for
             // again. A driver refusal is remembered too — asking again cannot make
-            // a 4K block fit, it only makes every tile pay a round trip.
+            // a 4K block fit, it only makes every tile pay a round trip. The
+            // profile the answer belongs to cannot change under a live device (the
+            // array is cleared on rebuild and on MarkLost), so the memo does not
+            // have to carry it.
             SupportMemo* memo = codec < kCodecSlots ? &state->support[codec] : nullptr;
             if (memo != nullptr && memo->queried && memo->width == width &&
                 memo->height == height)
@@ -474,16 +582,42 @@ namespace imageloader
                     " NV12 decode";
                 return false;
             }
-            const GUID* profile = nullptr;
-            if (!FindProfile(state, codec, &profile))
+            // The geometry question carries the stream shape this build submits:
+            // 8-bit 4:2:0. Asking for a Main10 profile because the driver has one
+            // would describe a picture this backend cannot read back yet.
+            profile::Request shape;
+            shape.codec = codec;
+            const profile::Entry* entry = nullptr;
+            std::string reason;
+            if (!FindProfile(state, shape, &entry, reason))
             {
-                error = "d3d12-video: no decoder profile for codec " +
-                    std::to_string(codec);
+                error = "d3d12-video: " + reason;
                 return false;
             }
+            const bool supported = CheckSupport(state, ToGuid(entry->id), width,
+                height, tier, error);
+            if (memo != nullptr)
+            {
+                memo->width = width;
+                memo->height = height;
+                memo->tier = supported ? tier : 0;
+                memo->queried = true;
+                memo->supported = supported;
+            }
+            return supported;
+        }
+
+        // The driver's own answer for one profile at one geometry, with NV12 out
+        // (the only format this backend reads back). Two callers: the per-block gate
+        // above, and the profile report below, which asks every enumerated profile
+        // the same question without knowing which codec it belongs to.
+        bool CheckSupport(GpuContext::State* state, const GUID& profile,
+            uint32_t width, uint32_t height, uint32_t& tier, std::string& error)
+        {
+            tier = 0;
             D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT support{};
             support.NodeIndex = 0;
-            support.Configuration.DecodeProfile = *profile;
+            support.Configuration.DecodeProfile = profile;
             support.Configuration.BitstreamEncryption =
                 D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE;
             support.Configuration.InterlaceType =
@@ -506,29 +640,61 @@ namespace imageloader
             if ((support.SupportFlags &
                     D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED) == 0)
             {
-                if (memo != nullptr)
-                {
-                    memo->width = width;
-                    memo->height = height;
-                    memo->tier = 0;
-                    memo->queried = true;
-                    memo->supported = false;
-                }
                 error = "d3d12-video: driver does not support " +
                     std::to_string(width) + "x" + std::to_string(height) +
                     " NV12 decode";
                 return false;
             }
             tier = static_cast<uint32_t>(support.DecodeTier);
-            if (memo != nullptr)
-            {
-                memo->width = width;
-                memo->height = height;
-                memo->tier = tier;
-                memo->queried = true;
-                memo->supported = true;
-            }
             return true;
+        }
+
+        // One line per enumerated profile: what the driver offers, which of those
+        // rows this build knows, and what the driver itself answers for NV12 at
+        // 1080p and 4K. A profile nobody registered is printed by GUID and asked
+        // anyway, so a new machine can be triaged from a log instead of from code
+        // (§7.2.2).
+        std::string BuildProfileReport(GpuContext::State* state)
+        {
+            std::string report = "d3d12-video: " +
+                std::to_string(state->profiles.size()) + " decoder profile(s) on " +
+                (state->adapter.name.empty() ? "an unnamed adapter"
+                                             : state->adapter.name);
+            if (state->forced)
+                report += ", forced " + profile::Format(state->forced_id);
+            report += "\n";
+            for (size_t index = 0; index < state->profiles.size(); ++index)
+            {
+                const profile::ProfileId id = ToProfileId(state->profiles[index]);
+                const profile::Entry* known = profile::Identify(id);
+                report += "  [" + std::to_string(index) + "] " + profile::Format(id);
+                if (known != nullptr)
+                {
+                    report += " " + std::string(known->name) + " (codec " +
+                        std::to_string(known->codec) + ", " +
+                        std::to_string(known->bit_depth) + "-bit " +
+                        profile::ChromaName(known->chroma) + ")";
+                }
+                else
+                {
+                    report += " unknown (not in this build's catalog)";
+                }
+                for (const uint32_t height : {1080u, 2160u})
+                {
+                    const uint32_t width = height == 1080u ? 1920u : 3840u;
+                    uint32_t tier = 0;
+                    std::string ignored;
+                    if (CheckSupport(state, state->profiles[index], width, height,
+                            tier, ignored))
+                        report += ", " + std::to_string(width) + "x" +
+                            std::to_string(height) + " tier " + std::to_string(tier);
+                    else
+                        report += ", " + std::to_string(width) + "x" +
+                            std::to_string(height) + " refused";
+                }
+                report += "\n";
+            }
+            return report;
         }
     } // namespace
 
@@ -573,7 +739,13 @@ namespace imageloader
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
             return false;
-        return FindProfile(state_, codec, nullptr);
+        // The claim question is asked for the shape this build can submit; a
+        // bitstream that needs more is rejected by the backend before it gets
+        // here (§7.2.2, the NV12 gate).
+        profile::Request shape;
+        shape.codec = codec;
+        std::string ignored;
+        return FindProfile(state_, shape, nullptr, ignored);
     }
 
     bool GpuContext::AcceptsBlock(uint32_t codec, uint32_t width, uint32_t height)
@@ -611,11 +783,46 @@ namespace imageloader
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
             return false;
-        const GUID* found = nullptr;
-        if (!FindProfile(state_, codec, &found))
+        profile::Request shape;
+        shape.codec = codec;
+        const profile::Entry* entry = nullptr;
+        std::string ignored;
+        if (!FindProfile(state_, shape, &entry, ignored))
             return false;
-        profile = *found;
+        profile = ToGuid(entry->id);
         return true;
+    }
+
+    bool GpuContext::ResolveProfile(const profile::Request& request,
+        profile::Entry& out, std::string& error)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+        {
+            error = state_->error.empty()
+                ? "d3d12-video: no adapter exposes ID3D12VideoDevice"
+                : state_->error;
+            return false;
+        }
+        const profile::Entry* entry = nullptr;
+        std::string reason;
+        if (!FindProfile(state_, request, &entry, reason))
+        {
+            error = "d3d12-video: " + reason;
+            return false;
+        }
+        out = *entry;
+        return true;
+    }
+
+    std::string GpuContext::ProfileReport()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+            return std::string();
+        if (state_->profile_report.empty())
+            state_->profile_report = BuildProfileReport(state_);
+        return state_->profile_report;
     }
 
     void GpuContext::AddBytes(uint64_t bytes)
