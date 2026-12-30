@@ -1820,7 +1820,14 @@ void main(uint3 id : SV_DispatchThreadID)
             if (FAILED(hr))
             {
                 GpuContext::Instance().ReleaseBytes(gpu_bytes);
-                error = "d3d12-video: command list close failed " + Hex(hr);
+                // The close is where a profile that only looks right fails: the
+                // driver answers every support query for a GUID it enumerated and
+                // then rejects the recorded list because the picture parameters do
+                // not belong to that decoder (measured on all nine profiles a GTX
+                // 960M enumerates, E_INVALIDARG; design §7.2.2). Naming the
+                // submission keeps that distinguishable from a real device error.
+                error = "d3d12-video: command list close failed " + Hex(hr) +
+                    " (profile " + submission.label + ")";
                 return IVP_STATUS_UNSUPPORTED;
             }
             ID3D12CommandList* lists[] = {list};
@@ -1915,14 +1922,14 @@ void main(uint3 id : SV_DispatchThreadID)
                 const uint32_t display_height = submission.display_height != 0
                     ? submission.display_height
                     : height;
-                const bool no_crop =
-                    display_width == width && display_height == height;
+                const bool borrow = CanBorrowReadback(out.transient, width, height,
+                    submission.display_width, submission.display_height);
                 out.width = width;
                 out.height = height;
                 out.stride = width * 4;
                 out.format = IVP_FORMAT_RGBA8;
                 out.source_bytes = 0;
-                if (out.transient && no_crop)
+                if (borrow)
                 {
                     // The tile is read once by its caller, so hand over the
                     // mapped rows instead of copying 33 MB into owned pixels

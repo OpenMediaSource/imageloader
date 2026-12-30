@@ -49,8 +49,22 @@ namespace imageloader
     // container declared. HEVC conformance windows and AV1 render sizes are
     // codec padding, not image content, so they are removed here instead of
     // being pushed to the sampler.
+    //
+    // A borrowed tile is refused: cropping reads `pixels`, which a borrowed tile
+    // does not own, so CanBorrowReadback has to have answered false before a crop
+    // is ever asked for (design §7.2.6).
     bool CropToDisplay(uint32_t display_width, uint32_t display_height,
         DecodedTile& out, std::string& error);
+
+    // Whether a transient tile may keep the mapped read-back instead of copying
+    // it into owned pixels. The two reasons to refuse are the caller's: only a
+    // tile read once may borrow, and a conformance-window crop needs owned rows
+    // first. A display size of 0 means the container declared none, which is the
+    // coded size and therefore no crop. Hardware-free on purpose: this decides
+    // whether 33 MB is copied per tile, and the answer must be testable without a
+    // device (design §7.2.6).
+    bool CanBorrowReadback(bool transient, uint32_t coded_width,
+        uint32_t coded_height, uint32_t display_width, uint32_t display_height);
 
 } // namespace imageloader
 

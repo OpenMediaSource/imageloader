@@ -676,6 +676,29 @@ if(IMAGELOADER_BUILD_TESTS)
         imageloader_core ImagePluginSdk)
     add_test(NAME imageloader_tile_buffer_pool_test
         COMMAND imageloader_tile_buffer_pool_test)
+
+    # The borrow rule that decides whether 33 MB is copied per tile (design
+    # §7.2.6): a plain predicate plus the crop's refusal of an unmaterialized
+    # tile, so it runs without a device and in a CPU-only build.
+    add_executable(imageloader_borrow_policy_test tests/borrow_policy_test.cpp)
+    target_include_directories(imageloader_borrow_policy_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_borrow_policy_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_borrow_policy_test
+        COMMAND imageloader_borrow_policy_test)
+
+    # DecodedTile's two storage modes: Bytes()/Data()/Materialize()/ClearMeta()
+    # under a borrowed read-back (design §7.2.6). Plain memory, no device.
+    add_executable(imageloader_decoded_tile_test tests/decoded_tile_test.cpp)
+    target_include_directories(imageloader_decoded_tile_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_decoded_tile_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_decoded_tile_test
+        COMMAND imageloader_decoded_tile_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

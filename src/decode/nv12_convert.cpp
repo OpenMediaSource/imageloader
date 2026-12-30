@@ -146,11 +146,29 @@ namespace imageloader
         return true;
     }
 
+    bool CanBorrowReadback(bool transient, uint32_t coded_width,
+        uint32_t coded_height, uint32_t display_width, uint32_t display_height)
+    {
+        if (!transient)
+            return false;
+        const uint32_t window_width =
+            display_width != 0 ? display_width : coded_width;
+        const uint32_t window_height =
+            display_height != 0 ? display_height : coded_height;
+        return window_width == coded_width && window_height == coded_height;
+    }
+
     bool CropToDisplay(uint32_t display_width, uint32_t display_height,
         DecodedTile& out, std::string& error)
     {
         if (display_width == out.width && display_height == out.height)
             return true;
+        if (!out.Owned())
+        {
+            error = "nv12: a borrowed tile has to be materialized before it can "
+                "be cropped";
+            return false;
+        }
         if (display_width == 0 || display_height == 0 ||
             display_width > out.width || display_height > out.height)
         {
