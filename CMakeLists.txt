@@ -664,6 +664,18 @@ if(IMAGELOADER_BUILD_TESTS)
         imageloader_core ImagePluginSdk)
     add_test(NAME imageloader_codec_claim_test
         COMMAND imageloader_codec_claim_test)
+
+    # The host-tile recycle (design §7.2.6) is header-only and D3D-free, so its
+    # slots, caps and counters are assertable where no device exists. The ceiling
+    # is latched per process, so the override cases re-run the executable.
+    add_executable(imageloader_tile_buffer_pool_test tests/tile_buffer_pool_test.cpp)
+    target_include_directories(imageloader_tile_buffer_pool_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_tile_buffer_pool_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_tile_buffer_pool_test
+        COMMAND imageloader_tile_buffer_pool_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------
