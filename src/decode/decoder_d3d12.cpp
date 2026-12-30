@@ -491,7 +491,9 @@ void main(uint3 id : SV_DispatchThreadID)
         // refuses it even though this shader only does 32-bit integer math that 5_0
         // already has. So the profile is picked from what the device reports, and
         // the other one is tried if the preferred one fails to compile (§7.2.6).
-        std::string PreferredComputeProfile(ID3D12Device* device)
+        // Which profile the device can take, straight from the device: `cs_5_1`
+        // is the nominally better one and `cs_5_0` the one an 11_0 part reports.
+        std::string DeviceComputeProfile(ID3D12Device* device)
         {
             D3D12_FEATURE_DATA_FEATURE_LEVELS levels{};
             const D3D_FEATURE_LEVEL wanted[] = {D3D_FEATURE_LEVEL_11_1};
@@ -503,6 +505,25 @@ void main(uint3 id : SV_DispatchThreadID)
                 levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_11_1)
                 return "cs_5_1";
             return "cs_5_0";
+        }
+
+        // `IMAGELOADER_D3D12_GPU_PROFILE=cs_5_0|cs_5_1` pins which profile is tried
+        // first. Drivers exist that accept both, and the two are byte-identical
+        // where they both compile, so only an override makes "prefer the other one"
+        // reachable in a real decode instead of waiting for a part that refuses.
+        // Anything else keeps the device's own preference and says so once.
+        std::string PreferredComputeProfile(ID3D12Device* device)
+        {
+            const std::string by_device = DeviceComputeProfile(device);
+            const char* text = std::getenv("IMAGELOADER_D3D12_GPU_PROFILE");
+            if (text == nullptr || text[0] == '\0')
+                return by_device;
+            const std::string wanted(text);
+            if (wanted == "cs_5_0" || wanted == "cs_5_1")
+                return wanted;
+            std::fprintf(stderr, "[warn] IMAGELOADER_D3D12_GPU_PROFILE=%s is not "
+                "cs_5_0 or cs_5_1; keeping %s\n", text, by_device.c_str());
+            return by_device;
         }
 
         HRESULT CompileConvertShader(const std::string& profile, ID3DBlob** code,

@@ -15,6 +15,8 @@
 
 #include "imageloader/loader_contract.h"
 
+#include "codec_claim.h"
+
 namespace imageloader
 {
     namespace
@@ -35,7 +37,7 @@ namespace imageloader
 
         // Room for every IVP_LOAD_CODEC_* the contract defines (1..15) with slack,
         // so a codec id from a future adapter can never index out of bounds.
-        constexpr uint32_t kCodecSlots = 32;
+        constexpr uint32_t kCodecSlots = kCodecClaimSlots;
 
         // A profile identity is the 16 bytes of a GUID in both spellings, so the
         // crossing between the driver's type and the catalog's is a copy.
@@ -55,16 +57,9 @@ namespace imageloader
             return out;
         }
 
-        // Failed submissions before the hardware claim is withdrawn. One failure
-        // is already retried on the CPU for that block; three in a row means the
-        // driver will not serve this codec and retrying only costs time.
-        constexpr uint32_t kCodecFailureLimit = 3;
-
-        struct CodecFailure
-        {
-            uint32_t failures = 0;
-            bool disabled = false;
-        };
+        // Failed submissions and their limit live in `codec_claim.*`: that rule is
+        // arithmetic, not a driver fact, so it is also tested on machines with no
+        // device at all (design §7.1).
 
         // Last answer for one codec's block geometry. A source asks the same
         // question once per tile, and CheckFeatureSupport is a driver call, so the
@@ -319,7 +314,7 @@ namespace imageloader
         profile::Entry forced_entry{};
         // Per-codec withdrawal and per-codec geometry memo, both keyed by
         // IVP_LOAD_CODEC_* and both cleared when a new device is built.
-        CodecFailure codecs[kCodecSlots];
+        CodecClaims claims;
         SupportMemo support[kCodecSlots];
         uint64_t bytes = 0;
         uint64_t peak = 0;
@@ -476,9 +471,9 @@ namespace imageloader
             // A new device is a new set of answers: clear the per-codec withdrawal
             // and the geometry memo, so a codec that failed on the previous device
             // gets a fair attempt on this one.
+            state->claims.Reset();
             for (uint32_t slot = 0; slot < kCodecSlots; ++slot)
             {
-                state->codecs[slot] = CodecFailure{};
                 state->support[slot] = SupportMemo{};
             }
 
@@ -936,9 +931,9 @@ namespace imageloader
         // Anything the pool still holds came from a device that is gone.
         ++state_->generation;
         // Withdrawal and memo described the dead device, not the next one.
+        state_->claims.Reset();
         for (uint32_t slot = 0; slot < kCodecSlots; ++slot)
         {
-            state_->codecs[slot] = CodecFailure{};
             state_->support[slot] = SupportMemo{};
         }
         state_->error = "d3d12-video: device lost";
@@ -967,21 +962,15 @@ namespace imageloader
     void GpuContext::NoteDecodeFailure(uint32_t codec, const std::string& reason)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (codec >= kCodecSlots)
+        if (!state_->claims.NoteFailure(codec))
             return;
-        CodecFailure& slot = state_->codecs[codec];
-        if (slot.disabled)
-            return;
-        ++slot.failures;
-        if (slot.failures < kCodecFailureLimit)
-            return;
-        slot.disabled = true;
         // Withdrawing the claim is the fallback itself, not a decode failure: the
         // block was already served by the software decoder. Recorded through the
         // warning channel (a log line, not INFO.hardware_fallbacks) so the reason
         // the machine stopped using its GPU stays visible.
         state_->warning = "d3d12-video: codec " + std::to_string(codec) +
-            " falls back to software after " + std::to_string(slot.failures) +
+            " falls back to software after " +
+            std::to_string(state_->claims.Failures(codec)) +
             " failed decodes (" + reason + ")";
         ++state_->warnings;
     }
@@ -989,17 +978,13 @@ namespace imageloader
     void GpuContext::NoteDecodeSuccess(uint32_t codec)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (codec >= kCodecSlots)
-            return;
-        state_->codecs[codec].failures = 0;
+        state_->claims.NoteSuccess(codec);
     }
 
     bool GpuContext::Disabled(uint32_t codec)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (codec >= kCodecSlots)
-            return false;
-        return state_->codecs[codec].disabled;
+        return state_->claims.Disabled(codec);
     }
 
     void GpuContext::NoteDecode()

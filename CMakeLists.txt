@@ -652,6 +652,18 @@ if(IMAGELOADER_BUILD_TESTS)
         imageloader_core ImagePluginSdk)
     add_test(NAME imageloader_profile_catalog_test
         COMMAND imageloader_profile_catalog_test)
+
+    # Withdrawing the hardware claim after repeated failures (design §7.1): the
+    # streak lives in `codec_claim.*`, which has no D3D header in it, so the rule
+    # gets a regression here instead of waiting for hardware that fails on cue.
+    add_executable(imageloader_codec_claim_test tests/codec_claim_test.cpp)
+    target_include_directories(imageloader_codec_claim_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_codec_claim_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_codec_claim_test
+        COMMAND imageloader_codec_claim_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------
