@@ -699,6 +699,18 @@ if(IMAGELOADER_BUILD_TESTS)
         imageloader_core ImagePluginSdk)
     add_test(NAME imageloader_decoded_tile_test
         COMMAND imageloader_decoded_tile_test)
+
+    # The device-side pool's rules without the device (design §7.2.6): reuse
+    # matching per kind, release-order eviction, the byte budget and the
+    # generation drop, all in src/decode/pool_ledger.* with no D3D header.
+    add_executable(imageloader_pool_ledger_test tests/pool_ledger_test.cpp)
+    target_include_directories(imageloader_pool_ledger_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_pool_ledger_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_pool_ledger_test
+        COMMAND imageloader_pool_ledger_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------

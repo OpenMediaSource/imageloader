@@ -8,8 +8,10 @@
 #include <dxgi.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -19,6 +21,7 @@
 #include "hevc_parser.h"
 #include "imageloader/loader_contract.h"
 #include "nv12_convert.h"
+#include "pool_ledger.h"
 #include "profile_catalog.h"
 
 namespace imageloader
@@ -1100,7 +1103,6 @@ void main(uint3 id : SV_DispatchThreadID)
         // bounded by a resident byte budget. `IMAGELOADER_D3D12_POOL_MB` overrides
         // the default; 0 disables pooling, which is how the pre-pool behaviour
         // stays reachable for A/B measurement.
-        constexpr uint64_t kDefaultPoolBudget = 64ull * 1024ull * 1024ull;
         // The decoder heap keeps one picture buffer (MaxDecodePictureBufferCount)
         // plus driver work space; the surface is counted separately, so this is
         // the heap's own footprint at roughly one NV12 picture plus slack.
@@ -1147,22 +1149,65 @@ void main(uint3 id : SV_DispatchThreadID)
             return static_cast<uint64_t>(width) * height * 3 / 2;
         }
 
-        uint64_t ReadPoolBudget()
+        // D3D12 spells a profile as a GUID; the ledger keys on the catalog's 16-byte
+        // identity so that unit stays free of guiddef.h.
+        profile::ProfileId ToProfileId(const GUID& id)
         {
-            const char* text = std::getenv("IMAGELOADER_D3D12_POOL_MB");
-            if (text == nullptr || *text == '\0')
-                return kDefaultPoolBudget;
-            char* end = nullptr;
-            const unsigned long long megabytes = std::strtoull(text, &end, 10);
-            if (end == text)
-                return kDefaultPoolBudget;
-            return static_cast<uint64_t>(megabytes) * 1024ull * 1024ull;
+            profile::ProfileId out{};
+            static_assert(sizeof(out) == sizeof(GUID),
+                "a profile identity is the same 16 bytes either way");
+            std::memcpy(&out, &id, sizeof(out));
+            return out;
+        }
+
+        pool::Key DecoderKey(const GUID& profile, uint32_t width, uint32_t height)
+        {
+            pool::Key key;
+            key.kind = pool::Kind::Decoder;
+            key.width = width;
+            key.height = height;
+            key.profile = ToProfileId(profile);
+            key.has_profile = true;
+            return key;
+        }
+
+        pool::Key SurfaceKey(uint32_t width, uint32_t height)
+        {
+            pool::Key key;
+            key.kind = pool::Kind::Surface;
+            key.width = width;
+            key.height = height;
+            return key;
+        }
+
+        pool::Key BufferKey(uint64_t bytes, D3D12_HEAP_TYPE heap)
+        {
+            pool::Key key;
+            key.kind = pool::Kind::Buffer;
+            key.bytes = bytes;
+            key.heap = static_cast<uint32_t>(heap);
+            return key;
+        }
+
+        pool::Key CommandKey()
+        {
+            pool::Key key;
+            key.kind = pool::Kind::Command;
+            return key;
         }
 
         // Exact-key reuse, release-order eviction. A decode asks for the same
         // geometry over and over (one tile shape per pyramid level), so the hit
         // rate does not need a smarter policy; keeping the bookkeeping obviously
         // correct matters more than the last few percent.
+        //
+        // The bookkeeping itself is `pool::Ledger` (src/decode/pool_ledger.*): which
+        // kinds exist, how a request matches a slot, what the byte budget still
+        // holds, and when a device change invalidates everything. That unit has no
+        // D3D header in it, so those rules are assertable on a machine with no
+        // device (design §7.2.6). This class owns only the objects: one id-keyed map
+        // per kind, plus the translation of ledger verdicts into COM and GpuContext
+        // calls.
         class ResidentPool
         {
         public:
@@ -1175,7 +1220,7 @@ void main(uint3 id : SV_DispatchThreadID)
             uint64_t Budget()
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                return budget_;
+                return ledger_.Budget();
             }
 
             bool AcquireDecoderPair(ID3D12VideoDevice* video, const GUID& profile,
@@ -1184,22 +1229,22 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    SyncGeneration();
-                    for (size_t i = 0; i < decoders_.size(); ++i)
+                    std::vector<pool::Slot> drop;
+                    pool::Slot taken;
+                    ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                    if (ledger_.Take(DecoderKey(profile, width, height), &taken) != 0 &&
+                        TakeObject(decoders_, taken.id, out))
                     {
-                        PooledDecoderPair& entry = decoders_[i];
-                        if (entry.width != width || entry.height != height ||
-                            !SameProfile(entry.profile, profile))
-                            continue;
-                        out = std::move(entry);
-                        decoders_.erase(decoders_.begin() +
-                            static_cast<std::ptrdiff_t>(i));
-                        // A pooled object stops being resident the moment a decode borrows it:
-                        // the in-flight counter covers it from here on.
+                        // A pooled object stops being resident the moment a decode
+                        // borrows it: the in-flight counter covers it from here on.
                         GpuContext::Instance().ReleaseResidentBytes(out.bytes);
                         GpuContext::Instance().NotePoolHit();
+                        Drop(drop);
                         return true;
                     }
+                    if (taken.id != 0)
+                        GpuContext::Instance().ReleaseResidentBytes(taken.bytes);
+                    Drop(drop);
                 }
                 GpuContext::Instance().NotePoolMiss();
 
@@ -1254,13 +1299,19 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 if (!item.decoder || !item.heap)
                     return;
+                const pool::Key key = DecoderKey(item.profile, item.width, item.height);
+                const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
-                SyncGeneration();
-                if (budget_ == 0)
-                    return;
-                GpuContext::Instance().AddResidentBytes(item.bytes);
-                decoders_.push_back(std::move(item));
-                Trim();
+                std::vector<pool::Slot> drop;
+                ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                const uint64_t id = next_id_++;
+                decoders_.emplace(id, std::move(item));
+                // Charged first, then handed to the ledger: the ledger may refuse to
+                // keep it (pooling off) or evict it right away, and `Drop` returns the
+                // bytes of whatever it let go, which keeps the account balanced.
+                GpuContext::Instance().AddResidentBytes(bytes);
+                ledger_.Put(key, bytes, id, drop);
+                Drop(drop);
             }
 
             bool AcquireSurface(ID3D12Device* device, uint32_t width,
@@ -1268,19 +1319,20 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    SyncGeneration();
-                    for (size_t i = 0; i < surfaces_.size(); ++i)
+                    std::vector<pool::Slot> drop;
+                    pool::Slot taken;
+                    ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                    if (ledger_.Take(SurfaceKey(width, height), &taken) != 0 &&
+                        TakeObject(surfaces_, taken.id, out))
                     {
-                        PooledSurface& entry = surfaces_[i];
-                        if (entry.width != width || entry.height != height)
-                            continue;
-                        out = std::move(entry);
-                        surfaces_.erase(surfaces_.begin() +
-                            static_cast<std::ptrdiff_t>(i));
                         GpuContext::Instance().ReleaseResidentBytes(out.bytes);
                         GpuContext::Instance().NotePoolHit();
+                        Drop(drop);
                         return true;
                     }
+                    if (taken.id != 0)
+                        GpuContext::Instance().ReleaseResidentBytes(taken.bytes);
+                    Drop(drop);
                 }
                 GpuContext::Instance().NotePoolMiss();
                 if (!CreateOutputSurface(device, width, height, out.resource, error))
@@ -1295,13 +1347,16 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 if (!item.resource)
                     return;
+                const pool::Key key = SurfaceKey(item.width, item.height);
+                const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
-                SyncGeneration();
-                if (budget_ == 0)
-                    return;
-                GpuContext::Instance().AddResidentBytes(item.bytes);
-                surfaces_.push_back(std::move(item));
-                Trim();
+                std::vector<pool::Slot> drop;
+                ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                const uint64_t id = next_id_++;
+                surfaces_.emplace(id, std::move(item));
+                GpuContext::Instance().AddResidentBytes(bytes);
+                ledger_.Put(key, bytes, id, drop);
+                Drop(drop);
             }
 
             bool AcquireBuffer(ID3D12Device* device, uint64_t bytes,
@@ -1309,19 +1364,20 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    SyncGeneration();
-                    for (size_t i = 0; i < buffers_.size(); ++i)
+                    std::vector<pool::Slot> drop;
+                    pool::Slot taken;
+                    ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                    if (ledger_.Take(BufferKey(bytes, heap), &taken) != 0 &&
+                        TakeObject(buffers_, taken.id, out))
                     {
-                        PooledBuffer& entry = buffers_[i];
-                        if (entry.bytes < bytes || entry.heap != heap)
-                            continue;
-                        out = std::move(entry);
-                        buffers_.erase(buffers_.begin() +
-                            static_cast<std::ptrdiff_t>(i));
                         GpuContext::Instance().ReleaseResidentBytes(out.bytes);
                         GpuContext::Instance().NotePoolHit();
+                        Drop(drop);
                         return true;
                     }
+                    if (taken.id != 0)
+                        GpuContext::Instance().ReleaseResidentBytes(taken.bytes);
+                    Drop(drop);
                 }
                 GpuContext::Instance().NotePoolMiss();
                 if (!CreateBuffer(device, bytes, heap, out.resource, error))
@@ -1335,13 +1391,16 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 if (!item.resource)
                     return;
+                const pool::Key key = BufferKey(item.bytes, item.heap);
+                const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
-                SyncGeneration();
-                if (budget_ == 0)
-                    return;
-                GpuContext::Instance().AddResidentBytes(item.bytes);
-                buffers_.push_back(std::move(item));
-                Trim();
+                std::vector<pool::Slot> drop;
+                ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                const uint64_t id = next_id_++;
+                buffers_.emplace(id, std::move(item));
+                GpuContext::Instance().AddResidentBytes(bytes);
+                ledger_.Put(key, bytes, id, drop);
+                Drop(drop);
             }
 
             // Hands back a closed pair whose allocator is idle (the caller only
@@ -1350,20 +1409,29 @@ void main(uint3 id : SV_DispatchThreadID)
                 std::string& error)
             {
                 PooledCommandPair item;
+                bool reused = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    SyncGeneration();
-                    if (!commands_.empty())
+                    std::vector<pool::Slot> drop;
+                    pool::Slot taken;
+                    ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                    if (ledger_.Take(CommandKey(), &taken) != 0 &&
+                        TakeObject(commands_, taken.id, item))
                     {
-                        item = std::move(commands_.front());
-                        commands_.erase(commands_.begin());
                         GpuContext::Instance().ReleaseResidentBytes(item.bytes);
                         GpuContext::Instance().NotePoolHit();
+                        reused = true;
                     }
+                    else if (taken.id != 0)
+                    {
+                        GpuContext::Instance().ReleaseResidentBytes(taken.bytes);
+                    }
+                    Drop(drop);
                 }
+                if (!reused)
+                    GpuContext::Instance().NotePoolMiss();
                 if (!item.allocator || !item.list)
                 {
-                    GpuContext::Instance().NotePoolMiss();
                     HRESULT hr = device->CreateCommandAllocator(
                         D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
                         __uuidof(ID3D12CommandAllocator),
@@ -1424,114 +1492,65 @@ void main(uint3 id : SV_DispatchThreadID)
                     return;
                 if (item.bytes == 0)
                     item.bytes = kDecoderHeapSlack;
+                const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
-                SyncGeneration();
-                if (budget_ == 0)
-                    return;
-                GpuContext::Instance().AddResidentBytes(item.bytes);
-                commands_.push_back(std::move(item));
-                Trim();
+                std::vector<pool::Slot> drop;
+                ledger_.Sync(GpuContext::Instance().Generation(), drop);
+                const uint64_t id = next_id_++;
+                commands_.emplace(id, std::move(item));
+                GpuContext::Instance().AddResidentBytes(bytes);
+                ledger_.Put(CommandKey(), bytes, id, drop);
+                Drop(drop);
             }
 
         private:
-            ResidentPool() : budget_(ReadPoolBudget()),
-                generation_(GpuContext::Instance().Generation())
+            ResidentPool()
+                : ledger_(pool::Ledger::BudgetFromEnv(
+                      std::getenv("IMAGELOADER_D3D12_POOL_MB")))
             {
             }
 
-            // Drops everything when the device changed or pooling is off. Called
-            // under the lock, on every acquire and release, so an object can never
-            // outlive the device that created it.
-            void SyncGeneration()
+            // Moves the object behind an id out of its map. A ledger slot without an
+            // object cannot happen (both are updated under the same lock), but a
+            // missing one is treated as a miss rather than an assert.
+            template <class T, class Map>
+            static bool TakeObject(Map& objects, uint64_t id, T& out)
             {
-                const uint64_t generation = GpuContext::Instance().Generation();
-                if (generation == generation_ && budget_ != 0)
+                const auto it = objects.find(id);
+                if (it == objects.end())
+                    return false;
+                out = std::move(it->second);
+                objects.erase(it);
+                return true;
+            }
+
+            // Destroys what the ledger let go and returns its bytes to the resident
+            // account. Called under the lock, so the maps and the ledger cannot
+            // disagree.
+            void Drop(const std::vector<pool::Slot>& drop)
+            {
+                if (drop.empty())
                     return;
-                DropAll();
-                generation_ = generation;
-            }
-
-            void DropAll()
-            {
-                for (PooledDecoderPair& entry : decoders_)
-                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
-                for (PooledSurface& entry : surfaces_)
-                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
-                for (PooledBuffer& entry : buffers_)
-                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
-                for (PooledCommandPair& entry : commands_)
-                    GpuContext::Instance().ReleaseResidentBytes(entry.bytes);
-                decoders_.clear();
-                surfaces_.clear();
-                buffers_.clear();
-                commands_.clear();
-            }
-
-            // Evicts the oldest idle object until what is idle fits the budget.
-            // Only the pool's own containers are counted: the global resident
-            // total also carries resources the pool cannot evict (the GPU convert
-            // target), and comparing against that made a 4K working set look
-            // over-budget and evicted the surface, decoder and read-back every
-            // block (3 ms of rebuilding per block, design §7.2.6).
-            void Trim()
-            {
-                GpuContext& gpu = GpuContext::Instance();
-                uint64_t idle = IdleBytes();
-                while (idle > budget_)
+                for (const pool::Slot& slot : drop)
                 {
-                    if (!decoders_.empty())
+                    switch (slot.key.kind)
                     {
-                        gpu.ReleaseResidentBytes(decoders_.front().bytes);
-                        idle -= decoders_.front().bytes;
-                        decoders_.erase(decoders_.begin());
-                        continue;
+                    case pool::Kind::Decoder: decoders_.erase(slot.id); break;
+                    case pool::Kind::Surface: surfaces_.erase(slot.id); break;
+                    case pool::Kind::Buffer: buffers_.erase(slot.id); break;
+                    case pool::Kind::Command: commands_.erase(slot.id); break;
                     }
-                    if (!buffers_.empty())
-                    {
-                        gpu.ReleaseResidentBytes(buffers_.front().bytes);
-                        idle -= buffers_.front().bytes;
-                        buffers_.erase(buffers_.begin());
-                        continue;
-                    }
-                    if (!surfaces_.empty())
-                    {
-                        gpu.ReleaseResidentBytes(surfaces_.front().bytes);
-                        idle -= surfaces_.front().bytes;
-                        surfaces_.erase(surfaces_.begin());
-                        continue;
-                    }
-                    if (!commands_.empty())
-                    {
-                        gpu.ReleaseResidentBytes(commands_.front().bytes);
-                        idle -= commands_.front().bytes;
-                        commands_.erase(commands_.begin());
-                        continue;
-                    }
-                    break;
+                    GpuContext::Instance().ReleaseResidentBytes(slot.bytes);
                 }
             }
 
-            uint64_t IdleBytes() const
-            {
-                uint64_t idle = 0;
-                for (const PooledDecoderPair& entry : decoders_)
-                    idle += entry.bytes;
-                for (const PooledSurface& entry : surfaces_)
-                    idle += entry.bytes;
-                for (const PooledBuffer& entry : buffers_)
-                    idle += entry.bytes;
-                for (const PooledCommandPair& entry : commands_)
-                    idle += entry.bytes;
-                return idle;
-            }
-
             std::mutex mutex_;
-            uint64_t budget_ = 0;
-            uint64_t generation_ = 0;
-            std::vector<PooledDecoderPair> decoders_;
-            std::vector<PooledSurface> surfaces_;
-            std::vector<PooledBuffer> buffers_;
-            std::vector<PooledCommandPair> commands_;
+            pool::Ledger ledger_;
+            uint64_t next_id_ = 1;
+            std::map<uint64_t, PooledDecoderPair> decoders_;
+            std::map<uint64_t, PooledSurface> surfaces_;
+            std::map<uint64_t, PooledBuffer> buffers_;
+            std::map<uint64_t, PooledCommandPair> commands_;
         };
 
         // Leases: every object a decode borrows goes back to the pool when the

@@ -1,9 +1,9 @@
 // The host-tile recycle (design §7.2.6): slots, the per-buffer cap, the resident
 // ceiling and its environment override, and the counters the decoder reports as
 // "host tile pool:". The pool is header-only and D3D-free, so all of this is
-// assertable where no device exists; the D3D12 ResidentPool cannot be (it needs a
-// device to hand out surfaces), which is why the accounting rule that can drift
-// silently lives here.
+// assertable where no device exists. Its device-side counterpart, ResidentPool,
+// keeps its objects in the D3D12 backend but delegates the same kind of accounting
+// to src/decode/pool_ledger.*, which imageloader_pool_ledger_test covers.
 //
 // The ceiling is latched once per process from IMAGELOADER_TILE_POOL_MB, so the
 // override cases re-run this executable with the variable set and assert inside
