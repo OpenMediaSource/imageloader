@@ -164,6 +164,10 @@ namespace imageloader
             Com<ID3D12GraphicsCommandList> list;
             Com<ID3D12Resource> target;
             uint64_t target_bytes = 0;
+            // Which profile the shader compiled as ("cs_5_1" or the "cs_5_0"
+            // fallback): the trace prints it, and a failure elsewhere in this file is
+            // easier to judge knowing which one this device could take.
+            std::string shader_profile;
             bool tried = false;
             bool ready = false;
 
@@ -177,6 +181,7 @@ namespace imageloader
                 allocator.Reset();
                 list.Reset();
                 target.Reset();
+                shader_profile.clear();
                 // The target is the one piece that stays resident between frames,
                 // so the ledger has to follow it out (a device that was lost takes
                 // the resource with it; the ledger clamps at zero).
@@ -481,6 +486,32 @@ void main(uint3 id : SV_DispatchThreadID)
             return true;
         }
 
+        // A compute shader profile is also a hardware requirement, not just syntax:
+        // `cs_5_1` needs D3D feature level 11_1, and an 11_0 card (Maxwell, Haswell)
+        // refuses it even though this shader only does 32-bit integer math that 5_0
+        // already has. So the profile is picked from what the device reports, and
+        // the other one is tried if the preferred one fails to compile (§7.2.6).
+        std::string PreferredComputeProfile(ID3D12Device* device)
+        {
+            D3D12_FEATURE_DATA_FEATURE_LEVELS levels{};
+            const D3D_FEATURE_LEVEL wanted[] = {D3D_FEATURE_LEVEL_11_1};
+            levels.NumFeatureLevels = 1;
+            levels.pFeatureLevelsRequested = wanted;
+            levels.MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_11_0;
+            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS,
+                    &levels, sizeof(levels))) &&
+                levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_11_1)
+                return "cs_5_1";
+            return "cs_5_0";
+        }
+
+        HRESULT CompileConvertShader(const std::string& profile, ID3DBlob** code,
+            ID3DBlob** diagnostics)
+        {
+            return D3DCompile(kNv12GpuShader, sizeof(kNv12GpuShader) - 1, nullptr,
+                nullptr, nullptr, "main", profile.c_str(), 0, 0, code, diagnostics);
+        }
+
         // Built once per device: a driver without raw UAVs, a shader that fails to
         // compile or a missing d3dcompiler all land here, leave `ready` false and
         // send every later decode down the CPU path with one warning.
@@ -493,13 +524,25 @@ void main(uint3 id : SV_DispatchThreadID)
 
             ID3DBlob* code = nullptr;
             ID3DBlob* compile_error = nullptr;
-            const HRESULT compile_hr = D3DCompile(kNv12GpuShader,
-                sizeof(kNv12GpuShader) - 1, nullptr, nullptr, nullptr, "main",
-                "cs_5_1", 0, 0, &code, &compile_error);
+            std::string profile = PreferredComputeProfile(device);
+            HRESULT compile_hr = CompileConvertShader(profile, &code, &compile_error);
+            if (FAILED(compile_hr))
+            {
+                const std::string fallback =
+                    profile == "cs_5_1" ? "cs_5_0" : "cs_5_1";
+                if (compile_error != nullptr)
+                {
+                    compile_error->Release();
+                    compile_error = nullptr;
+                }
+                compile_hr = CompileConvertShader(fallback, &code, &compile_error);
+                if (SUCCEEDED(compile_hr))
+                    profile = fallback;
+            }
             if (FAILED(compile_hr))
             {
                 error = std::string("d3d12-video: the GPU convert shader failed to "
-                    "compile: ") + (compile_error
+                    "compile (cs_5_0 and cs_5_1): ") + (compile_error
                         ? static_cast<const char*>(compile_error->GetBufferPointer())
                         : Hex(compile_hr));
                 if (compile_error)
@@ -508,6 +551,10 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             if (compile_error)
                 compile_error->Release();
+            state.shader_profile = profile;
+            if (StageTraceOn())
+                std::fprintf(stderr, "[trace] gpu convert shader: %s\n",
+                    profile.c_str());
 
             D3D12_DESCRIPTOR_RANGE srv_range{};
             srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
