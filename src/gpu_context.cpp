@@ -4,9 +4,11 @@
 
 #include <d3d12.h>
 #include <d3d12video.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -70,6 +72,223 @@ namespace imageloader
             bool queried = false;
             bool supported = false;
         };
+
+        std::string EnvString(const char* name)
+        {
+            const char* raw = std::getenv(name);
+            if (raw == nullptr)
+                return {};
+            std::string value(raw);
+            const size_t first = value.find_first_not_of(" \t");
+            if (first == std::string::npos)
+                return {};
+            const size_t last = value.find_last_not_of(" \t");
+            return value.substr(first, last - first + 1);
+        }
+
+        // Description plus LUID: a log line has to be matchable against dxdiag or
+        // another process's own enumeration, and the name alone repeats on laptops
+        // that expose the same GPU twice.
+        std::string AdapterLabel(const DXGI_ADAPTER_DESC1& desc)
+        {
+            char name[160] = {};
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name,
+                sizeof(name), nullptr, nullptr);
+            char luid[48] = {};
+            std::snprintf(luid, sizeof(luid), "0x%08lx:0x%08lx",
+                static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+            return std::string(name) + " [" + luid + "]";
+        }
+
+        // "Microsoft Basic Render Driver" (vendor 0x1414, device 0x008c) is WARP.
+        // With no display attached DXGI ranks it as adapter 0 without setting the
+        // software flag, so it must be filtered by identity as well.
+        bool IsSoftwareAdapter(const DXGI_ADAPTER_DESC1& desc)
+        {
+            return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c);
+        }
+
+        // IMAGELOADER_D3D12_ADAPTER pins the adapter by LUID ("0x00000000:0x00015e78")
+        // or by a case-insensitive fragment of its name. Unset means "whatever DXGI
+        // ranks highest and actually decodes".
+        bool MatchesAdapterOverride(const DXGI_ADAPTER_DESC1& desc,
+            const std::string& want)
+        {
+            if (want.empty())
+                return true;
+            char luid[48] = {};
+            std::snprintf(luid, sizeof(luid), "0x%08lx:0x%08lx",
+                static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+            if (want == luid)
+                return true;
+            char name[160] = {};
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name,
+                sizeof(name), nullptr, nullptr);
+            std::string haystack(name);
+            std::string needle(want);
+            for (char& c : haystack)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (char& c : needle)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return haystack.find(needle) != std::string::npos;
+        }
+
+        uint32_t MaxFeatureLevel(ID3D12Device* device)
+        {
+            D3D12_FEATURE_DATA_FEATURE_LEVELS levels{};
+            const D3D_FEATURE_LEVEL wanted[] = {
+                D3D_FEATURE_LEVEL_12_2,
+                D3D_FEATURE_LEVEL_12_1,
+                D3D_FEATURE_LEVEL_12_0,
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+            };
+            levels.NumFeatureLevels = static_cast<UINT>(sizeof(wanted) /
+                sizeof(wanted[0]));
+            levels.pFeatureLevelsRequested = wanted;
+            if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS,
+                    &levels, sizeof(levels))))
+            {
+                return static_cast<uint32_t>(D3D_FEATURE_LEVEL_11_0);
+            }
+            return static_cast<uint32_t>(levels.MaxSupportedFeatureLevel);
+        }
+
+        // What a successful adapter pick hands back: a device that is known to
+        // expose ID3D12VideoDevice, plus the identity of the adapter it came from.
+        // Kept apart from GpuContext::State because the pick runs before the state
+        // struct is complete in this translation unit.
+        struct AdapterPick
+        {
+            ID3D12Device* device = nullptr;
+            ID3D12VideoDevice* video = nullptr;
+            DXGI_ADAPTER_DESC1 desc{};
+            uint32_t feature_level = 0;
+        };
+
+        // Chooses the adapter instead of letting D3D12CreateDevice(nullptr) choose.
+        // On a machine with no display attached DXGI ranks the WARP render driver
+        // first, so the default device answers E_NOINTERFACE for video decode while
+        // the real GPU next to it decodes fine (measured on a 960M laptop whose
+        // panel is driven by a disabled iGPU). Every adapter is asked, not just the
+        // first: the plugin only needs the one that exposes a decoder.
+        bool CreateDeviceOnBestAdapter(AdapterPick& pick, std::string& error)
+        {
+            IDXGIFactory1* factory = nullptr;
+            HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                reinterpret_cast<void**>(&factory));
+            if (FAILED(hr))
+            {
+                error = "d3d12-video: CreateDXGIFactory1 failed " + Hex(hr);
+                return false;
+            }
+            // The GPU-preference ranking needs Windows 10 1803+; older systems
+            // fall back to plain enumeration, which is still better than nullptr.
+            IDXGIFactory6* ranked = nullptr;
+            factory->QueryInterface(__uuidof(IDXGIFactory6),
+                reinterpret_cast<void**>(&ranked));
+
+            const std::string want = EnvString("IMAGELOADER_D3D12_ADAPTER");
+            std::string tried;
+            auto note = [&tried](const std::string& line)
+            {
+                if (!tried.empty())
+                    tried += "; ";
+                tried += line;
+            };
+            bool matched_override = want.empty();
+            uint32_t seen = 0;
+
+            for (UINT index = 0;; ++index)
+            {
+                IDXGIAdapter1* adapter = nullptr;
+                if (ranked != nullptr)
+                {
+                    hr = ranked->EnumAdapterByGpuPreference(index,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        __uuidof(IDXGIAdapter1),
+                        reinterpret_cast<void**>(&adapter));
+                }
+                else
+                {
+                    hr = factory->EnumAdapters1(index, &adapter);
+                }
+                if (hr == DXGI_ERROR_NOT_FOUND)
+                    break;
+                if (FAILED(hr))
+                {
+                    note("enumeration stopped (" + Hex(hr) + ")");
+                    break;
+                }
+
+                DXGI_ADAPTER_DESC1 desc{};
+                adapter->GetDesc1(&desc);
+                const std::string label = AdapterLabel(desc);
+                ++seen;
+                if (IsSoftwareAdapter(desc))
+                {
+                    note(label + ": software adapter");
+                    adapter->Release();
+                    continue;
+                }
+                if (!MatchesAdapterOverride(desc, want))
+                {
+                    note(label + ": not the requested adapter");
+                    adapter->Release();
+                    continue;
+                }
+                matched_override = true;
+
+                ID3D12Device* device = nullptr;
+                hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0,
+                    __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+                if (FAILED(hr))
+                {
+                    note(label + ": D3D12CreateDevice " + Hex(hr));
+                    adapter->Release();
+                    continue;
+                }
+                // A device without the video interface is a normal machine (a
+                // remote session, a driver that ships the runtime without video
+                // decode), not an error: the next adapter may still have it, and
+                // the CPU path serves everything if none does.
+                ID3D12VideoDevice* video = nullptr;
+                hr = device->QueryInterface(__uuidof(ID3D12VideoDevice),
+                    reinterpret_cast<void**>(&video));
+                if (FAILED(hr))
+                {
+                    note(label + ": no ID3D12VideoDevice " + Hex(hr));
+                    device->Release();
+                    adapter->Release();
+                    continue;
+                }
+
+                pick.device = device;
+                pick.video = video;
+                pick.desc = desc;
+                pick.feature_level = MaxFeatureLevel(device);
+                adapter->Release();
+                break;
+            }
+
+            if (ranked != nullptr)
+                ranked->Release();
+            factory->Release();
+
+            if (pick.device == nullptr)
+            {
+                if (!matched_override)
+                    note("no adapter matched IMAGELOADER_D3D12_ADAPTER=" + want);
+                error = "d3d12-video: no adapter exposes ID3D12VideoDevice (" +
+                    std::to_string(seen) + " enumerated: " +
+                    (tried.empty() ? std::string("none") : tried) + ")";
+                return false;
+            }
+            return true;
+        }
     } // namespace
 
     struct GpuContext::State
@@ -168,56 +387,28 @@ namespace imageloader
                 return state->available;
             state->tried = true;
 
-            // No adapter override and no debug layer: the plugin has to work
-            // inside whatever process the host already started. Feature level
-            // 11_0 is the floor the video decode interfaces require.
-            HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
-                __uuidof(ID3D12Device),
-                reinterpret_cast<void**>(&state->device));
-            if (FAILED(hr))
+            // Pick the adapter instead of taking DXGI's default one: with no display
+            // attached the default is WARP, which answers E_NOINTERFACE for video
+            // decode while the real GPU next to it decodes fine (§7.2.2). Failure
+            // here is a capability answer, not an error: the CPU serves everything.
+            AdapterPick pick;
+            std::string adapter_error;
+            if (!CreateDeviceOnBestAdapter(pick, adapter_error))
             {
-                state->error = "d3d12-video: D3D12CreateDevice failed " + Hex(hr);
+                state->error = adapter_error;
                 return false;
             }
-            state->adapter.feature_level = static_cast<uint32_t>(
-                D3D_FEATURE_LEVEL_11_0);
-
-            IDXGIDevice* dxgi = nullptr;
-            if (SUCCEEDED(state->device->QueryInterface(__uuidof(IDXGIDevice),
-                    reinterpret_cast<void**>(&dxgi))))
-            {
-                IDXGIAdapter* adapter = nullptr;
-                if (SUCCEEDED(dxgi->GetAdapter(&adapter)))
-                {
-                    DXGI_ADAPTER_DESC desc{};
-                    if (SUCCEEDED(adapter->GetDesc(&desc)))
-                    {
-                        char name[128] = {};
-                        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name,
-                            sizeof(name), nullptr, nullptr);
-                        state->adapter.name = name;
-                        state->adapter.vendor_id = desc.VendorId;
-                        state->adapter.device_id = desc.DeviceId;
-                        state->adapter.dedicated_bytes =
-                            static_cast<uint64_t>(desc.DedicatedVideoMemory);
-                    }
-                    adapter->Release();
-                }
-                dxgi->Release();
-            }
-
-            // A device without the video interface is a normal machine (a remote
-            // session, a driver that ships the runtime without video decode), not
-            // an error: the CPU path serves everything.
-            hr = state->device->QueryInterface(__uuidof(ID3D12VideoDevice),
-                reinterpret_cast<void**>(&state->video));
-            if (FAILED(hr))
-            {
-                state->error = "d3d12-video: ID3D12VideoDevice unavailable " +
-                    Hex(hr);
-                ReleaseState(state);
-                return false;
-            }
+            char adapter_name[160] = {};
+            WideCharToMultiByte(CP_UTF8, 0, pick.desc.Description, -1, adapter_name,
+                sizeof(adapter_name), nullptr, nullptr);
+            state->adapter.name = adapter_name;
+            state->adapter.vendor_id = pick.desc.VendorId;
+            state->adapter.device_id = pick.desc.DeviceId;
+            state->adapter.dedicated_bytes =
+                static_cast<uint64_t>(pick.desc.DedicatedVideoMemory);
+            state->adapter.feature_level = pick.feature_level;
+            state->device = pick.device;
+            state->video = pick.video;
 
             EnumerateProfiles(state);
 
