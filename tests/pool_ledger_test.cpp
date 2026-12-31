@@ -268,6 +268,44 @@ namespace
         ledger.Sync(5, drop);
         Check(drop.empty(), "the new generation is latched in turn");
     }
+    // N-17c: with codecs spread over two cards the same profile and geometry exist
+    // on both, and an object from one must never be handed to a decode on the other
+    // — a surface belongs to the device that created it.
+    void CheckSlotsNeverCrossDevices()
+    {
+        imageloader::pool::Ledger ledger(64 * kMiB);
+        std::vector<imageloader::pool::Slot> drop;
+        imageloader::pool::Key on_zero = DecoderKey(3840, 2160, 0x1111);
+        imageloader::pool::Key on_one = on_zero;
+        on_one.device = 1;
+        ledger.Put(on_zero, 33 * kMiB, 1, drop);
+
+        imageloader::pool::Slot taken;
+        Check(ledger.Take(on_one, &taken) == 0,
+            "a decoder from device 0 does not serve device 1");
+        Check(ledger.Take(on_zero, &taken) == 1,
+            "the owning device still gets it");
+
+        imageloader::pool::Key surface_zero = SurfaceKey(1920, 1080);
+        imageloader::pool::Key surface_one = surface_zero;
+        surface_one.device = 1;
+        ledger.Put(surface_zero, 3 * kMiB, 2, drop);
+        Check(ledger.Take(surface_one, &taken) == 0,
+            "a surface from device 0 does not serve device 1");
+
+        imageloader::pool::Key buffer_zero = BufferKey(8 * kMiB, 1);
+        imageloader::pool::Key buffer_one = buffer_zero;
+        buffer_one.device = 1;
+        ledger.Put(buffer_zero, 8 * kMiB, 3, drop);
+        Check(ledger.Take(buffer_one, &taken) == 0,
+            "a buffer from device 0 does not serve device 1, however large");
+
+        ledger.Put(CommandKey(), 1 * kMiB, 4, drop);
+        imageloader::pool::Key command_one = CommandKey();
+        command_one.device = 1;
+        Check(ledger.Take(command_one, &taken) == 0,
+            "an allocator/list pair is device-bound even though it carries no size");
+    }
 } // namespace
 
 int main()
@@ -280,6 +318,7 @@ int main()
     CheckEvictionOrder();
     CheckOffKeepsNothing();
     CheckGenerationChangeDropsEverything();
+    CheckSlotsNeverCrossDevices();
     if (g_failures == 0)
     {
         std::printf("pool ledger: all checks passed\n");

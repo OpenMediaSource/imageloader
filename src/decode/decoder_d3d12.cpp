@@ -12,6 +12,7 @@
 #include <cstring>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -213,13 +214,34 @@ namespace imageloader
             GpuConvertState gpu_convert;
         };
 
-        Session& GetSession()
+        // Queues, fences and the compute-convert state are per device: a queue
+        // belongs to the card that created it, and with codecs spread over two
+        // adapters (N-17c) each card needs its own decode/copy/compute triple. The
+        // map is also keyed on the context generation, so a rebuilt device set
+        // starts with fresh queues instead of submitting to a dead card's queue —
+        // the previous single session kept the dead device's fences.
+        Session& GetSession(uint32_t slot)
         {
-            static Session session;
-            return session;
+            static std::mutex map_mutex;
+            static uint64_t generation = 0;
+            static std::map<uint32_t, std::unique_ptr<Session>> sessions;
+            std::lock_guard<std::mutex> lock(map_mutex);
+            const uint64_t current = GpuContext::Instance().Generation();
+            if (current != generation)
+            {
+                sessions.clear();
+                generation = current;
+            }
+            std::unique_ptr<Session>& entry = sessions[slot];
+            if (!entry)
+                entry.reset(new Session());
+            return *entry;
         }
 
 
+        // Drops this session's queues and fences, so the next EnsureSession builds
+        // them on whatever device it is handed. GetSession(key) owns the lifetime
+        // policy per device and generation; this only clears one slot.
         void ResetSession(Session& session)
         {
             session.decode_queue.Reset();
@@ -1098,11 +1120,13 @@ void main(uint3 id : SV_DispatchThreadID)
         // 224.7). None of these objects is picture-specific, so a decode takes
         // them from a pool and hands them back when it is done.
         //
-        // The pool is process-wide (one context, one device), keyed on the device
-        // generation so an object a lost device handed out is never reused, and
-        // bounded by a resident byte budget. `IMAGELOADER_D3D12_POOL_MB` overrides
-        // the default; 0 disables pooling, which is how the pre-pool behaviour
-        // stays reachable for A/B measurement.
+        // The pool is process-wide (one context), keyed on the device slot plus the
+        // object's own identity so an object a lost device — or another card —
+        // handed out is never reused (N-17c: two cards can enumerate the same
+        // profile), keyed on the device generation for the whole set, and bounded
+        // by a resident byte budget. `IMAGELOADER_D3D12_POOL_MB` overrides the
+        // default; 0 disables pooling, which is how the pre-pool behaviour stays
+        // reachable for A/B measurement.
         // The decoder heap keeps one picture buffer (MaxDecodePictureBufferCount)
         // plus driver work space; the surface is counted separately, so this is
         // the heap's own footprint at roughly one NV12 picture plus slack.
@@ -1110,6 +1134,10 @@ void main(uint3 id : SV_DispatchThreadID)
 
         struct PooledDecoderPair
         {
+            // The device slot that created the pair: with codecs spread over more
+            // than one adapter (N-17c) the same profile exists on each, and an
+            // object can only ever go back to the card it came from.
+            uint32_t device = 0;
             GUID profile{};
             uint32_t width = 0;
             uint32_t height = 0;
@@ -1120,6 +1148,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         struct PooledSurface
         {
+            uint32_t device = 0;
             uint32_t width = 0;
             uint32_t height = 0;
             uint64_t bytes = 0;
@@ -1128,6 +1157,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         struct PooledBuffer
         {
+            uint32_t device = 0;
             uint64_t bytes = 0;
             D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT;
             Com<ID3D12Resource> resource;
@@ -1139,6 +1169,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // they are charged the same slack as a decoder heap.
         struct PooledCommandPair
         {
+            uint32_t device = 0;
             uint64_t bytes = 0;
             Com<ID3D12CommandAllocator> allocator;
             Com<ID3D12VideoDecodeCommandList> list;
@@ -1160,10 +1191,12 @@ void main(uint3 id : SV_DispatchThreadID)
             return out;
         }
 
-        pool::Key DecoderKey(const GUID& profile, uint32_t width, uint32_t height)
+        pool::Key DecoderKey(uint32_t device, const GUID& profile, uint32_t width,
+            uint32_t height)
         {
             pool::Key key;
             key.kind = pool::Kind::Decoder;
+            key.device = device;
             key.width = width;
             key.height = height;
             key.profile = ToProfileId(profile);
@@ -1171,28 +1204,31 @@ void main(uint3 id : SV_DispatchThreadID)
             return key;
         }
 
-        pool::Key SurfaceKey(uint32_t width, uint32_t height)
+        pool::Key SurfaceKey(uint32_t device, uint32_t width, uint32_t height)
         {
             pool::Key key;
             key.kind = pool::Kind::Surface;
+            key.device = device;
             key.width = width;
             key.height = height;
             return key;
         }
 
-        pool::Key BufferKey(uint64_t bytes, D3D12_HEAP_TYPE heap)
+        pool::Key BufferKey(uint32_t device, uint64_t bytes, D3D12_HEAP_TYPE heap)
         {
             pool::Key key;
             key.kind = pool::Kind::Buffer;
+            key.device = device;
             key.bytes = bytes;
             key.heap = static_cast<uint32_t>(heap);
             return key;
         }
 
-        pool::Key CommandKey()
+        pool::Key CommandKey(uint32_t device)
         {
             pool::Key key;
             key.kind = pool::Kind::Command;
+            key.device = device;
             return key;
         }
 
@@ -1223,16 +1259,17 @@ void main(uint3 id : SV_DispatchThreadID)
                 return ledger_.Budget();
             }
 
-            bool AcquireDecoderPair(ID3D12VideoDevice* video, const GUID& profile,
-                uint32_t width, uint32_t height, PooledDecoderPair& out,
-                std::string& error)
+            bool AcquireDecoderPair(uint32_t device, ID3D12VideoDevice* video,
+                const GUID& profile, uint32_t width, uint32_t height,
+                PooledDecoderPair& out, std::string& error)
             {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     std::vector<pool::Slot> drop;
                     pool::Slot taken;
                     ledger_.Sync(GpuContext::Instance().Generation(), drop);
-                    if (ledger_.Take(DecoderKey(profile, width, height), &taken) != 0 &&
+                    if (ledger_.Take(DecoderKey(device, profile, width, height),
+                            &taken) != 0 &&
                         TakeObject(decoders_, taken.id, out))
                     {
                         // A pooled object stops being resident the moment a decode
@@ -1288,6 +1325,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     error = "d3d12-video: CreateVideoDecoderHeap failed " + Hex(hr);
                     return false;
                 }
+                out.device = device;
                 out.profile = profile;
                 out.width = width;
                 out.height = height;
@@ -1299,7 +1337,8 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 if (!item.decoder || !item.heap)
                     return;
-                const pool::Key key = DecoderKey(item.profile, item.width, item.height);
+                const pool::Key key = DecoderKey(item.device, item.profile,
+                    item.width, item.height);
                 const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
                 std::vector<pool::Slot> drop;
@@ -1314,15 +1353,17 @@ void main(uint3 id : SV_DispatchThreadID)
                 Drop(drop);
             }
 
-            bool AcquireSurface(ID3D12Device* device, uint32_t width,
-                uint32_t height, PooledSurface& out, std::string& error)
+            bool AcquireSurface(uint32_t device_slot, ID3D12Device* device,
+                uint32_t width, uint32_t height, PooledSurface& out,
+                std::string& error)
             {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     std::vector<pool::Slot> drop;
                     pool::Slot taken;
                     ledger_.Sync(GpuContext::Instance().Generation(), drop);
-                    if (ledger_.Take(SurfaceKey(width, height), &taken) != 0 &&
+                    if (ledger_.Take(SurfaceKey(device_slot, width, height),
+                            &taken) != 0 &&
                         TakeObject(surfaces_, taken.id, out))
                     {
                         GpuContext::Instance().ReleaseResidentBytes(out.bytes);
@@ -1337,6 +1378,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 GpuContext::Instance().NotePoolMiss();
                 if (!CreateOutputSurface(device, width, height, out.resource, error))
                     return false;
+                out.device = device_slot;
                 out.width = width;
                 out.height = height;
                 out.bytes = Nv12Bytes(width, height);
@@ -1347,7 +1389,7 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 if (!item.resource)
                     return;
-                const pool::Key key = SurfaceKey(item.width, item.height);
+                const pool::Key key = SurfaceKey(item.device, item.width, item.height);
                 const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
                 std::vector<pool::Slot> drop;
@@ -1359,15 +1401,16 @@ void main(uint3 id : SV_DispatchThreadID)
                 Drop(drop);
             }
 
-            bool AcquireBuffer(ID3D12Device* device, uint64_t bytes,
-                D3D12_HEAP_TYPE heap, PooledBuffer& out, std::string& error)
+            bool AcquireBuffer(uint32_t device_slot, ID3D12Device* device,
+                uint64_t bytes, D3D12_HEAP_TYPE heap, PooledBuffer& out,
+                std::string& error)
             {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     std::vector<pool::Slot> drop;
                     pool::Slot taken;
                     ledger_.Sync(GpuContext::Instance().Generation(), drop);
-                    if (ledger_.Take(BufferKey(bytes, heap), &taken) != 0 &&
+                    if (ledger_.Take(BufferKey(device_slot, bytes, heap), &taken) != 0 &&
                         TakeObject(buffers_, taken.id, out))
                     {
                         GpuContext::Instance().ReleaseResidentBytes(out.bytes);
@@ -1382,6 +1425,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 GpuContext::Instance().NotePoolMiss();
                 if (!CreateBuffer(device, bytes, heap, out.resource, error))
                     return false;
+                out.device = device_slot;
                 out.bytes = bytes;
                 out.heap = heap;
                 return true;
@@ -1391,7 +1435,7 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 if (!item.resource)
                     return;
-                const pool::Key key = BufferKey(item.bytes, item.heap);
+                const pool::Key key = BufferKey(item.device, item.bytes, item.heap);
                 const uint64_t bytes = item.bytes;
                 std::lock_guard<std::mutex> lock(mutex_);
                 std::vector<pool::Slot> drop;
@@ -1405,8 +1449,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
             // Hands back a closed pair whose allocator is idle (the caller only
             // returns one after the fence that guards it has been signalled).
-            bool AcquireCommandPair(ID3D12Device* device, PooledCommandPair& out,
-                std::string& error)
+            bool AcquireCommandPair(uint32_t device_slot, ID3D12Device* device,
+                PooledCommandPair& out, std::string& error)
             {
                 PooledCommandPair item;
                 bool reused = false;
@@ -1415,7 +1459,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     std::vector<pool::Slot> drop;
                     pool::Slot taken;
                     ledger_.Sync(GpuContext::Instance().Generation(), drop);
-                    if (ledger_.Take(CommandKey(), &taken) != 0 &&
+                    if (ledger_.Take(CommandKey(device_slot), &taken) != 0 &&
                         TakeObject(commands_, taken.id, item))
                     {
                         GpuContext::Instance().ReleaseResidentBytes(item.bytes);
@@ -1482,6 +1526,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     error = "d3d12-video: video decode list reset failed " + Hex(hr);
                     return false;
                 }
+                item.device = device_slot;
                 out = std::move(item);
                 return true;
             }
@@ -1493,13 +1538,14 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (item.bytes == 0)
                     item.bytes = kDecoderHeapSlack;
                 const uint64_t bytes = item.bytes;
+                const uint32_t device = item.device;
                 std::lock_guard<std::mutex> lock(mutex_);
                 std::vector<pool::Slot> drop;
                 ledger_.Sync(GpuContext::Instance().Generation(), drop);
                 const uint64_t id = next_id_++;
                 commands_.emplace(id, std::move(item));
                 GpuContext::Instance().AddResidentBytes(bytes);
-                ledger_.Put(CommandKey(), bytes, id, drop);
+                ledger_.Put(CommandKey(device), bytes, id, drop);
                 Drop(drop);
             }
 
@@ -1631,10 +1677,12 @@ void main(uint3 id : SV_DispatchThreadID)
         };
 
         // One picture, start to finish. The caller serialises on the session
-        // mutex, so this can assume the queue is idle.
-        IvpStatus DecodePicture(ID3D12Device* device, ID3D12VideoDevice* video,
-            Session& session, const GUID& profile, const Submission& submission,
-            DecodedTile& out, std::string& error)
+        // mutex, so this can assume the queue is idle. `device_slot` names the card
+        // this submission runs on: every object taken from the pool and every queue
+        // it touches belongs to that card (N-17c).
+        IvpStatus DecodePicture(uint32_t device_slot, ID3D12Device* device,
+            ID3D12VideoDevice* video, Session& session, const GUID& profile,
+            const Submission& submission, DecodedTile& out, std::string& error)
         {
             const uint32_t width = submission.coded_width;
             const uint32_t height = submission.coded_height;
@@ -1681,15 +1729,15 @@ void main(uint3 id : SV_DispatchThreadID)
             StageTraceSay("support-query", trace0.Lap());
 
             SurfaceLease output;
-            if (!ResidentPool::Instance().AcquireSurface(device, width, height,
-                    output.surface, error))
+            if (!ResidentPool::Instance().AcquireSurface(device_slot, device, width,
+                    height, output.surface, error))
                 return IVP_STATUS_UNSUPPORTED;
 
             // The decoder and its heap are the most expensive pair to create and
             // carry nothing picture-specific, so they come from the pool too.
             DecoderLease decoder;
-            if (!ResidentPool::Instance().AcquireDecoderPair(video, profile, width,
-                    height, decoder.pair, error))
+            if (!ResidentPool::Instance().AcquireDecoderPair(device_slot, video,
+                    profile, width, height, decoder.pair, error))
             {
                 if (IsDeviceLost(device))
                     GpuContext::Instance().MarkLost();
@@ -1699,7 +1747,7 @@ void main(uint3 id : SV_DispatchThreadID)
             // Compressed bytes go through a buffer the driver can read; the slice
             // table refers to offsets inside it.
             BufferLease bitstream_buffer;
-            if (!ResidentPool::Instance().AcquireBuffer(device,
+            if (!ResidentPool::Instance().AcquireBuffer(device_slot, device,
                     submission.bitstream_size, D3D12_HEAP_TYPE_UPLOAD,
                     bitstream_buffer.buffer, error))
                 return IVP_STATUS_UNSUPPORTED;
@@ -1756,7 +1804,7 @@ void main(uint3 id : SV_DispatchThreadID)
             // (design §7.2.6).
             auto readback_frame = std::make_shared<ReadbackFrame>();
             BufferLease& readback = readback_frame->readback;
-            if (!ResidentPool::Instance().AcquireBuffer(device,
+            if (!ResidentPool::Instance().AcquireBuffer(device_slot, device,
                     gpu_convert ? rgba_bytes : total_bytes,
                     D3D12_HEAP_TYPE_READBACK, readback.buffer, error))
                 return IVP_STATUS_UNSUPPORTED;
@@ -1772,7 +1820,7 @@ void main(uint3 id : SV_DispatchThreadID)
             // command lists must be made by the device (not the video interface)
             // with the decode list type; the pool does that on a miss.
             CommandLease command;
-            if (!ResidentPool::Instance().AcquireCommandPair(device,
+            if (!ResidentPool::Instance().AcquireCommandPair(device_slot, device,
                     command.command, error))
             {
                 GpuContext::Instance().ReleaseBytes(gpu_bytes);
@@ -2186,7 +2234,7 @@ void main(uint3 id : SV_DispatchThreadID)
                         return IVP_STATUS_UNSUPPORTED;
                     }
                 }
-                if (!gpu.BindDevices(handles))
+                if (!gpu.BindDevices(request.codec, handles))
                 {
                     error = "d3d12-video: " + gpu.LastError();
                     return IVP_STATUS_UNSUPPORTED;
@@ -2304,12 +2352,12 @@ void main(uint3 id : SV_DispatchThreadID)
                 submission.label = entry.name;
                 StageTraceSay("profile", trace_backend.Lap());
 
-                Session& session = GetSession();
+                Session& session = GetSession(handles.slot);
                 std::lock_guard<std::mutex> lock(session.mutex);
                 StageTraceSay("parse+lock", trace_backend.Lap());
                 if (!EnsureSession(session, handles.device, error))
                     return IVP_STATUS_UNSUPPORTED;
-                const IvpStatus status = DecodePicture(handles.device,
+                const IvpStatus status = DecodePicture(handles.slot, handles.device,
                     handles.video, session, profile, submission, out, error);
                 StageTraceSay("backend-total", trace_backend.Lap());
                 if (status == IVP_STATUS_OK)
@@ -2353,6 +2401,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // What the driver enumerates, one line each, including profiles this build
         // has no row for: the report is the only place an unfamiliar GUID is visible.
         result.profile_report = gpu.ProfileReport();
+        result.adapter_assignment = gpu.Assignment();
 
         std::string query_error;
         if (result.hevc_main_profile)

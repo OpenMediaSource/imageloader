@@ -7,10 +7,14 @@
 // ask the question without creating a decoder, and INFO can report honest
 // capability bits.
 //
-// D3D12 is the only graphics API the hardware path drives (P1-2): one device
-// covers HEVC and AV1 and there is no second API to keep in sync. JPEG is
-// deliberately absent from the profile catalog: the video decode profiles contain
-// no JPEG entry at all (§7.2.1), so JPEG never leaves the CPU path.
+// D3D12 is the only graphics API the hardware path drives (P1-2). One device used
+// to serve every codec; since N-17c a machine can spread codecs over more than one
+// adapter (design §7.2.2), so the context owns one device per adapter that ends up
+// serving at least one codec and routes a codec to its own device. The rule that
+// decides the routing is `adapter_plan` (decode/adapter_plan.h), which has no D3D
+// header in it. JPEG is deliberately absent from the profile catalog: the video
+// decode profiles contain no JPEG entry at all (§7.2.1), so JPEG never leaves the
+// CPU path.
 
 #include <cstdint>
 #include <string>
@@ -44,6 +48,11 @@ namespace imageloader
     {
         ID3D12Device* device = nullptr;
         ID3D12VideoDevice* video = nullptr;
+        // Which of the context's devices handed these out. Everything a decode
+        // creates is bound to that device, so the pool keys on it: the same profile
+        // and geometry exist on every card that can decode the codec, and an object
+        // from one card can never be submitted on another (N-17c).
+        uint32_t slot = 0;
     };
 
     class GpuContext
@@ -53,19 +62,25 @@ namespace imageloader
         // gpu_context.cpp can name the type; no other file should touch it.
         struct State;
 
-        // Process-wide: one device serves every source, because a D3D12 device is
-        // expensive to create and each source would otherwise pay for its own.
+        // Process-wide: the device set serves every source, because a D3D12 device
+        // is expensive to create and each source would otherwise pay for its own.
         static GpuContext& Instance();
 
         GpuContext(const GpuContext&) = delete;
         GpuContext& operator=(const GpuContext&) = delete;
 
-        // True once a hardware D3D12 device and its video interface exist. A
-        // machine without a usable adapter (RDP session, no GPU, driver removed)
-        // answers false and every caller must stay on the CPU path.
+        // True once at least one hardware D3D12 device and its video interface
+        // exist. A machine without a usable adapter (RDP session, no GPU, driver
+        // removed) answers false and every caller must stay on the CPU path.
         bool Available();
+        // The adapter of the device that serves the most codecs (ties: the first).
+        // This is what INFO reports; per-codec identities are in Assignment().
         const GpuAdapterInfo& Adapter();
         std::string LastError();
+        // How many devices the context owns, and which codec runs on which of them:
+        // "HEVC -> 0 <name> (pinned); AV1 -> 1 <name> (preferred)".
+        uint32_t DeviceCount();
+        std::string Assignment();
 
         // IVP_LOAD_CODEC_* the driver exposes a decoder profile for, resolved for
         // the 8-bit 4:2:0 shape this build submits. JPEG answers false by
@@ -83,9 +98,10 @@ namespace imageloader
         bool DecodeSupport(uint32_t codec, uint32_t width, uint32_t height,
             uint32_t& tier, std::string& error);
 
-        // The interfaces a decode needs. False when the context is unavailable or
-        // lost, in which case the backend must stay on the CPU path.
-        bool BindDevices(GpuDeviceHandles& out);
+        // The interfaces a decode of `codec` needs, plus the slot they belong to.
+        // False when nothing serves that codec (the codec stays on the CPU path) or
+        // the context is lost.
+        bool BindDevices(uint32_t codec, GpuDeviceHandles& out);
 
         // The profile GUID the driver exposes for this codec, which the decoder
         // descriptor and the decoder heap descriptor must carry. This is the
@@ -103,12 +119,12 @@ namespace imageloader
         bool ResolveProfile(const profile::Request& request,
             profile::Entry& out, std::string& error);
 
-        // One line per decoder profile the driver enumerated: its GUID, the catalog
+        // One line per decoder profile each device enumerated: its GUID, the catalog
         // row if this build knows it, and the driver's own NV12 answer at 1080p and
-        // 4K asked with that GUID (N-17b). Empty when the context is unavailable.
-        // This is the triage view for a machine nothing decodes on: a profile the
-        // catalog does not register shows up here by GUID instead of disappearing
-        // into "no hardware".
+        // 4K asked with that GUID (N-17b), preceded by the codec -> device
+        // assignment. Empty when the context is unavailable. This is the triage
+        // view for a machine nothing decodes on: a profile the catalog does not
+        // register shows up here by GUID instead of disappearing into "no hardware".
         std::string ProfileReport();
 
         // Byte accounting for the GPU half of INFO.gpu_peak_bytes and the

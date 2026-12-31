@@ -32,6 +32,10 @@ namespace pool
     {
         if (slot.key.kind != want.kind)
             return false;
+        // An object is bound to the device that created it, so a shared key never
+        // crosses cards even when both enumerate the same profile.
+        if (slot.key.device != want.device)
+            return false;
         switch (want.kind)
         {
         case Kind::Decoder:

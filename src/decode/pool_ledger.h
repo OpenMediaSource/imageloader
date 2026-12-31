@@ -44,6 +44,10 @@ namespace pool
     struct Key
     {
         Kind kind = Kind::Surface;
+        // The device slot the object must belong to: with codecs spread over more
+        // than one adapter (N-17c) the same profile and geometry exist on each, and
+        // a surface from one card can never be handed to a decode on another.
+        uint32_t device = 0;
         uint32_t width = 0;
         uint32_t height = 0;
         profile::ProfileId profile{};

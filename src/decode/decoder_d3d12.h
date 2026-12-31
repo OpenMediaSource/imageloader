@@ -32,8 +32,11 @@ namespace imageloader
         uint32_t av1_decode_tier = 0;
         // One line per enumerated profile with the driver's own answer per geometry
         // (GpuContext::ProfileReport): what this machine offers, including profiles
-        // the catalog does not register.
+        // the catalog does not register, per device.
         std::string profile_report;
+        // Which codec runs on which device (GpuContext::Assignment, N-17c):
+        // "HEVC -> 0 <name> (pinned); AV1 -> 1 <name> (preferred)".
+        std::string adapter_assignment;
         std::string error;
     };
 

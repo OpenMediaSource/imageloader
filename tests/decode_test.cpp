@@ -1734,6 +1734,9 @@ int main()
             probe.av1_decode_supported ? "yes" : "no", probe.av1_decode_tier);
         if (!probe.profile_report.empty())
             std::printf("%s", probe.profile_report.c_str());
+        if (!probe.adapter_assignment.empty())
+            std::printf("d3d12 assignment: %s\n",
+                probe.adapter_assignment.c_str());
         if (probe.device_available)
         {
             Check(probe.hevc_decode_supported ? probe.hevc_main_profile : true,
@@ -1745,6 +1748,10 @@ int main()
                 "D3D12 reports a decode tier exactly when HEVC is decodable");
             Check(!probe.profile_report.empty(),
                 "an available D3D12 device reports what it enumerated");
+            // Every codec the machine can serve is routed to some card, and the
+            // route names it: "HEVC -> 0 <name> (...)" (N-17c).
+            Check(!probe.adapter_assignment.empty(),
+                "a device set reports which card serves which codec");
         }
         else
         {

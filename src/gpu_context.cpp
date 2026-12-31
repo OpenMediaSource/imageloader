@@ -17,6 +17,8 @@
 
 #include "codec_claim.h"
 
+#include "decode/adapter_plan.h"
+
 namespace imageloader
 {
     namespace
@@ -110,31 +112,10 @@ namespace imageloader
                 (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c);
         }
 
-        // IMAGELOADER_D3D12_ADAPTER pins the adapter by LUID ("0x00000000:0x00015e78")
-        // or by a case-insensitive fragment of its name. Unset means "whatever DXGI
-        // ranks highest and actually decodes".
-        bool MatchesAdapterOverride(const DXGI_ADAPTER_DESC1& desc,
-            const std::string& want)
-        {
-            if (want.empty())
-                return true;
-            char luid[48] = {};
-            std::snprintf(luid, sizeof(luid), "0x%08lx:0x%08lx",
-                static_cast<unsigned long>(desc.AdapterLuid.HighPart),
-                static_cast<unsigned long>(desc.AdapterLuid.LowPart));
-            if (want == luid)
-                return true;
-            char name[160] = {};
-            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name,
-                sizeof(name), nullptr, nullptr);
-            std::string haystack(name);
-            std::string needle(want);
-            for (char& c : haystack)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            for (char& c : needle)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            return haystack.find(needle) != std::string::npos;
-        }
+        // IMAGELOADER_D3D12_ADAPTER and the per-codec pins are resolved by
+        // `adapter_plan` (decode/adapter_plan.h), not here: the same matcher has to
+        // agree with what the pins mean for a codec that has its own, and that half
+        // is hardware-free so it can be asserted without a device (N-17c).
 
         uint32_t MaxFeatureLevel(ID3D12Device* device)
         {
@@ -157,11 +138,11 @@ namespace imageloader
             return static_cast<uint32_t>(levels.MaxSupportedFeatureLevel);
         }
 
-        // What a successful adapter pick hands back: a device that is known to
-        // expose ID3D12VideoDevice, plus the identity of the adapter it came from.
-        // Kept apart from GpuContext::State because the pick runs before the state
-        // struct is complete in this translation unit.
-        struct AdapterPick
+        // What a successful adapter enumeration hands back: a device that is known
+        // to expose ID3D12VideoDevice, plus the identity of the adapter it came
+        // from. Kept apart from GpuContext::State because the enumeration runs
+        // before the state struct is complete in this translation unit.
+        struct AdapterCandidate
         {
             ID3D12Device* device = nullptr;
             ID3D12VideoDevice* video = nullptr;
@@ -169,13 +150,29 @@ namespace imageloader
             uint32_t feature_level = 0;
         };
 
-        // Chooses the adapter instead of letting D3D12CreateDevice(nullptr) choose.
-        // On a machine with no display attached DXGI ranks the WARP render driver
-        // first, so the default device answers E_NOINTERFACE for video decode while
-        // the real GPU next to it decodes fine (measured on a 960M laptop whose
-        // panel is driven by a disabled iGPU). Every adapter is asked, not just the
-        // first: the plugin only needs the one that exposes a decoder.
-        bool CreateDeviceOnBestAdapter(AdapterPick& pick, std::string& error)
+        // Description as UTF-8, without the LUID: this is the name a pin matches and
+        // the one the plan prints.
+        std::string NameOf(const DXGI_ADAPTER_DESC1& desc)
+        {
+            char name[160] = {};
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name,
+                sizeof(name), nullptr, nullptr);
+            return name;
+        }
+
+        // Creates a device on every adapter that exposes a video interface, instead
+        // of letting D3D12CreateDevice(nullptr) choose and stopping at the first
+        // hit. On a machine with no display attached DXGI ranks the WARP render
+        // driver first, so the default device answers E_NOINTERFACE for video decode
+        // while the real GPU next to it decodes fine (measured on a 960M laptop
+        // whose panel is driven by a disabled iGPU).
+        //
+        // Every candidate is kept, not just the first: which adapter serves which
+        // codec is decided afterwards by `adapter_plan`, and one card may have HEVC
+        // while another has AV1 (N-17c). A candidate that fails is noted with its
+        // reason, so a machine that ends up with nothing says why for each card.
+        bool CreateDevicesOnAdapters(std::vector<AdapterCandidate>& out,
+            std::string& error)
         {
             IDXGIFactory1* factory = nullptr;
             HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
@@ -191,7 +188,6 @@ namespace imageloader
             factory->QueryInterface(__uuidof(IDXGIFactory6),
                 reinterpret_cast<void**>(&ranked));
 
-            const std::string want = EnvString("IMAGELOADER_D3D12_ADAPTER");
             std::string tried;
             auto note = [&tried](const std::string& line)
             {
@@ -199,7 +195,6 @@ namespace imageloader
                     tried += "; ";
                 tried += line;
             };
-            bool matched_override = want.empty();
             uint32_t seen = 0;
 
             for (UINT index = 0;; ++index)
@@ -234,13 +229,6 @@ namespace imageloader
                     adapter->Release();
                     continue;
                 }
-                if (!MatchesAdapterOverride(desc, want))
-                {
-                    note(label + ": not the requested adapter");
-                    adapter->Release();
-                    continue;
-                }
-                matched_override = true;
 
                 ID3D12Device* device = nullptr;
                 hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0,
@@ -266,22 +254,21 @@ namespace imageloader
                     continue;
                 }
 
-                pick.device = device;
-                pick.video = video;
-                pick.desc = desc;
-                pick.feature_level = MaxFeatureLevel(device);
+                AdapterCandidate candidate;
+                candidate.device = device;
+                candidate.video = video;
+                candidate.desc = desc;
+                candidate.feature_level = MaxFeatureLevel(device);
+                out.push_back(candidate);
                 adapter->Release();
-                break;
             }
 
             if (ranked != nullptr)
                 ranked->Release();
             factory->Release();
 
-            if (pick.device == nullptr)
+            if (out.empty())
             {
-                if (!matched_override)
-                    note("no adapter matched IMAGELOADER_D3D12_ADAPTER=" + want);
                 error = "d3d12-video: no adapter exposes ID3D12VideoDevice (" +
                     std::to_string(seen) + " enumerated: " +
                     (tried.empty() ? std::string("none") : tried) + ")";
@@ -291,31 +278,66 @@ namespace imageloader
         }
     } // namespace
 
+    // One device the context owns: the interfaces, the identity of the adapter it
+    // came from, and everything whose answer depends on which card is asking —
+    // the profile list, the report block, the per-codec withdrawal and the geometry
+    // memo. Two cards must never share any of those (N-17c).
+    struct DeviceSlot
+    {
+        ID3D12Device* device = nullptr;
+        ID3D12VideoDevice* video = nullptr;
+        DXGI_ADAPTER_DESC1 desc{};
+        uint32_t feature_level = 0;
+        std::vector<GUID> profiles;
+        // One line per enumerated profile, as this device answered it.
+        std::string report;
+        // Why this device claims no codec, when it claims none ("no decoder
+        // profiles"): a capability answer worth keeping for the log.
+        std::string note;
+        // 1u << IVP_LOAD_CODEC_* for every codec a profile was resolved for, which
+        // is the only thing the assignment is allowed to believe about a card.
+        uint32_t codecs = 0;
+        CodecClaims claims;
+        SupportMemo support[kCodecSlots];
+    };
+
+    namespace
+    {
+        // No device serves a codec. Kept out of the valid range of slots rather
+        // than spelled as 0, which is a real slot.
+        constexpr uint32_t kNoDevice = 0xFFFFFFFFu;
+    }
+
     struct GpuContext::State
     {
+        State() { codec_device.assign(kCodecSlots, kNoDevice); }
+
         std::mutex mutex;
         bool tried = false;
         bool available = false;
         bool lost = false;
         std::string error;
         GpuAdapterInfo adapter;
-        ID3D12Device* device = nullptr;
-        ID3D12VideoDevice* video = nullptr;
-        std::vector<GUID> profiles;
-        // The report one line per enumerated profile (N-17b), built once per device:
-        // it answers "what did the driver actually offer", which is the question a
-        // new machine asks before anything can be driven.
+        // One entry per adapter that serves at least one codec (or, on a machine
+        // whose video interfaces have no decoder profile at all, the first one, so
+        // "device present, nothing decodable" stays distinguishable from "no
+        // device").
+        std::vector<DeviceSlot> devices;
+        // codec -> index into devices, or kNoDevice.
+        std::vector<uint32_t> codec_device;
+        // The report one line per enumerated profile (N-17b), built once per device
+        // set: it answers "what did the driver actually offer" per card, prefixed by
+        // the codec -> device assignment (N-17c).
         std::string profile_report;
+        // "HEVC -> 0 <name> (pinned); AV1 -> 1 <name> (preferred)".
+        std::string assignment;
         // IMAGELOADER_D3D12_PROFILE: drive this GUID instead of the catalog's pick,
         // for a driver that speaks a profile the catalog does not register. Off
-        // unless the variable parses; never a compiled-in exception.
+        // unless the variable parses; never a compiled-in exception. It is a
+        // property of the build's session, not of a card, so it stays here.
         bool forced = false;
         profile::ProfileId forced_id{};
         profile::Entry forced_entry{};
-        // Per-codec withdrawal and per-codec geometry memo, both keyed by
-        // IVP_LOAD_CODEC_* and both cleared when a new device is built.
-        CodecClaims claims;
-        SupportMemo support[kCodecSlots];
         uint64_t bytes = 0;
         uint64_t peak = 0;
         uint64_t resident = 0;
@@ -331,16 +353,24 @@ namespace imageloader
 
     namespace
     {
-        void ReleaseState(GpuContext::State* state)
+        // Every device the set holds, released; the routing goes with them.
+        void ReleaseDevices(GpuContext::State* state)
         {
-            if (state->video != nullptr)
-                state->video->Release();
-            if (state->device != nullptr)
-                state->device->Release();
-            state->video = nullptr;
-            state->device = nullptr;
-            state->profiles.clear();
+            for (DeviceSlot& slot : state->devices)
+            {
+                if (slot.video != nullptr)
+                    slot.video->Release();
+                if (slot.device != nullptr)
+                    slot.device->Release();
+                slot.video = nullptr;
+                slot.device = nullptr;
+                slot.profiles.clear();
+                slot.report.clear();
+            }
+            state->devices.clear();
+            state->codec_device.assign(kCodecSlots, kNoDevice);
             state->profile_report.clear();
+            state->assignment.clear();
             state->forced = false;
         }
 
@@ -377,36 +407,84 @@ namespace imageloader
             state->forced_id = id;
         }
 
-        bool EnumerateProfiles(GpuContext::State* state)
+        bool CheckSupport(const DeviceSlot& slot, const GUID& profile,
+            uint32_t width, uint32_t height, uint32_t& tier, std::string& error);
+        std::string BuildDeviceReport(const GpuContext::State* state,
+            const DeviceSlot& slot);
+        bool FindProfile(const GpuContext::State* state, const DeviceSlot& slot,
+            const profile::Request& request, const profile::Entry** out,
+            std::string& error);
+
+        // A per-device question, so a card that announces no profiles does not
+        // poison the answers of the card next to it (N-17c). An empty list is a
+        // capability answer, not a failure: the note is kept for the log and every
+        // codec routed to this card stays on the CPU path.
+        void EnumerateProfiles(DeviceSlot& slot)
         {
-            state->profiles.clear();
+            slot.profiles.clear();
+            slot.note.clear();
             D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILE_COUNT count{};
             count.NodeIndex = 0;
-            const HRESULT count_hr = state->video->CheckFeatureSupport(
+            const HRESULT count_hr = slot.video->CheckFeatureSupport(
                 D3D12_FEATURE_VIDEO_DECODE_PROFILE_COUNT, &count, sizeof(count));
             if (FAILED(count_hr) || count.ProfileCount == 0)
             {
-                // The interface exists but announces no decode profiles. That is a
-                // capability answer, not a device failure: keep the device and let
-                // every codec stay on the CPU path.
-                state->error = "d3d12-video: no decoder profiles (" +
-                    Hex(count_hr) + ")";
-                return true;
+                slot.note = "d3d12-video: no decoder profiles (" + Hex(count_hr) +
+                    ")";
+                return;
             }
-            state->profiles.assign(count.ProfileCount, GUID{});
+            slot.profiles.assign(count.ProfileCount, GUID{});
             D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILES list{};
             list.NodeIndex = 0;
             list.ProfileCount = count.ProfileCount;
-            list.pProfiles = state->profiles.data();
-            const HRESULT list_hr = state->video->CheckFeatureSupport(
+            list.pProfiles = slot.profiles.data();
+            const HRESULT list_hr = slot.video->CheckFeatureSupport(
                 D3D12_FEATURE_VIDEO_DECODE_PROFILES, &list, sizeof(list));
             if (FAILED(list_hr))
             {
-                state->profiles.clear();
-                state->error = "d3d12-video: profile enumeration failed " +
-                    Hex(list_hr);
+                slot.profiles.clear();
+                slot.note = "d3d12-video: profile enumeration failed " + Hex(list_hr);
             }
-            return true;
+        }
+
+        // The codecs this card answered a profile for: the only thing the routing
+        // is allowed to believe about an adapter, because a device that enumerates a
+        // GUID and refuses the block is still not a decoder for that codec (§7.2.2,
+        // the unknown-profile archive).
+        uint32_t CodecMask(const GpuContext::State* state, const DeviceSlot& slot)
+        {
+            uint32_t mask = 0;
+            const uint32_t codecs[] = {IVP_LOAD_CODEC_HEVC, IVP_LOAD_CODEC_AV1};
+            for (const uint32_t codec : codecs)
+            {
+                profile::Request shape;
+                shape.codec = codec;
+                std::string ignored;
+                if (FindProfile(state, slot, shape, nullptr, ignored))
+                    mask |= 1u << codec;
+            }
+            return mask;
+        }
+
+        // Everything the assignment can act on: identity plus the mask above.
+        std::vector<adapter_plan::Adapter> DescribeAdapters(
+            const std::vector<AdapterCandidate>& candidates,
+            const std::vector<DeviceSlot>& slots)
+        {
+            std::vector<adapter_plan::Adapter> described;
+            described.reserve(candidates.size());
+            for (size_t index = 0; index < candidates.size(); ++index)
+            {
+                adapter_plan::Adapter card;
+                card.luid.high = static_cast<uint32_t>(
+                    candidates[index].desc.AdapterLuid.HighPart);
+                card.luid.low = static_cast<uint32_t>(
+                    candidates[index].desc.AdapterLuid.LowPart);
+                card.name = NameOf(candidates[index].desc);
+                card.codecs = slots[index].codecs;
+                described.push_back(card);
+            }
+            return described;
         }
 
         bool CheckSupport(GpuContext::State* state, const GUID& profile,
@@ -415,19 +493,27 @@ namespace imageloader
 
         bool EnsureDevice(GpuContext::State* state)
         {
-            if (state->device != nullptr)
+            if (!state->devices.empty())
             {
                 // A removed device must stop answering capability questions before
                 // the next source trusts them (§7.1 device loss); the call after
-                // that rebuilds.
-                const HRESULT removed = state->device->GetDeviceRemovedReason();
-                if (SUCCEEDED(removed))
-                    return state->available;
-                ReleaseState(state);
-                state->tried = false;
-                state->available = false;
-                state->error = "d3d12-video: device removed (" + Hex(removed) + ")";
-                return false;
+                // that rebuilds. One card going away invalidates the whole
+                // assignment — the codec that ran there has no device any more —
+                // so the set is dropped and the next call re-plans.
+                for (const DeviceSlot& slot : state->devices)
+                {
+                    const HRESULT removed = slot.device->GetDeviceRemovedReason();
+                    if (SUCCEEDED(removed))
+                        continue;
+                    ReleaseDevices(state);
+                    state->tried = false;
+                    state->available = false;
+                    ++state->generation;
+                    state->error = "d3d12-video: device removed (" + Hex(removed) +
+                        ")";
+                    return false;
+                }
+                return state->available;
             }
             // A machine that already failed stays failed for the life of the
             // process: creating a D3D12 device per block would cost more than the
@@ -436,64 +522,151 @@ namespace imageloader
                 return state->available;
             state->tried = true;
 
-            // Pick the adapter instead of taking DXGI's default one: with no display
-            // attached the default is WARP, which answers E_NOINTERFACE for video
-            // decode while the real GPU next to it decodes fine (§7.2.2). Failure
-            // here is a capability answer, not an error: the CPU serves everything.
-            AdapterPick pick;
+            // Read once per device set; a forced profile is a session property, so
+            // it is in place before any card is asked what it can decode.
+            LoadProfileOverride(state);
+
+            // Every adapter that exposes a video interface becomes a candidate; the
+            // per-codec routing decides which of them are kept (N-17c). Failure here
+            // is a capability answer, not an error: the CPU serves everything.
+            std::vector<AdapterCandidate> candidates;
             std::string adapter_error;
-            if (!CreateDeviceOnBestAdapter(pick, adapter_error))
+            if (!CreateDevicesOnAdapters(candidates, adapter_error))
             {
                 state->error = adapter_error;
                 return false;
             }
-            char adapter_name[160] = {};
-            WideCharToMultiByte(CP_UTF8, 0, pick.desc.Description, -1, adapter_name,
-                sizeof(adapter_name), nullptr, nullptr);
-            state->adapter.name = adapter_name;
-            state->adapter.vendor_id = pick.desc.VendorId;
-            state->adapter.device_id = pick.desc.DeviceId;
-            state->adapter.dedicated_bytes =
-                static_cast<uint64_t>(pick.desc.DedicatedVideoMemory);
-            state->adapter.feature_level = pick.feature_level;
-            state->device = pick.device;
-            state->video = pick.video;
 
-            EnumerateProfiles(state);
-            LoadProfileOverride(state);
-            // Built once per device: the report is what a new machine can be triaged
-            // from, so it is computed while the answers are still cheap and kept for
-            // ProbeD3d12 and the optional log line.
-            state->profile_report = BuildProfileReport(state);
+            std::vector<DeviceSlot> slots(candidates.size());
+            for (size_t index = 0; index < candidates.size(); ++index)
+            {
+                DeviceSlot& slot = slots[index];
+                slot.device = candidates[index].device;
+                slot.video = candidates[index].video;
+                slot.desc = candidates[index].desc;
+                slot.feature_level = candidates[index].feature_level;
+                EnumerateProfiles(slot);
+                slot.codecs = CodecMask(state, slot);
+                slot.report = BuildDeviceReport(state, slot);
+            }
+
+            // IMAGELOADER_D3D12_ADAPTER_HEVC / _AV1 pin a codec to a card;
+            // IMAGELOADER_D3D12_ADAPTER stays the pin for codecs without their own,
+            // which is the single-card behaviour unchanged (adapter_plan_test).
+            std::vector<adapter_plan::Want> wants;
+            wants.push_back({IVP_LOAD_CODEC_HEVC,
+                EnvString("IMAGELOADER_D3D12_ADAPTER_HEVC")});
+            wants.push_back({IVP_LOAD_CODEC_AV1,
+                EnvString("IMAGELOADER_D3D12_ADAPTER_AV1")});
+            const std::vector<adapter_plan::Adapter> described =
+                DescribeAdapters(candidates, slots);
+            const std::vector<adapter_plan::Choice> choices = adapter_plan::Assign(
+                described, wants, EnvString("IMAGELOADER_D3D12_ADAPTER"));
+            state->assignment = adapter_plan::Describe(choices, described);
+
+            // Which candidates are kept: those that serve at least one codec. The
+            // rest are released, so a machine with four adapters does not pay for
+            // three devices nothing runs on.
+            std::vector<bool> keep(candidates.size(), false);
+            bool any_assigned = false;
+            for (const adapter_plan::Choice& choice : choices)
+            {
+                if (choice.adapter < 0)
+                    continue;
+                keep[static_cast<size_t>(choice.adapter)] = true;
+                any_assigned = true;
+            }
+            if (!any_assigned)
+            {
+                // A video interface with no decoder profile at all is still a device
+                // present: keep the first one so INFO and the probe can tell "a
+                // device exists, it just decodes nothing" from "no device".
+                keep[0] = true;
+            }
+
+            std::vector<uint32_t> kept_slot(candidates.size(), kNoDevice);
+            state->devices.clear();
+            state->codec_device.assign(kCodecSlots, kNoDevice);
+            for (size_t index = 0; index < candidates.size(); ++index)
+            {
+                if (!keep[index])
+                {
+                    candidates[index].video->Release();
+                    candidates[index].device->Release();
+                    continue;
+                }
+                kept_slot[index] = static_cast<uint32_t>(state->devices.size());
+                state->devices.push_back(std::move(slots[index]));
+            }
+            for (const adapter_plan::Choice& choice : choices)
+            {
+                if (choice.adapter < 0 || choice.codec >= kCodecSlots)
+                    continue;
+                state->codec_device[choice.codec] =
+                    kept_slot[static_cast<size_t>(choice.adapter)];
+            }
+
+            // The device that serves the most codecs speaks for the context in INFO
+            // and the probe; ties go to the first, which is also DXGI's ranking.
+            size_t primary = 0;
+            size_t best = 0;
+            for (size_t index = 0; index < state->devices.size(); ++index)
+            {
+                size_t served = 0;
+                for (uint32_t codec = 0; codec < kCodecSlots; ++codec)
+                {
+                    if (state->codec_device[codec] == index)
+                        ++served;
+                }
+                if (served > best)
+                {
+                    best = served;
+                    primary = index;
+                }
+            }
+            const DeviceSlot& primary_slot = state->devices[primary];
+            state->adapter.name = NameOf(primary_slot.desc);
+            state->adapter.vendor_id = primary_slot.desc.VendorId;
+            state->adapter.device_id = primary_slot.desc.DeviceId;
+            state->adapter.dedicated_bytes =
+                static_cast<uint64_t>(primary_slot.desc.DedicatedVideoMemory);
+            state->adapter.feature_level = primary_slot.feature_level;
+
+            // Built once per device set: the report is what a new machine can be
+            // triaged from, so it is computed while the answers are still cheap and
+            // kept for ProbeD3d12 and the optional log line.
+            state->profile_report = "d3d12-video: " +
+                std::to_string(state->devices.size()) + " device(s): " +
+                state->assignment + "\n";
+            for (const DeviceSlot& slot : state->devices)
+                state->profile_report += slot.report;
             if (FlagEnabled("IMAGELOADER_D3D12_PROFILE_REPORT"))
                 std::fprintf(stderr, "%s", state->profile_report.c_str());
 
-            // A new device is a new set of answers: clear the per-codec withdrawal
-            // and the geometry memo, so a codec that failed on the previous device
-            // gets a fair attempt on this one.
-            state->claims.Reset();
-            for (uint32_t slot = 0; slot < kCodecSlots; ++slot)
-            {
-                state->support[slot] = SupportMemo{};
-            }
+            // A card that announced no decoder profile at all leaves its note as the
+            // context's error, so the log says why nothing here decodes.
+            if (state->error.empty() && !state->devices[primary].note.empty())
+                state->error = state->devices[primary].note;
 
-            // A new device invalidates every pooled object the previous one handed
-            // out, so the generation moves with it (§9: a lost device must never
-            // be reused through a stale surface).
+            // A new device set invalidates every pooled object the previous one
+            // handed out, so the generation moves with it (§9: a lost device must
+            // never be reused through a stale surface). The pool also keys each
+            // object on its device slot, so a rebuild that keeps the same codec on
+            // the same slot still cannot hand out a dead card's surface (N-17c).
             ++state->generation;
             state->available = true;
             return true;
         }
 
-        bool CheckSupport(GpuContext::State* state, const GUID& profile,
-            uint32_t width, uint32_t height, uint32_t& tier, std::string& error);
-
-        // The catalog row this driver can serve for `request`, or false with the
-        // catalog's own reason. The intersection happens here and only here: the
-        // catalog never learns about a machine, and this device code never learns
-        // which GUID means which codec (§7.2.2).
-        bool FindProfile(GpuContext::State* state, const profile::Request& request,
-            const profile::Entry** out, std::string& error)
+        // The catalog row the device behind `slot` can serve for `request`, or
+        // false with the catalog's own reason. The intersection happens here and
+        // only here: the catalog never learns about a machine, and this device code
+        // never learns which GUID means which codec (§7.2.2). Which device asks is
+        // now part of the question (N-17c): two cards enumerate different lists and
+        // answer differently for the same stream shape.
+        bool FindProfile(const GpuContext::State* state, const DeviceSlot& slot,
+            const profile::Request& request, const profile::Entry** out,
+            std::string& error)
         {
             // IMAGELOADER_D3D12_PROFILE wins over the catalog, for a driver whose
             // profile has no row. It still has to be a profile the driver itself
@@ -502,7 +675,7 @@ namespace imageloader
             if (state->forced)
             {
                 bool enumerated = false;
-                for (const GUID& id : state->profiles)
+                for (const GUID& id : slot.profiles)
                 {
                     if (profile::Equal(ToProfileId(id), state->forced_id))
                     {
@@ -527,19 +700,22 @@ namespace imageloader
                 // A profile the catalog does not register: report it under the codec
                 // that asked, so the submission below is exactly the diagnostic —
                 // the driver either accepts this bitstream under that GUID or it
-                // does not.
-                state->forced_entry.codec = request.codec;
-                state->forced_entry.bit_depth = request.bit_depth;
-                state->forced_entry.chroma = request.chroma;
-                state->forced_entry.id = state->forced_id;
-                state->forced_entry.name = "forced-profile";
+                // does not. The entry is per-context because it is one diagnostic
+                // answer, not a capability of any one card.
+                GpuContext::State* mutable_state =
+                    const_cast<GpuContext::State*>(state);
+                mutable_state->forced_entry.codec = request.codec;
+                mutable_state->forced_entry.bit_depth = request.bit_depth;
+                mutable_state->forced_entry.chroma = request.chroma;
+                mutable_state->forced_entry.id = state->forced_id;
+                mutable_state->forced_entry.name = "forced-profile";
                 if (out != nullptr)
-                    *out = &state->forced_entry;
+                    *out = &mutable_state->forced_entry;
                 return true;
             }
             std::vector<profile::ProfileId> available;
-            available.reserve(state->profiles.size());
-            for (const GUID& id : state->profiles)
+            available.reserve(slot.profiles.size());
+            for (const GUID& id : slot.profiles)
                 available.push_back(ToProfileId(id));
             const profile::Entry* entry = profile::Resolve(request, available, error);
             if (entry == nullptr)
@@ -549,8 +725,9 @@ namespace imageloader
             return true;
         }
 
-        bool QuerySupport(GpuContext::State* state, uint32_t codec, uint32_t width,
-            uint32_t height, uint32_t& tier, std::string& error)
+        bool QuerySupport(const GpuContext::State* state, DeviceSlot& slot,
+            uint32_t codec, uint32_t width, uint32_t height, uint32_t& tier,
+            std::string& error)
         {
             tier = 0;
             if (width == 0 || height == 0)
@@ -563,9 +740,9 @@ namespace imageloader
             // again. A driver refusal is remembered too — asking again cannot make
             // a 4K block fit, it only makes every tile pay a round trip. The
             // profile the answer belongs to cannot change under a live device (the
-            // array is cleared on rebuild and on MarkLost), so the memo does not
-            // have to carry it.
-            SupportMemo* memo = codec < kCodecSlots ? &state->support[codec] : nullptr;
+            // memo lives in the slot, which a rebuild replaces), so it does not
+            // have to carry the profile.
+            SupportMemo* memo = codec < kCodecSlots ? &slot.support[codec] : nullptr;
             if (memo != nullptr && memo->queried && memo->width == width &&
                 memo->height == height)
             {
@@ -584,12 +761,12 @@ namespace imageloader
             shape.codec = codec;
             const profile::Entry* entry = nullptr;
             std::string reason;
-            if (!FindProfile(state, shape, &entry, reason))
+            if (!FindProfile(state, slot, shape, &entry, reason))
             {
                 error = "d3d12-video: " + reason;
                 return false;
             }
-            const bool supported = CheckSupport(state, ToGuid(entry->id), width,
+            const bool supported = CheckSupport(slot, ToGuid(entry->id), width,
                 height, tier, error);
             if (memo != nullptr)
             {
@@ -603,10 +780,11 @@ namespace imageloader
         }
 
         // The driver's own answer for one profile at one geometry, with NV12 out
-        // (the only format this backend reads back). Two callers: the per-block gate
-        // above, and the profile report below, which asks every enumerated profile
-        // the same question without knowing which codec it belongs to.
-        bool CheckSupport(GpuContext::State* state, const GUID& profile,
+        // (the only format this backend reads back), asked on one card. Two
+        // callers: the per-block gate above, and the profile report below, which
+        // asks every enumerated profile the same question without knowing which
+        // codec it belongs to.
+        bool CheckSupport(const DeviceSlot& slot, const GUID& profile,
             uint32_t width, uint32_t height, uint32_t& tier, std::string& error)
         {
             tier = 0;
@@ -625,7 +803,7 @@ namespace imageloader
             support.FrameRate.Numerator = 30;
             support.FrameRate.Denominator = 1;
             support.BitRate = 0;
-            const HRESULT hr = state->video->CheckFeatureSupport(
+            const HRESULT hr = slot.video->CheckFeatureSupport(
                 D3D12_FEATURE_VIDEO_DECODE_SUPPORT, &support, sizeof(support));
             if (FAILED(hr))
             {
@@ -644,23 +822,26 @@ namespace imageloader
             return true;
         }
 
-        // One line per enumerated profile: what the driver offers, which of those
-        // rows this build knows, and what the driver itself answers for NV12 at
+        // One line per enumerated profile: what this card offers, which of those
+        // rows this build knows, and what the card itself answers for NV12 at
         // 1080p and 4K. A profile nobody registered is printed by GUID and asked
         // anyway, so a new machine can be triaged from a log instead of from code
-        // (§7.2.2).
-        std::string BuildProfileReport(GpuContext::State* state)
+        // (§7.2.2). With more than one device (N-17c) each block names its card, so
+        // "the iGPU has HEVC, the dGPU does not" is readable instead of averaged.
+        std::string BuildDeviceReport(const GpuContext::State* state,
+            const DeviceSlot& slot)
         {
             std::string report = "d3d12-video: " +
-                std::to_string(state->profiles.size()) + " decoder profile(s) on " +
-                (state->adapter.name.empty() ? "an unnamed adapter"
-                                             : state->adapter.name);
+                std::to_string(slot.profiles.size()) + " decoder profile(s) on " +
+                AdapterLabel(slot.desc);
             if (state->forced)
                 report += ", forced " + profile::Format(state->forced_id);
             report += "\n";
-            for (size_t index = 0; index < state->profiles.size(); ++index)
+            if (!slot.note.empty())
+                report += "  " + slot.note + "\n";
+            for (size_t index = 0; index < slot.profiles.size(); ++index)
             {
-                const profile::ProfileId id = ToProfileId(state->profiles[index]);
+                const profile::ProfileId id = ToProfileId(slot.profiles[index]);
                 const profile::Entry* known = profile::Identify(id);
                 report += "  [" + std::to_string(index) + "] " + profile::Format(id);
                 if (known != nullptr)
@@ -679,7 +860,7 @@ namespace imageloader
                     const uint32_t width = height == 1080u ? 1920u : 3840u;
                     uint32_t tier = 0;
                     std::string ignored;
-                    if (CheckSupport(state, state->profiles[index], width, height,
+                    if (CheckSupport(slot, slot.profiles[index], width, height,
                             tier, ignored))
                         report += ", " + std::to_string(width) + "x" +
                             std::to_string(height) + " tier " + std::to_string(tier);
@@ -690,6 +871,19 @@ namespace imageloader
                 report += "\n";
             }
             return report;
+        }
+
+        // The device a codec runs on, or nullptr when nothing serves it. Every
+        // codec-shaped question goes through here, so "this codec has no card" is
+        // one answer instead of a per-method special case (N-17c).
+        DeviceSlot* DeviceFor(GpuContext::State* state, uint32_t codec)
+        {
+            if (codec >= state->codec_device.size())
+                return nullptr;
+            const uint32_t index = state->codec_device[codec];
+            if (index == kNoDevice || index >= state->devices.size())
+                return nullptr;
+            return &state->devices[index];
         }
     } // namespace
 
@@ -703,7 +897,7 @@ namespace imageloader
 
     GpuContext::~GpuContext()
     {
-        ReleaseState(state_);
+        ReleaseDevices(state_);
         delete state_;
     }
 
@@ -721,6 +915,22 @@ namespace imageloader
         return state_->adapter;
     }
 
+    uint32_t GpuContext::DeviceCount()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+            return 0;
+        return static_cast<uint32_t>(state_->devices.size());
+    }
+
+    std::string GpuContext::Assignment()
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->lost || !EnsureDevice(state_))
+            return std::string();
+        return state_->assignment;
+    }
+
     std::string GpuContext::LastError()
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
@@ -734,13 +944,16 @@ namespace imageloader
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
             return false;
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+            return false;
         // The claim question is asked for the shape this build can submit; a
         // bitstream that needs more is rejected by the backend before it gets
         // here (§7.2.2, the NV12 gate).
         profile::Request shape;
         shape.codec = codec;
         std::string ignored;
-        return FindProfile(state_, shape, nullptr, ignored);
+        return FindProfile(state_, *slot, shape, nullptr, ignored);
     }
 
     bool GpuContext::AcceptsBlock(uint32_t codec, uint32_t width, uint32_t height)
@@ -760,16 +973,33 @@ namespace imageloader
             tier = 0;
             return false;
         }
-        return QuerySupport(state_, codec, width, height, tier, error);
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+        {
+            // Not a device failure: no card was assigned this codec (a pin that
+            // names nothing, or a card without that decoder), so the answer is the
+            // CPU path plus the reason.
+            error = "d3d12-video: no device serves codec " +
+                std::to_string(codec) + " (" +
+                (state_->assignment.empty() ? "no assignment" : state_->assignment) +
+                ")";
+            tier = 0;
+            return false;
+        }
+        return QuerySupport(state_, *slot, codec, width, height, tier, error);
     }
 
-    bool GpuContext::BindDevices(GpuDeviceHandles& out)
+    bool GpuContext::BindDevices(uint32_t codec, GpuDeviceHandles& out)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
             return false;
-        out.device = state_->device;
-        out.video = state_->video;
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+            return false;
+        out.device = slot->device;
+        out.video = slot->video;
+        out.slot = state_->codec_device[codec];
         return out.device != nullptr && out.video != nullptr;
     }
 
@@ -778,11 +1008,14 @@ namespace imageloader
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
             return false;
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+            return false;
         profile::Request shape;
         shape.codec = codec;
         const profile::Entry* entry = nullptr;
         std::string ignored;
-        if (!FindProfile(state_, shape, &entry, ignored))
+        if (!FindProfile(state_, *slot, shape, &entry, ignored))
             return false;
         profile = ToGuid(entry->id);
         return true;
@@ -799,9 +1032,18 @@ namespace imageloader
                 : state_->error;
             return false;
         }
+        DeviceSlot* slot = DeviceFor(state_, request.codec);
+        if (slot == nullptr)
+        {
+            error = "d3d12-video: no device serves codec " +
+                std::to_string(request.codec) + " (" +
+                (state_->assignment.empty() ? "no assignment" : state_->assignment) +
+                ")";
+            return false;
+        }
         const profile::Entry* entry = nullptr;
         std::string reason;
-        if (!FindProfile(state_, request, &entry, reason))
+        if (!FindProfile(state_, *slot, request, &entry, reason))
         {
             error = "d3d12-video: " + reason;
             return false;
@@ -815,8 +1057,6 @@ namespace imageloader
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->lost || !EnsureDevice(state_))
             return std::string();
-        if (state_->profile_report.empty())
-            state_->profile_report = BuildProfileReport(state_);
         return state_->profile_report;
     }
 
@@ -930,14 +1170,10 @@ namespace imageloader
         state_->tried = false;
         // Anything the pool still holds came from a device that is gone.
         ++state_->generation;
-        // Withdrawal and memo described the dead device, not the next one.
-        state_->claims.Reset();
-        for (uint32_t slot = 0; slot < kCodecSlots; ++slot)
-        {
-            state_->support[slot] = SupportMemo{};
-        }
+        // Withdrawal and memo lived in the dead device slots and go with them, so
+        // a codec that failed here gets a fair attempt on the next set.
         state_->error = "d3d12-video: device lost";
-        ReleaseState(state_);
+        ReleaseDevices(state_);
     }
 
     void GpuContext::NoteWarning(const std::string& warning)
@@ -962,7 +1198,13 @@ namespace imageloader
     void GpuContext::NoteDecodeFailure(uint32_t codec, const std::string& reason)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (!state_->claims.NoteFailure(codec))
+        // The streak belongs to the card the codec runs on: two cards can differ in
+        // whether they serve the same codec, so one card's failures must not
+        // withdraw the other's claim (N-17c).
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+            return;
+        if (!slot->claims.NoteFailure(codec))
             return;
         // Withdrawing the claim is the fallback itself, not a decode failure: the
         // block was already served by the software decoder. Recorded through the
@@ -970,7 +1212,7 @@ namespace imageloader
         // the machine stopped using its GPU stays visible.
         state_->warning = "d3d12-video: codec " + std::to_string(codec) +
             " falls back to software after " +
-            std::to_string(state_->claims.Failures(codec)) +
+            std::to_string(slot->claims.Failures(codec)) +
             " failed decodes (" + reason + ")";
         ++state_->warnings;
     }
@@ -978,13 +1220,19 @@ namespace imageloader
     void GpuContext::NoteDecodeSuccess(uint32_t codec)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        state_->claims.NoteSuccess(codec);
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+            return;
+        slot->claims.NoteSuccess(codec);
     }
 
     bool GpuContext::Disabled(uint32_t codec)
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        return state_->claims.Disabled(codec);
+        DeviceSlot* slot = DeviceFor(state_, codec);
+        if (slot == nullptr)
+            return false;
+        return slot->claims.Disabled(codec);
     }
 
     void GpuContext::NoteDecode()

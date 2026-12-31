@@ -711,6 +711,18 @@ if(IMAGELOADER_BUILD_TESTS)
         imageloader_core ImagePluginSdk)
     add_test(NAME imageloader_pool_ledger_test
         COMMAND imageloader_pool_ledger_test)
+
+    # Which GPU serves which codec (design §7.2.2, N-17c): the assignment is
+    # arithmetic over LUID/name pins and a per-adapter codec bitmask, so
+    # src/decode/adapter_plan.* has no dxgi.h in it and runs here too.
+    add_executable(imageloader_adapter_plan_test tests/adapter_plan_test.cpp)
+    target_include_directories(imageloader_adapter_plan_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(imageloader_adapter_plan_test PRIVATE
+        imageloader_core ImagePluginSdk)
+    add_test(NAME imageloader_adapter_plan_test
+        COMMAND imageloader_adapter_plan_test)
 endif()
 
 # --- Viewport benchmark -----------------------------------------------------
