@@ -33,7 +33,9 @@ namespace pool
         Decoder,
         // An NV12 output surface, keyed on geometry.
         Surface,
-        // A staging buffer, keyed on heap type and "at least this many bytes".
+        // A staging buffer, keyed on heap type and "at least this many bytes, and
+        // at most kStagingWasteFactor times that". The second half is what keeps a
+        // 4K read-back from being pinned by every 1080p request.
         Buffer,
         // An allocator/list pair, taken in release order: any idle pair serves any
         // request, because a video decode list carries no size.
@@ -71,21 +73,40 @@ namespace pool
     {
     public:
         static constexpr uint64_t kDefaultBudgetBytes = 64ull * 1024ull * 1024ull;
+        static constexpr uint64_t kDefaultStagingBudgetBytes =
+            64ull * 1024ull * 1024ull;
+        // How much larger than the request a reused transfer buffer may be. A 4K
+        // read-back is 33 MB and a 1080p one 8.3 MB, so "any buffer at least this
+        // big" let the small request pin the large buffer and the next 4K block
+        // rebuild it; capping the waste means the two sizes live side by side.
+        static constexpr uint64_t kStagingWasteFactor = 2;
 
-        // IMAGELOADER_D3D12_POOL_MB in bytes. Absent, empty or unparsable text
-        // keeps the default; 0 disables pooling, which keeps the pre-pool
-        // behaviour reachable for A/B measurement.
+        // IMAGELOADER_D3D12_POOL_MB (device book) and IMAGELOADER_D3D12_STAGING_MB
+        // (staging book) in bytes. Absent, empty or unparsable text keeps the
+        // fallback, so a typo never silently turns pooling off; 0 on the device
+        // book disables pooling entirely (the pre-pool path, for A/B), 0 on the
+        // staging book means transfer buffers are never kept.
         static uint64_t BudgetFromEnv(const char* text,
             uint64_t fallback = kDefaultBudgetBytes);
 
-        explicit Ledger(uint64_t budget_bytes);
+        // Two books (P1-4b). The objects a decode keeps resident have different
+        // lifetimes and different reasons to be bounded: decoder pairs, surfaces
+        // and command pairs are the decode's working set, while read-back and
+        // upload buffers are the transfer path. Sharing one cap made them
+        // compete — a 4K read-back (33 MB) alone ate half of the 64 MiB device
+        // budget and the working set sat at 60/64 (design §7.2.4).
+        explicit Ledger(uint64_t device_bytes,
+            uint64_t staging_bytes = kDefaultStagingBudgetBytes);
 
         Ledger(const Ledger&) = delete;
         Ledger& operator=(const Ledger&) = delete;
 
         uint64_t Budget() const { return budget_; }
+        uint64_t StagingBudget() const { return staging_budget_; }
 
         // True when nothing may be kept: every object goes back to the device.
+        // The device book is the switch, so `IMAGELOADER_D3D12_POOL_MB=0` still
+        // means "pooling off" rather than "half of it off".
         bool Off() const { return budget_ == 0; }
 
         // A device change invalidates every pooled object; so does turning pooling
@@ -97,13 +118,17 @@ namespace pool
         // pool reports to GpuContext.
         uint64_t Take(const Key& want, Slot* taken = nullptr);
 
-        // Adds an idle object and evicts until the budget holds again. Returns true
-        // when the slot was kept; false means pooling is off and the object is in
-        // `drop` instead.
+        // Adds an idle object and evicts until each book's budget holds again.
+        // Returns true when the slot was kept; false means it is in `drop` instead
+        // (pooling off, or the staging book is capped at 0 so a buffer is never
+        // worth keeping). Callers may ignore the result and just empty `drop`.
         bool Put(const Key& key, uint64_t bytes, uint64_t id, std::vector<Slot>& drop);
 
-        // Bytes the idle set occupies, which is the number the budget bounds.
+        // Bytes the idle set occupies, per book and in total, which is what each
+        // budget bounds.
         uint64_t IdleBytes() const;
+        uint64_t IdleDeviceBytes() const;
+        uint64_t IdleStagingBytes() const;
         size_t IdleSlots() const { return slots_.size(); }
         uint64_t Hits() const { return hits_; }
         uint64_t Misses() const { return misses_; }
@@ -113,15 +138,25 @@ namespace pool
 
     private:
         static bool Matches(const Slot& slot, const Key& want);
-        // Evicts oldest-first until the idle total fits: decoders, then buffers,
-        // then surfaces, then command pairs. Only the ledger's own containers are
+        // True when the slot belongs to the staging book (transfer buffers) rather
+        // than the device book (decode working set).
+        static bool IsStaging(const Slot& slot)
+        {
+            return slot.key.kind == Kind::Buffer;
+        }
+        // Evicts oldest-first until each book fits: the staging book drops its
+        // buffers in release order, the device book drops decoder pairs, then
+        // surfaces, then command pairs. Only the ledger's own containers are
         // counted — the global resident total also carries resources the pool
         // cannot evict (the GPU convert target), and comparing against that once
         // evicted a 4K working set every block (design §7.2.6).
         void Trim(std::vector<Slot>& drop);
+        void TrimStaging(std::vector<Slot>& drop);
+        void TrimDevice(std::vector<Slot>& drop);
 
         std::vector<Slot> slots_;
         uint64_t budget_ = 0;
+        uint64_t staging_budget_ = 0;
         uint64_t generation_ = 0;
         uint64_t hits_ = 0;
         uint64_t misses_ = 0;

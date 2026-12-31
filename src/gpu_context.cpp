@@ -346,6 +346,8 @@ namespace imageloader
         uint64_t generation = 1;
         uint64_t pool_hits = 0;
         uint64_t pool_misses = 0;
+        uint64_t pool_device_budget = 0;
+        uint64_t pool_staging_budget = 0;
         std::string warning;
         uint32_t warnings = 0;
         uint64_t decodes = 0;
@@ -1140,6 +1142,20 @@ namespace imageloader
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         return state_->pool_misses;
+    }
+
+    void GpuContext::NotePoolBudget(uint64_t device_bytes, uint64_t staging_bytes)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->pool_device_budget = device_bytes;
+        state_->pool_staging_budget = staging_bytes;
+    }
+
+    void GpuContext::PoolBudget(uint64_t& device_bytes, uint64_t& staging_bytes)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        device_bytes = state_->pool_device_budget;
+        staging_bytes = state_->pool_staging_budget;
     }
 
     uint64_t GpuContext::Bytes()

@@ -4408,6 +4408,21 @@ int main()
     // time without creating anything, while the in-flight accounting keeps
     // returning to zero and the resident half stays inside its budget.
 #ifdef IMAGELOADER_HAS_D3D12
+    // P1-4b: the pool's two books are resolved when the backend is built, so this
+    // reports on any machine with a D3D12 device — no decode required. A machine
+    // that does decode prints the same numbers next to its hit/miss counts.
+    {
+        imageloader::CreateD3d12Backend();
+        uint64_t device_budget = 0;
+        uint64_t staging_budget = 0;
+        imageloader::GpuContext::Instance().PoolBudget(device_budget, staging_budget);
+        std::printf("d3d12 pool budgets: device %llu B (IMAGELOADER_D3D12_POOL_MB), "
+                    "staging %llu B (IMAGELOADER_D3D12_STAGING_MB)\n",
+            static_cast<unsigned long long>(device_budget),
+            static_cast<unsigned long long>(staging_budget));
+        Check(device_budget > 0 && staging_budget > 0,
+            "the D3D12 backend resolves and reports both resident budgets");
+    }
     if (imageloader::CreateD3d12Backend()->SupportsPixels(IVP_LOAD_CODEC_HEVC))
     {
         imageloader::GpuContext& gpu = imageloader::GpuContext::Instance();
@@ -4446,12 +4461,18 @@ int main()
             }
             const uint64_t hits = gpu.PoolHits() - hits_before;
             const uint64_t misses = gpu.PoolMisses() - misses_before;
+            uint64_t device_budget = 0;
+            uint64_t staging_budget = 0;
+            gpu.PoolBudget(device_budget, staging_budget);
             std::printf("d3d12 pool: hits +%llu, misses +%llu, resident %llu B "
-                        "(budget set by IMAGELOADER_D3D12_POOL_MB, default 64 MiB), "
+                        "(device budget %llu B by IMAGELOADER_D3D12_POOL_MB, "
+                        "staging budget %llu B by IMAGELOADER_D3D12_STAGING_MB), "
                         "live %llu B\n",
                 static_cast<unsigned long long>(hits),
                 static_cast<unsigned long long>(misses),
                 static_cast<unsigned long long>(gpu.ResidentBytes()),
+                static_cast<unsigned long long>(device_budget),
+                static_cast<unsigned long long>(staging_budget),
                 static_cast<unsigned long long>(gpu.Bytes()));
             if (served)
             {
@@ -4468,6 +4489,10 @@ int main()
                     "a served tile leaves its objects resident");
                 Check(gpu.ResidentBytes() <= gpu.PeakResidentBytes(),
                     "the resident peak covers what is resident");
+                // P1-4b: the pool is bounded by two independent books; both exist
+                // even on a machine that never gets a pooled hit.
+                Check(device_budget > 0 && staging_budget > 0,
+                    "the pool reports both its device and staging budgets");
             }
 
             // A transient tile may borrow the mapped read-back instead of copying

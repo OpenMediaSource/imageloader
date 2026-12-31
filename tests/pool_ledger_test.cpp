@@ -89,6 +89,17 @@ namespace
             "unparsable text keeps the default rather than disabling the pool");
         Check(Ledger::BudgetFromEnv("16MB") == Ledger::kDefaultBudgetBytes,
             "a suffix keeps the default instead of half-parsing the number");
+
+        // The staging book rides on the same parser with its own fallback, so a
+        // typo in IMAGELOADER_D3D12_STAGING_MB cannot silently stop keeping
+        // read-back buffers either.
+        Check(Ledger::kDefaultStagingBudgetBytes == 64 * kMiB,
+            "the staging book defaults to 64 MiB, one 4K read-back plus a 1080p one");
+        Check(Ledger::BudgetFromEnv(nullptr, Ledger::kDefaultStagingBudgetBytes) ==
+                64 * kMiB,
+            "an absent staging value keeps its own default");
+        Check(Ledger::BudgetFromEnv("0", Ledger::kDefaultStagingBudgetBytes) == 0,
+            "zero is a meaningful staging value (never keep a buffer)");
     }
 
     void CheckEmptyAndSurfaceReuse()
@@ -179,45 +190,65 @@ namespace
 
     void CheckEvictionOrder()
     {
-        // 10 MiB of budget, four 4 MiB objects: each Put has to evict exactly one.
-        imageloader::pool::Ledger ledger(10 * kMiB);
+        // 10 MiB device book, 64 MiB staging book. The device book trims decoder
+        // pairs first, then surfaces, then command pairs; transfer buffers are not
+        // in it at all (they live in the staging book, asserted separately).
+        imageloader::pool::Ledger ledger(10 * kMiB, 64 * kMiB);
         std::vector<imageloader::pool::Slot> drop;
 
         ledger.Put(DecoderKey(1920, 1080, 1), 4 * kMiB, 1, drop);
-        ledger.Put(BufferKey(4 * kMiB, 1), 4 * kMiB, 2, drop);
-        Check(drop.empty() && ledger.IdleBytes() == 8 * kMiB,
+        ledger.Put(SurfaceKey(1920, 1080), 4 * kMiB, 2, drop);
+        Check(drop.empty() && ledger.IdleDeviceBytes() == 8 * kMiB,
             "eight of ten megabytes fit without eviction");
+        Check(ledger.IdleStagingBytes() == 0,
+            "the device book does not see the staging book");
 
-        ledger.Put(SurfaceKey(1920, 1080), 4 * kMiB, 3, drop);
-        Check(drop.size() == 1 && drop[0].id == 1,
-            "over budget, the decoder pair goes first");
-        Check(ledger.IdleBytes() == 8 * kMiB, "the eviction brings the idle set back");
+        // 4 MiB of read-back: kept, and it costs the device book nothing — the
+        // split is exactly what stops a read-back from evicting the surface it
+        // belongs to (design §7.2.4).
+        ledger.Put(BufferKey(4 * kMiB, 1), 4 * kMiB, 3, drop);
+        Check(drop.empty() && ledger.IdleDeviceBytes() == 8 * kMiB &&
+                ledger.IdleStagingBytes() == 4 * kMiB,
+            "a transfer buffer neither counts towards nor is trimmed by the device book");
 
         drop.clear();
         ledger.Put(CommandKey(), 4 * kMiB, 4, drop);
-        Check(drop.size() == 1 && drop[0].id == 2,
-            "with no decoder left, the buffer goes next");
-        Check(ledger.IdleBytes() == 8 * kMiB, "the idle set fits again");
+        Check(drop.size() == 1 && drop[0].id == 1,
+            "over the device budget, the decoder pair goes first");
+        Check(ledger.IdleDeviceBytes() == 8 * kMiB && ledger.IdleStagingBytes() == 4 * kMiB,
+            "the eviction brings the device book back and leaves staging alone");
 
-        // The decoder is the preference, not a requirement: an older surface and an
-        // older buffer survive while a newer decoder pair is thrown out, and the
-        // trim keeps going until the idle set really fits.
-        imageloader::pool::Ledger prefer_decoder(10 * kMiB);
+        // No decoder left to give: the oldest surface goes.
+        drop.clear();
+        ledger.Put(SurfaceKey(3840, 2160), 6 * kMiB, 5, drop);
+        Check(drop.size() == 1 && drop[0].id == 2,
+            "with no decoder left, the oldest surface goes next");
+        Check(ledger.IdleDeviceBytes() == 10 * kMiB,
+            "the device book fits again");
+
+        // The preference is not a requirement: the oldest decoder goes even when a
+        // surface and a buffer sit before it, and staging still keeps its bytes.
+        imageloader::pool::Ledger prefer_decoder(10 * kMiB, 64 * kMiB);
         std::vector<imageloader::pool::Slot> second;
         prefer_decoder.Put(SurfaceKey(1920, 1080), 5 * kMiB, 1, second);
         prefer_decoder.Put(DecoderKey(128, 72, 9), 4 * kMiB, 2, second);
-        Check(second.empty() && prefer_decoder.IdleBytes() == 9 * kMiB,
+        Check(second.empty() && prefer_decoder.IdleDeviceBytes() == 9 * kMiB,
             "nine of ten megabytes fit without eviction");
         prefer_decoder.Put(BufferKey(kMiB, 1), 3 * kMiB, 3, second);
+        Check(second.empty() && prefer_decoder.IdleDeviceBytes() == 9 * kMiB,
+            "a staging buffer does not push the device book over budget");
+        prefer_decoder.Put(DecoderKey(256, 144, 9), 3 * kMiB, 4, second);
         Check(second.size() == 1 && second[0].id == 2,
-            "a newer decoder pair is evicted before an older surface or buffer");
-        Check(prefer_decoder.IdleBytes() == 8 * kMiB,
-            "the idle set fits after evicting the decoder pair");
+            "a decoder pair is evicted before an older surface");
+        Check(prefer_decoder.IdleDeviceBytes() == 8 * kMiB,
+            "the device book fits after evicting the decoder pair");
+        Check(prefer_decoder.IdleStagingBytes() == 3 * kMiB,
+            "the staging buffer survives the device book's trim");
         Check(prefer_decoder.Dropped() == 1, "the drop is counted on this ledger");
 
         // Trimming does not stop at one slot: dropping the newest decoder alone can
         // still leave the idle set over budget, so the next oldest goes too.
-        imageloader::pool::Ledger tight(8 * kMiB);
+        imageloader::pool::Ledger tight(8 * kMiB, 64 * kMiB);
         std::vector<imageloader::pool::Slot> third;
         tight.Put(DecoderKey(1920, 1080, 1), 1 * kMiB, 1, third);
         tight.Put(SurfaceKey(3840, 2160), 7 * kMiB, 2, third);
@@ -225,8 +256,85 @@ namespace
         tight.Put(DecoderKey(256, 144, 1), 3 * kMiB, 3, third);
         Check(third.size() == 2 && third[0].id == 1 && third[1].id == 3,
             "one pass drops both decoder pairs until the idle set fits");
-        Check(tight.IdleBytes() == 7 * kMiB,
+        Check(tight.IdleDeviceBytes() == 7 * kMiB,
             "what remains is the surface that fits");
+    }
+
+    // P1-4b: the two books are bounded independently. This is the 4K shape that
+    // motivated the split — under one 64 MiB cap the read-back (33 MB) plus the
+    // surface (33 MB) already exceeded it, so every block evicted the objects the
+    // next block needed (design §7.2.4, measured `pool+record` 2.9~3.9 ms → 0.04).
+    void CheckStagingBookIsSeparate()
+    {
+        imageloader::pool::Ledger ledger(48 * kMiB, 48 * kMiB);
+        std::vector<imageloader::pool::Slot> drop;
+        constexpr uint32_t kReadback = 1;
+
+        ledger.Put(DecoderKey(3840, 2160, 0x1111), 13 * kMiB, 1, drop);
+        ledger.Put(SurfaceKey(3840, 2160), 33 * kMiB, 2, drop);
+        ledger.Put(BufferKey(33 * kMiB, kReadback), 33 * kMiB, 3, drop);
+        Check(drop.empty(),
+            "a 4K working set plus its read-back fits when read-back has its own book");
+        Check(ledger.IdleDeviceBytes() == 46 * kMiB && ledger.IdleStagingBytes() == 33 * kMiB,
+            "each book holds its own half of the 4K set");
+
+        // A second, smaller transfer buffer still fits; a third one does not, and
+        // the oldest buffer goes, never the surface.
+        ledger.Put(BufferKey(8 * kMiB, kReadback), 8 * kMiB, 4, drop);
+        Check(drop.empty() && ledger.IdleStagingBytes() == 41 * kMiB,
+            "a 1080p read-back joins the 4K one inside the staging budget");
+        drop.clear();
+        ledger.Put(BufferKey(16 * kMiB, kReadback), 16 * kMiB, 5, drop);
+        Check(drop.size() == 1 && drop[0].id == 3,
+            "over the staging budget, the oldest transfer buffer goes first");
+        Check(ledger.IdleStagingBytes() == 24 * kMiB,
+            "the staging book fits again");
+        Check(ledger.IdleDeviceBytes() == 46 * kMiB,
+            "the device book is untouched by staging eviction");
+
+        // And the other direction: a device-side eviction never touches staging.
+        drop.clear();
+        ledger.Put(SurfaceKey(1920, 1080), 4 * kMiB, 6, drop);
+        Check(!drop.empty() && ledger.IdleStagingBytes() == 24 * kMiB,
+            "a device-book eviction leaves the transfer buffers alone");
+
+        // A zero staging budget keeps no buffer at all, and says so.
+        imageloader::pool::Ledger no_staging(64 * kMiB, 0);
+        std::vector<imageloader::pool::Slot> dropped;
+        Check(!no_staging.Put(BufferKey(33 * kMiB, kReadback), 33 * kMiB, 7, dropped),
+            "a zero staging budget does not keep a read-back");
+        Check(dropped.size() == 1 && dropped[0].id == 7 && no_staging.IdleSlots() == 0,
+            "the buffer comes back to the caller instead of sitting idle");
+        Check(no_staging.Put(SurfaceKey(1920, 1080), 4 * kMiB, 8, dropped) &&
+                no_staging.IdleDeviceBytes() == 4 * kMiB,
+            "the device book still pools with staging switched off");
+    }
+
+    // P1-4b: "at least this size" alone let a 1080p request pin the 33 MB 4K
+    // read-back and force the next 4K block to rebuild it. The waste cap keeps the
+    // two sizes side by side instead.
+    void CheckStagingWasteCap()
+    {
+        imageloader::pool::Ledger ledger(64 * kMiB, 64 * kMiB);
+        std::vector<imageloader::pool::Slot> drop;
+        constexpr uint32_t kReadback = 1;
+        ledger.Put(BufferKey(33 * kMiB, kReadback), 33 * kMiB, 1, drop);
+
+        imageloader::pool::Slot taken;
+        Check(ledger.Take(BufferKey(8 * kMiB, kReadback), &taken) == 0,
+            "a 33 MB 4K read-back is too wasteful for a 1080p request");
+        Check(ledger.Take(BufferKey(20 * kMiB, kReadback), &taken) == 1,
+            "within the 2x cap it is reused (33/2 = 16.5 MB <= 20 MB)");
+        Check(taken.bytes == 33 * kMiB,
+            "the reused buffer keeps its own size");
+
+        // Exactly at the cap still matches; one megabyte over does not.
+        ledger.Put(BufferKey(8 * kMiB, kReadback), 8 * kMiB, 2, drop);
+        Check(ledger.Take(BufferKey(4 * kMiB, kReadback), &taken) == 2,
+            "a buffer exactly twice the request is reused");
+        ledger.Put(BufferKey(8 * kMiB, kReadback), 8 * kMiB, 3, drop);
+        Check(ledger.Take(BufferKey(3 * kMiB, kReadback), &taken) == 0,
+            "just over twice the request is not reused");
     }
 
     void CheckOffKeepsNothing()
@@ -316,6 +424,8 @@ int main()
     CheckBufferTakesAtLeastTheRequestedSize();
     CheckCommandPairsComeInReleaseOrder();
     CheckEvictionOrder();
+    CheckStagingBookIsSeparate();
+    CheckStagingWasteCap();
     CheckOffKeepsNothing();
     CheckGenerationChangeDropsEverything();
     CheckSlotsNeverCrossDevices();

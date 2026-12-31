@@ -1124,9 +1124,19 @@ void main(uint3 id : SV_DispatchThreadID)
         // object's own identity so an object a lost device — or another card —
         // handed out is never reused (N-17c: two cards can enumerate the same
         // profile), keyed on the device generation for the whole set, and bounded
-        // by a resident byte budget. `IMAGELOADER_D3D12_POOL_MB` overrides the
-        // default; 0 disables pooling, which is how the pre-pool behaviour stays
-        // reachable for A/B measurement.
+        // by two independent byte budgets (P1-4b):
+        //
+        //   device   decoder pairs, NV12 surfaces, command pairs — the working set
+        //   staging  read-back and upload buffers — the transfer path
+        //
+        // One shared cap made them compete: a 4K read-back is 33 MB, so it ate half
+        // of the 64 MiB budget and the working set sat at 60/64, one block away
+        // from evicting the surface it belonged to. `IMAGELOADER_D3D12_POOL_MB`
+        // overrides the device book (`0` disables pooling, which is how the
+        // pre-pool behaviour stays reachable for A/B measurement) and
+        // `IMAGELOADER_D3D12_STAGING_MB` the staging book (`0` never keeps a
+        // buffer; the defaults are 64 MiB each). A reused buffer must also be
+        // within 2× the request, so a 4K read-back is not pinned by 1080p traffic.
         // The decoder heap keeps one picture buffer (MaxDecodePictureBufferCount)
         // plus driver work space; the surface is counted separately, so this is
         // the heap's own footprint at roughly one NV12 picture plus slack.
@@ -1552,8 +1562,13 @@ void main(uint3 id : SV_DispatchThreadID)
         private:
             ResidentPool()
                 : ledger_(pool::Ledger::BudgetFromEnv(
-                      std::getenv("IMAGELOADER_D3D12_POOL_MB")))
+                      std::getenv("IMAGELOADER_D3D12_POOL_MB")),
+                      pool::Ledger::BudgetFromEnv(
+                          std::getenv("IMAGELOADER_D3D12_STAGING_MB"),
+                          pool::Ledger::kDefaultStagingBudgetBytes))
             {
+                GpuContext::Instance().NotePoolBudget(ledger_.Budget(),
+                    ledger_.StagingBudget());
             }
 
             // Moves the object behind an id out of its map. A ledger slot without an
@@ -2426,6 +2441,13 @@ void main(uint3 id : SV_DispatchThreadID)
 
     std::shared_ptr<IDecodeBackend> CreateD3d12Backend()
     {
+        // The resident pool is process-wide and reads its two budgets (P1-4b) out of
+        // the environment once, on construction. Touching it here rather than on the
+        // first decode means a machine that never claims a codec still has its
+        // budgets resolved and reported (`imageloader_decode_test` prints them), so a
+        // typo in IMAGELOADER_D3D12_POOL_MB / _STAGING_MB shows up in the log instead
+        // of silently falling back on the one machine that finally decodes.
+        ResidentPool::Instance();
         return std::make_shared<D3d12Backend>();
     }
 } // namespace imageloader

@@ -163,6 +163,14 @@ namespace imageloader
         uint64_t PoolHits();
         uint64_t PoolMisses();
 
+        // The two resident books the pool is bounded by (P1-4b, design §7.2.4):
+        // the decode working set (decoder pairs, surfaces, command pairs) and the
+        // transfer buffers (read-back, upload). They are reported once by the pool
+        // when it is built, so a log or a test can say what the running process was
+        // actually allowed to keep instead of assuming the compiled-in default.
+        void NotePoolBudget(uint64_t device_bytes, uint64_t staging_bytes);
+        void PoolBudget(uint64_t& device_bytes, uint64_t& staging_bytes);
+
         // DXGI_ERROR_DEVICE_REMOVED / driver upgrade: the backend must stop
         // claiming work, fall back to the CPU, and rebuild on first use.
         bool Lost();
