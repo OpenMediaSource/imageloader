@@ -246,6 +246,10 @@ typedef struct IvpLoadViewInfo
 1. 宿主发 `READ_VIEW`（或 `READ_TILE`），输出缓冲 `desc.flags |= IVP_BUFFER_FLAG_QUERY_SIZE`，插件只填 `width/height/stride/size/format`（以及 `NATIVE_CROP` 时的实际尺寸），不写像素
 2. 宿主按回报尺寸分配缓冲，再发一次请求，插件写像素
 
+探测是只读的：带 `QUERY_SIZE` 的请求不解码、不写像素、也不改会话状态——`READ_VIEW` 的探测不动手势代次（`view_id`），也不套用 `preferred_backend`。否则宿主先探一个新 `view_id` 的尺寸、再按旧 `view_id` 发真渲染时，会把自己的渲染判成过期，拿回一整帧 `PARTIAL`。
+
+已实现的探测入口：`PROBE`/`INFO`/`READ_TILE`（含 `[0]` 输出）与 `READ_VIEW`（同时把可选的 `[1]` 元数据缓冲尺寸填成 `sizeof(IvpLoadViewInfo)`）；`SET_BUDGET`/`PREFETCH`/`CLOSE` 没有输出缓冲，不涉及。
+
 直接路径（推荐用于视口输出）：
 
 - 宿主侧已声明 `IVP_ACK_FLAG_SHARED_ARENA` 时，输出描述符带 `IVP_BUFFER_FLAG_SHARED`，像素写入共享区，只有描述符与元数据走线路
@@ -927,7 +931,7 @@ DICOM WSI（Supplement 145）把一张切片切成二维帧网格，每个文件
 | 阶段 | 状态 | 范围 | 验收 |
 | --- | --- | --- | --- |
 | v0.1 | ✅ 已完成 | 契约 v2：`PROBE` / `OPEN` / `INFO` / `READ_TILE` / `READ_VIEW` / `PREFETCH` / `CLOSE`；BigTIFF tiled；CPU 解码；CPU 视口采样与共享内存输出；单线程；无缓存 | 32K×32K 测试图，随机视口与 `READ_TILE` 均与参考解码逐像素一致；4K 视口输出只含目标尺寸像素，越界/边缘/旋转正确 |
-| v0.2 | ◐ 部分：多线程、预取/取消、CPU 回退、预算下发、后端接缝都已落地；**缺** GPU 合成与采样、GPU 纹理 LRU、`QUERY_SIZE`；硬件解码只到“真解一帧、默认不声称” | Windows 硬件解码（D3D12 Video，HEVC/AV1 单帧——D3D/DXVA 没有 JPEG profile，JPEG 恒走 CPU，见 §7.2.1；可选 NVDEC/NVJPEG）；GPU 合成与采样；GPU 纹理 LRU + CPU 缓存；`QUERY_SIZE`；多线程；预取/取消；CPU 回退 | 硬件路径像素在容差内与 CPU 参考一致；强制设备丢失/驱动失败可回退 CPU；视口传输量与首屏、命中指标达标；CPU/GPU 峰值在预算内 |
+| v0.2 | ◐ 部分：多线程、预取/取消、CPU 回退、预算下发、后端接缝、`QUERY_SIZE`（`PROBE`/`INFO`/`READ_TILE`/`READ_VIEW` 五处，探测不动手势代次与后端偏好，见 §4.4）都已落地；GPU 纹理 LRU 按方案 B（硬件瓦片不入缓存、允许重复解码）不落地；**缺** GPU 合成与采样；硬件解码只到“真解一帧、默认不声称” | Windows 硬件解码（D3D12 Video，HEVC/AV1 单帧——D3D/DXVA 没有 JPEG profile，JPEG 恒走 CPU，见 §7.2.1；可选 NVDEC/NVJPEG）；GPU 合成与采样；GPU 纹理 LRU + CPU 缓存；`QUERY_SIZE`；多线程；预取/取消；CPU 回退 | 硬件路径像素在容差内与 CPU 参考一致；强制设备丢失/驱动失败可回退 CPU；视口传输量与首屏、命中指标达标；CPU/GPU 峰值在预算内 |
 | v0.3 | ◐ 部分：LOD 选层、相邻层混合、`NATIVE_CROP`、stripped TIFF 金字塔、SVS/OME-TIFF/DICOM WSI、JP2/J2K/JPH 与内嵌 J2K/HTJ2K 都已接；**缺**渐进细化（先 DRAFT 再补细节） | LOD 选层与相邻层混合、渐进细化与 `NATIVE_CROP` 放大；stripped TIFF 金字塔；SVS / OME-TIFF / DICOM WSI；JP2/J2K/JPH 与内嵌 J2K/HTJ2K CPU 解码 | 十亿像素 SVS 可流畅平移/缩放；缩小时不读取 level 0；J2K/HTJ2K 只解视口 tile/分辨率层；连续操作 30 min 内存/显存不涨 |
 | v0.4 | ◐ 部分：AVIF/HEIF（含 grid、alpha、`thmb` 预览层）、JPEG XL 整帧与 DC 1/8 层、统计与调优已做；**缺** JPEG XL 预览帧与 ImageMetadata、JPEG-LS、J2K/HTJ2K GPU Compute | AVIF/HEIF grid 与非 grid 预算内路径；JPEG XL 整帧/预览与预算内金字塔；JPEG-LS；J2K/HTJ2K GPU Compute 评估；统计与调优 | grid 按 cell 逐块解码且硬件失败可回退；JXL 近似帧带 `APPROXIMATE`、超预算返回 `NEEDS_PRETILE`；指标回归与长时稳定性 |
 | v0.5 | 未开始 | JPEG XL group-selective 验证、预瓦片持久化/离线预处理工具、AVIF/HEIF 自动金字塔、更多 codec | group-selective 与参考解码在容差内一致；预瓦片流程有端到端验收与许可证记录 |

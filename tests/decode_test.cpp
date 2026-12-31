@@ -1691,6 +1691,102 @@ int main()
             "an unservable preference is not counted as a hardware failure");
     }
 
+    // QUERY_SIZE is the wire protocol's two-phase output sizing (design §7.1):
+    // READ_VIEW is sent once with the flag to learn the exact size — NATIVE_CROP
+    // shrinks it below dst_width x dst_height, so the host cannot derive it — and
+    // only then with a buffer of that size. The probe must also not count as a
+    // gesture: a host that probes a newer view_id than the one it is about to
+    // render would otherwise supersede its own render.
+    {
+        auto view_query = [&](const IvpLoadViewRequest& vr, IvpBufferDesc& desc,
+                              IvpBufferDesc& info_desc) -> IvpStatus {
+            IvpBuffer b[2] = {};
+            b[0].desc.struct_size = sizeof(IvpBufferDesc);
+            b[0].desc.role = IVP_ROLE_OUTPUT;
+            b[0].desc.flags = IVP_BUFFER_FLAG_QUERY_SIZE;
+            b[1].desc.struct_size = sizeof(IvpBufferDesc);
+            b[1].desc.role = IVP_ROLE_OUTPUT;
+            b[1].desc.flags = IVP_BUFFER_FLAG_QUERY_SIZE;
+            IvpConfigBlob cfg{};
+            cfg.kind = IVP_LOAD_CONFIG_READ_VIEW;
+            cfg.size = sizeof(vr);
+            cfg.data = &vr;
+            IvpInvokeResponse r{};
+            const IvpStatus st = Call(session, IVP_LOAD_READ_VIEW, cfg, b, 2, r);
+            if (st != IVP_STATUS_OK)
+                std::printf("read_view query failed: %s\n", r.error_text);
+            desc = b[0].desc;
+            info_desc = b[1].desc;
+            return st;
+        };
+
+        IvpLoadViewRequest vr{};
+        vr.struct_size = sizeof(vr);
+        vr.handle = handle;
+        vr.src_width = 4.0;
+        vr.src_height = 4.0;
+        vr.dst_width = 4;
+        vr.dst_height = 4;
+        vr.format = IVP_FORMAT_RGB8;
+        vr.filter = IVP_LOAD_FILTER_NEAREST;
+        vr.quality = IVP_LOAD_QUALITY_NORMAL;
+        IvpBufferDesc qdesc{};
+        IvpBufferDesc qinfo{};
+        Check(view_query(vr, qdesc, qinfo) == IVP_STATUS_OK,
+            "read_view query succeeds");
+        Check(qdesc.width == 4 && qdesc.height == 4 && qdesc.stride == 12 &&
+                qdesc.size == 48 && qdesc.format == IVP_FORMAT_RGB8,
+            "a plain view query reports dst_width x dst_height and its byte size");
+        Check(qinfo.size == sizeof(IvpLoadViewInfo),
+            "the query sizes the optional metadata buffer too");
+
+        // NATIVE_CROP at 4x: the output is the source window, not the destination
+        // size, which is exactly why the size has to be asked for.
+        vr.flags = IVP_LOAD_VIEW_NATIVE_CROP;
+        vr.src_width = 2.0;
+        vr.src_height = 2.0;
+        vr.dst_width = 8;
+        vr.dst_height = 8;
+        Check(view_query(vr, qdesc, qinfo) == IVP_STATUS_OK,
+            "native-crop query succeeds");
+        Check(qdesc.width == 2 && qdesc.height == 2 && qdesc.size == 12,
+            "native crop shrinks the queried output to the source window");
+
+        // A probe is not a gesture: probing view 2 must leave view 1 current.
+        {
+            IvpLoadViewRequest render{};
+            render.struct_size = sizeof(render);
+            render.handle = handle;
+            render.src_width = 4.0;
+            render.src_height = 4.0;
+            render.dst_width = 4;
+            render.dst_height = 4;
+            render.format = IVP_FORMAT_RGBA8;
+            render.filter = IVP_LOAD_FILTER_NEAREST;
+            render.quality = IVP_LOAD_QUALITY_NORMAL;
+            render.flags = IVP_LOAD_VIEW_NO_CACHE;
+            render.view_id = 1;
+
+            IvpLoadViewRequest probe = render;
+            probe.view_id = 2;
+            probe.flags = IVP_LOAD_VIEW_NATIVE_CROP;
+            probe.src_width = 2.0;
+            probe.src_height = 2.0;
+            probe.dst_width = 8;
+            probe.dst_height = 8;
+            IvpBufferDesc ignored{};
+            Check(view_query(probe, ignored, ignored) == IVP_STATUS_OK,
+                "a newer probe succeeds");
+            std::vector<uint8_t> pixels;
+            IvpLoadViewInfo meta{};
+            Check(view(render, pixels, meta) == IVP_STATUS_OK,
+                "the older render after a probe still succeeds");
+            Check((meta.flags & IVP_LOAD_INFO_PARTIAL) == 0 &&
+                    meta.tiles_decoded > 0 && meta.tiles_missing == 0,
+                "a probe does not supersede the render that follows it");
+        }
+    }
+
 #ifdef IMAGELOADER_HAS_D3D12
     // The D3D12 backend is the only hardware backend in this build. Two facts
     // must hold whatever the machine is: D3D exposes no JPEG decoder profile, and

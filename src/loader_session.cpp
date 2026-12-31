@@ -914,20 +914,30 @@ namespace imageloader
             return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
                 "invalid READ_VIEW reserved/backend field");
         const uint64_t view_id = view_req.view_id;
+        IvpBuffer* out = OutputBuffer(request, response, 0);
+        if (out == nullptr)
+            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
+                "READ_VIEW needs output buffer [0]");
+        // QUERY_SIZE is a probe, not a render: it must leave the session exactly as
+        // it found it. The contract's two-phase flow (design §7.1) sends the view
+        // once to learn the exact size — NATIVE_CROP can shrink it below
+        // dst_width x dst_height — and then again with a buffer of that size. If a
+        // probe bumped the gesture generation, a host that probed a newer view_id
+        // than the one it was about to render would supersede its own render.
+        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
         // Record the gesture before any tile work so an older request still
         // rendering elsewhere in the pool stops early.
-        generation_->Begin(view_id);
+        if (!query)
+            generation_->Begin(view_id);
         std::shared_ptr<Source> source = FindSource(view_req.handle);
         if (!source)
             return Fail(response, IVP_STATUS_NO_INSTANCE, "invalid handle");
         // The contract puts the backend hint on the viewport request, while the
-        // seam lives per source: apply it here, before any tile is scheduled.
-        source->SetPreferredBackend(view_req.preferred_backend);
-        IvpBuffer* out = OutputBuffer(request, response, 0);
+        // seam lives per source: apply it here, before any tile is scheduled. A
+        // probe schedules nothing, so it does not touch the hint either.
+        if (!query)
+            source->SetPreferredBackend(view_req.preferred_backend);
         IvpBuffer* info_buf = OutputBuffer(request, response, 1);
-        if (out == nullptr)
-            return Fail(response, IVP_STATUS_INVALID_ARGUMENT,
-                "READ_VIEW needs output buffer [0]");
         auto write_meta = [&](const IvpLoadViewInfo& meta) -> bool {
             if (info_buf == nullptr)
                 return true;
@@ -958,7 +968,6 @@ namespace imageloader
         const uint32_t bpp = FormatBytesPerPixel(plan.format);
         const uint32_t row_bytes = plan.out_width * bpp;
         const uint64_t need = static_cast<uint64_t>(row_bytes) * plan.out_height;
-        const bool query = (out->desc.flags & IVP_BUFFER_FLAG_QUERY_SIZE) != 0;
         if (query)
         {
             SetBufferDesc(*out, need, plan.out_width, plan.out_height,
