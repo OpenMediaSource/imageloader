@@ -545,16 +545,18 @@ N-11c 在 D3D12 上补齐了真实提交（`src/decode/decoder_d3d12.cpp`），H
 - 回读必须等 GPU fence 完成后再返回，避免宿主读到半帧；回读带宽与 staging 池计入内存预算
 - 输出像素超过缓冲容量、单实例输出上限或共享槽位范围时返回 `IVP_STATUS_OUT_OF_MEMORY`，不截断
 
-#### 8.4.1 已落地范围：NEAREST 与 BILINEAR 的 GPU 合成（`src/decode/view_compose.*`）
+#### 8.4.1 已落地范围：NEAREST、BILINEAR 与 AREA 的 GPU 合成（`src/decode/view_compose.*`）
 
 落地的是上面这条链路的一个**窄口径子集**，不是全部：
 
-- **只声称 NEAREST 与 BILINEAR，且不接相邻层混合**。NEAREST 的结果就是一个 texel 的拷贝，GPU 输出可与 CPU **逐字节相等**。BILINEAR 复刻 CPU 的四抽头 alpha 加权归一核（`SampleGrid`：`Σ(rgb·w·a) / Σ(w·a)`，抽头由 `sx-0.5` 定权、按层边界 clamp），因此**不用硬件 sampler 的线性滤波**——sampler 不做那个除法，含透明像素处必然不等。BILINEAR 在采样点正落在 texel 中心时退化成拷贝（1:1 平移，即 `AUTO` 选它的场景），逐字节相同；其余位置受"CPU double / GPU float"影响理论上可差 1 个码值，当前夹具实测 0。AREA（缩小时 `AUTO` 选的盒式核）仍在 CPU。
-- **为什么补 BILINEAR 才有主场景**：`AUTO` 在 1:1 选的是 BILINEAR（不是 NEAREST，见 §8.2），所以上一轮"只声称 NEAREST"的落地实际只服务 `DRAFT` 与宿主显式要 `NEAREST` 的视口；这一轮把 BILINEAR 补上，"100% 平移"才真正走 GPU。
+- **只声称 NEAREST、BILINEAR 与 AREA，且不接相邻层混合**。NEAREST 的结果就是一个 texel 的拷贝，GPU 输出可与 CPU **逐字节相等**。BILINEAR 复刻 CPU 的四抽头 alpha 加权归一核（`SampleGrid`：`Σ(rgb·w·a) / Σ(w·a)`，抽头由 `sx-0.5` 定权、按层边界 clamp），因此**不用硬件 sampler 的线性滤波**——sampler 不做那个除法，含透明像素处必然不等。BILINEAR 在采样点正落在 texel 中心时退化成拷贝（1:1 平移，即 `AUTO` 选它的场景），逐字节相同；其余位置受"CPU double / GPU float"影响理论上可差 1 个码值，当前夹具实测 0。AREA 复刻 `SampleArea` 的盒式核：`x0 = sx - fw/2`、`x1 = sx + fw/2`，抽头范围按层边界 clamp（`floor(x0)`..`ceil(x1)`），只有首/末行与首/末列带部分重叠权重（`min(x1, ix+1) - max(x0, ix)`），中间恒 1.0，累加用 `w·a` 且除的是 `Σ(w·a)`，**输出 alpha 是覆盖度** `Σ(w·a)/total` 而不是 1——盒式核越过层边缘时按真实覆盖率淡出。BICUBIC/LANCZOS3 由 `PlanView` 折算成 AREA（缩）或 BILINEAR（放）后走同一批核，GPU 侧不需要另写。
+- **AREA 必须镜像 CPU 的取样门**：`SampleGrid` 只在 `filter == AREA && (fw_x > 1 || fw_y > 1) && ceil(min(fw, 64)) <= 32` 时才进盒式核，其余形状落到它的 bilinear 分支。GPU 侧的 `Supported` 抄同一条件并在不满足时拒绝，否则两边会分叉（GPU 算盒式、CPU 算线性）而不是变快。
+- **抽头可越过覆盖区域，但不许改 margin**：AREA 的抽头最多伸出视线矩形 `fw/2`（≤ 32 像素上限的一半），而覆盖集合只带 2 像素 margin。这不需要补：CPU 的 `LevelGrid` 也只用同一批 `tiles`，缺席瓦片在两侧都按 0 权重掉，所以"区域外即无贡献"在两侧一致。
+- **为什么补 BILINEAR 才有主场景**：`AUTO` 在 1:1 选的是 BILINEAR（不是 NEAREST，见 §8.2），所以只声称 NEAREST 的落地实际只服务 `DRAFT` 与宿主显式要 `NEAREST` 的视口；补上 BILINEAR，"100% 平移"才真正走 GPU。AREA 补的是另一半主场景——缩小（缩略图、全局视图），那一侧 CPU 核按抽头数线性变慢，是这条路径上收益最大的一档。
 - **量化两步走**：CPU 核先量化到 16 位，RGBA8 写出时 `>>8` 丢掉低字节，所以着色器同样做 `min(65535, floor(v·65535+0.5)) >> 8`。直接 `round(v·255)` 的阈值与它差一丝，会在插值像素上与 CPU 分叉。
 - **一次提交等待一次**：上传→dispatch→回读串在同一 DIRECT 队列，状态转换用 barrier 串起来，末尾一个 fence 等待覆盖三段。探针分三次等待时额外付了约 2 ms，落地版不再付。
 - **不上纹理 LRU**：每帧重传覆盖区域的瓦片（方案 B：硬件瓦片不入缓存），这是 §9 里 GPU 纹理缓存至今不落地的同一决定在视口侧的体现。
-- **成本模型按滤镜分档先否决**：NEAREST 取 4.7 ns/像素（实测 1:1 4K 39 ms / 8.3 Mpx），BILINEAR 取 30 ns/像素（实测 4K 292 ms / 8.3 Mpx ≈ 35 ns；取下界是有意往"留在 CPU"偏），对比"（覆盖字节 + 输出字节）/ 2.5 GB/s + 1.5 ms 固定开销"，估不准时按 CPU 走；`IMAGELOADER_D3D12_GPU_VIEW=0` 可整条关掉，`IMAGELOADER_D3D12_GPU_VIEW_MAX_MB`（默认 256）限 atlas 尺寸，超了本帧回 CPU。
+- **成本模型按滤镜分档先否决**：NEAREST 取 4.7 ns/像素（实测 1:1 4K 39 ms / 8.3 Mpx），BILINEAR 取 30 ns/像素（实测 4K 292 ms / 8.3 Mpx ≈ 35 ns），AREA 按抽头数计 `min(fw_x·fw_y, 4096) × 4 ns/抽头`（一次乘加加一次游标步进）——三者都取偏低的估计，估低了只是这一帧留在 CPU，是安全的错向。对比"（覆盖字节 + 输出字节）/ 2.5 GB/s + 1.5 ms 固定开销"，估不准时按 CPU 走；`IMAGELOADER_D3D12_GPU_VIEW=0` 可整条关掉，`IMAGELOADER_D3D12_GPU_VIEW_MAX_MB`（默认 256）限 atlas 尺寸，超了本帧回 CPU。深缩时覆盖区域可能整幅铺满（8192² ≈ 268 MB 恰好顶到默认预算），那种帧会按预算回 CPU。
 - **自己的设备**：这条路径不能在 `GpuContext` 上跑——那个上下文的设备只为一件事存在，就是要 `ID3D12VideoDevice`，而"能解视频的卡"并不等于"这台机器有卡"（开发机 960M 上 9 个 profile 全是目录外 GUID，`SupportsPixels(HEVC)` 恒假）。所以 `view_compose` 自建一个 headless 渲染设备，首次使用创建、设备丢失后丢弃、下一帧重建。
 - **失败即回退**：瓦片没到齐、有借用（write-combined 回读）瓦片、设备移除、分配失败、shader 编译失败——一律回 CPU 核，宿主看不到错误；`view_compose::GetStats()` 记录 `frames`/`fallbacks`/`error` 供测试与 bench 读取，`IMAGELOADER_D3D12_TRACE=1` 时每次跳过都打一行原因（含输出尺寸、滤镜与覆盖字节）。
 
@@ -566,9 +568,10 @@ N-11c 在 D3D12 上补齐了真实提交（`src/decode/decoder_d3d12.cpp`），H
 | 1:1 3840×2160 NEAREST（仓库外探针，分三段等待） | 39.1 ms | 20.1 ms（upload 5.6 / dispatch 1.3 / copy 6.0 / map 4.9） | 逐字节相同 |
 | 1:1 2048×2048 BILINEAR（`decode_test`，整帧含解码） | 198.9 ms | **52.5 ms**（合成段 11.9 ms） | 逐字节相同 |
 | 3×1 RGBA → 512×512 BILINEAR 放大（含 alpha，`decode_test`） | 14.8 ms | **2.1 ms** | 逐字节相同（171 个 alpha 级） |
-| 2× 缩小 BILINEAR 3840×2160（探针） | 292.5 ms | 9.9 ms | **未落地**：缩小走 AREA，AREA 仍是 CPU 核 |
+| 2048×2048 → 512×512 AREA（4×4 盒，`decode_test`，整帧含解码） | 77.4 ms | **46.3 ms**（合成段约 30 ms） | 逐字节相同（worst 0 / 0 字节差） |
+| 2× 缩小 BILINEAR 3840×2160（探针） | 292.5 ms | 9.9 ms | 探针数字，非落地核 |
 
-结论与边界：1:1 上 NEAREST 约 2×；BILINEAR 的采样核从 147 ms 降到 11.9 ms（前者是 4K 探针 292.5 ms / 8.3 Mpx = 35 ns/px 线性外推到 2048²，整帧含解码则是 198.9 → 52.5 ms），收益全部来自"CPU 核每像素查表算权重"对"两次搬 33 MB"的对比；输出变小反而摊不平上传，所以缩小继续走 CPU 的 AREA 核。表里 4K 的 BILINEAR 行是探针数字、不是落地着色器：探针那版没做 alpha 归一，只用来判"值不值得做"，落地版按 2048² 与含 alpha 的放大场景验收。BILINEAR 的 alpha 归一化在 float32 下与 CPU 的 double 一致到码值以内，含透明像素的放大夹具实测 0 字节差，测试仍按"worst ≤ 1"留一格余量并打印实测值。
+结论与边界：1:1 上 NEAREST 约 2×；BILINEAR 的采样核从 147 ms 降到 11.9 ms（前者是 4K 探针 292.5 ms / 8.3 Mpx = 35 ns/px 线性外推到 2048²，整帧含解码则是 198.9 → 52.5 ms）；AREA 的盒式核在 4×4 抽头下把 2048²→512² 的整帧从 77.4 ms 压到 46.3 ms（采样段 47 → 16 ms 量级，其余是两侧都要付的 16 张 2048² 瓦片解码），收益随抽头数线性增长，深缩时差距还在拉大。上表的整帧数字含解码，所以"缩小"一行的绝对差值只有 31 ms；缩得越狠，CPU 的盒式核越贵、GPU 的两趟搬运不变，比值反向。表里 4K 的 BILINEAR 行是探针数字、不是落地着色器：探针那版没做 alpha 归一，只用来判"值不值得做"，落地版按 2048²、含 alpha 的放大场景与 4×4 盒式核验收。三个核在 float32 下与 CPU 的 double 一致到码值以内，含透明像素的放大夹具与 AREA 夹具实测都是 0 字节差，测试仍按"worst ≤ 1"留一格余量并打印实测值。
 
 ### 8.5 交互体验：渐进、取消与预取
 
@@ -957,7 +960,7 @@ DICOM WSI（Supplement 145）把一张切片切成二维帧网格，每个文件
 | --- | --- | --- | --- |
 | v0.1 | ✅ 已完成 | 契约 v2：`PROBE` / `OPEN` / `INFO` / `READ_TILE` / `READ_VIEW` / `PREFETCH` / `CLOSE`；BigTIFF tiled；CPU 解码；CPU 视口采样与共享内存输出；单线程；无缓存 | 32K×32K 测试图，随机视口与 `READ_TILE` 均与参考解码逐像素一致；4K 视口输出只含目标尺寸像素，越界/边缘/旋转正确 |
 | v0.2 | ✅ 已完成：多线程、预取/取消、CPU 回退、预算下发、后端接缝、`QUERY_SIZE`（`PROBE`/`INFO`/`READ_TILE`/`READ_VIEW` 五处，探测不动手势代次与后端偏好，见 §4.4）、GPU 合成与采样（NEAREST 与 BILINEAR 的着色器核 + 回读：NEAREST 与 BILINEAR 在 1:1 逐字节等于 CPU 核，含 alpha 的放大场景实测 0 字节差，见 §8.4.1）都已落地；GPU 纹理 LRU 按方案 B（硬件瓦片不入缓存、允许重复解码）不落地；缩小的 AREA 盒式核仍留在 CPU（GPU 化列入 v0.3 候选）；硬件解码只到”真解一帧、默认不声称” | Windows 硬件解码（D3D12 Video，HEVC/AV1 单帧——D3D/DXVA 没有 JPEG profile，JPEG 恒走 CPU，见 §7.2.1；可选 NVDEC/NVJPEG）；GPU 合成与采样；GPU 纹理 LRU + CPU 缓存；`QUERY_SIZE`；多线程；预取/取消；CPU 回退 | 硬件路径像素在容差内与 CPU 参考一致；强制设备丢失/驱动失败可回退 CPU；视口传输量与首屏、命中指标达标；CPU/GPU 峰值在预算内 |
-| v0.3 | ◐ 部分：LOD 选层、相邻层混合、`NATIVE_CROP`、stripped TIFF 金字塔、SVS/OME-TIFF/DICOM WSI、JP2/J2K/JPH 与内嵌 J2K/HTJ2K 都已接；**缺**渐进细化（先 DRAFT 再补细节） | LOD 选层与相邻层混合、渐进细化与 `NATIVE_CROP` 放大；stripped TIFF 金字塔；SVS / OME-TIFF / DICOM WSI；JP2/J2K/JPH 与内嵌 J2K/HTJ2K CPU 解码 | 十亿像素 SVS 可流畅平移/缩放；缩小时不读取 level 0；J2K/HTJ2K 只解视口 tile/分辨率层；连续操作 30 min 内存/显存不涨 |
+| v0.3 | ◐ 部分：LOD 选层、相邻层混合、`NATIVE_CROP`、stripped TIFF 金字塔、SVS/OME-TIFF/DICOM WSI、JP2/J2K/JPH 与内嵌 J2K/HTJ2K 都已接；GPU 视口合成的第三个核 AREA（缩小时的盒式核）已落地（4×4 抽头 2048²→512² 整帧 77.4 → 46.3 ms，逐字节等于 CPU 核，见 §8.4.1）；**缺**渐进细化（先 DRAFT 再补细节） | LOD 选层与相邻层混合、渐进细化与 `NATIVE_CROP` 放大；stripped TIFF 金字塔；SVS / OME-TIFF / DICOM WSI；JP2/J2K/JPH 与内嵌 J2K/HTJ2K CPU 解码 | 十亿像素 SVS 可流畅平移/缩放；缩小时不读取 level 0；J2K/HTJ2K 只解视口 tile/分辨率层；连续操作 30 min 内存/显存不涨 |
 | v0.4 | ◐ 部分：AVIF/HEIF（含 grid、alpha、`thmb` 预览层）、JPEG XL 整帧与 DC 1/8 层、统计与调优已做；**缺** JPEG XL 预览帧与 ImageMetadata、JPEG-LS、J2K/HTJ2K GPU Compute | AVIF/HEIF grid 与非 grid 预算内路径；JPEG XL 整帧/预览与预算内金字塔；JPEG-LS；J2K/HTJ2K GPU Compute 评估；统计与调优 | grid 按 cell 逐块解码且硬件失败可回退；JXL 近似帧带 `APPROXIMATE`、超预算返回 `NEEDS_PRETILE`；指标回归与长时稳定性 |
 | v0.5 | 未开始 | JPEG XL group-selective 验证、预瓦片持久化/离线预处理工具、AVIF/HEIF 自动金字塔、更多 codec | group-selective 与参考解码在容差内一致；预瓦片流程有端到端验收与许可证记录 |
 

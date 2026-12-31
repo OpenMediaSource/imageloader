@@ -1133,16 +1133,19 @@ namespace imageloader
         // atlas of the region this view touches, in place of the per-pixel kernel.
         // It claims a whole frame only when three things hold -- the kernel is one
         // the shader transcribes (NEAREST, whose result is a texel copy and so is
-        // byte-identical on both sides, or BILINEAR, which re-does SampleGrid's
-        // alpha-weighted four taps and is exact wherever the sample lands on a
-        // texel centre), the frame and the tiles are RGBA8, and the measured cost
-        // model says the taps cost more than the two transfers (WorthIt).
-        // Everything else -- AREA, BICUBIC, the adjacent-level blend, 16-bit
-        // output -- stays on the CPU, and a failed compose falls back to it
-        // without the host ever seeing an error.
+        // byte-identical on both sides; BILINEAR, which re-does SampleGrid's
+        // alpha-weighted four taps; AREA, which re-does its weighted box), the
+        // frame and the tiles are RGBA8, and the measured cost model says the taps
+        // cost more than the two transfers (WorthIt). Everything else -- the
+        // adjacent-level blend, 16-bit output, a BICUBIC/LANCZOS3 request that the
+        // plan mapped onto a kernel the shader does not have -- stays on the CPU,
+        // and a failed compose falls back to it without the host ever seeing an
+        // error.
         bool gpu_done = false;
-        const bool compose_filter = plan.effective_filter == IVP_LOAD_FILTER_NEAREST ||
-            plan.effective_filter == IVP_LOAD_FILTER_BILINEAR;
+        const bool compose_filter =
+            plan.effective_filter == IVP_LOAD_FILTER_NEAREST ||
+            plan.effective_filter == IVP_LOAD_FILTER_BILINEAR ||
+            plan.effective_filter == IVP_LOAD_FILTER_AREA;
         if (!has_blend && rgba8_output && !partial && !slots.empty() &&
             compose_filter)
         {
@@ -1180,6 +1183,8 @@ namespace imageloader
                 request.lw = plan.lw;
                 request.lh = plan.lh;
                 request.filter = plan.effective_filter;
+                request.fw_x = fw_x;
+                request.fw_y = fw_y;
                 request.rotation = plan.rotation;
                 request.flip_x = plan.flip_x;
                 request.flip_y = plan.flip_y;

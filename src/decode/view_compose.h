@@ -68,7 +68,11 @@ namespace imageloader
             double ly0 = 0.0;
             double lw = 0.0;
             double lh = 0.0;
-            uint32_t filter = 0;      // IVP_LOAD_FILTER_*: NEAREST or BILINEAR
+            uint32_t filter = 0;      // IVP_LOAD_FILTER_*: NEAREST, BILINEAR, AREA
+            // Source pixels per output pixel, for the AREA box. The other two
+            // kernels ignore it.
+            double fw_x = 1.0;
+            double fw_y = 1.0;
             uint32_t rotation = 0;    // 0 / 90 / 180 / 270
             bool flip_x = false;
             bool flip_y = false;

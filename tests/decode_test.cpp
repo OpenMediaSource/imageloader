@@ -1967,6 +1967,45 @@ int main()
                     cpu_bilinear_meta.tiles_decoded,
             "a composed bilinear frame reports itself complete");
 
+        // AREA is the shrinking kernel: 2048 to 512 is a 4x4 footprint, so every
+        // output pixel integrates 16 taps against 262144 pixels -- both sides of
+        // the cost model the GPU is meant to win. The box weights partial rows and
+        // columns on the outer ring, which is where a transcription drifts first.
+        const imageloader::view_compose::Stats before_area =
+            imageloader::view_compose::GetStats();
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+        std::vector<uint8_t> cpu_area;
+        IvpLoadViewInfo cpu_area_meta{};
+        Check(render_compose(IVP_LOAD_FILTER_AREA, 512, 512,
+                IVP_LOAD_VIEW_NO_CACHE, cpu_area, cpu_area_meta) == IVP_STATUS_OK,
+            "the 4x shrink renders on the CPU with AREA");
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+        std::vector<uint8_t> gpu_area;
+        IvpLoadViewInfo gpu_area_meta{};
+        Check(render_compose(IVP_LOAD_FILTER_AREA, 512, 512,
+                IVP_LOAD_VIEW_NO_CACHE, gpu_area, gpu_area_meta) == IVP_STATUS_OK,
+            "the same shrink renders with the compose pass on AREA");
+        const imageloader::view_compose::Stats area_stats =
+            imageloader::view_compose::GetStats();
+        int area_worst = 0;
+        size_t area_diff = 0;
+        diff_frames(cpu_area, gpu_area, area_worst, area_diff);
+        std::printf("gpu view compose area 4x shrink: frames %llu, worst %d, "
+                    "%zu bytes differ (cpu %u us, gpu %u us)\n",
+            static_cast<unsigned long long>(area_stats.frames - before_area.frames),
+            area_worst, area_diff, cpu_area_meta.elapsed_us,
+            gpu_area_meta.elapsed_us);
+        Check(area_stats.frames > before_area.frames,
+            "the AREA shrink took the compose pass");
+        Check(cpu_area.size() == 512u * 512u * 4u &&
+                gpu_area.size() == cpu_area.size(),
+            "both AREA frames have the expected size");
+        Check(area_worst <= 1,
+            "the area box kernel stays within one code value");
+        Check((gpu_area_meta.flags & IVP_LOAD_INFO_PARTIAL) == 0 &&
+                gpu_area_meta.tiles_decoded == cpu_area_meta.tiles_decoded,
+            "a composed AREA frame reports itself complete");
+
         // The alpha-weighted divide is the whole reason a hardware sampler cannot
         // do this kernel, so the comparison needs a source whose alpha actually
         // varies. A 3x1 RGBA PNG stretched to 512x512 spends 262144 output pixels

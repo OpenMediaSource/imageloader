@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,7 +110,8 @@ cbuffer Params : register(b0)
     uint region_x;
     uint region_y;
     uint filter;
-    uint pad;
+    float fw_x;
+    float fw_y;
 };
 
 // The CPU kernel quantises to 16 bits and the RGBA8 writer then drops the low
@@ -222,6 +224,68 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 colour = sum_rgb / sum_a;
         dst[id.xy] = float4(Quantize8(colour.r), Quantize8(colour.g),
             Quantize8(colour.b), Quantize8(sum_a));
+        return;
+    }
+    if (filter == 4)
+    {
+        // AREA, the shrinking kernel: an axis-aligned box of the footprint
+        // around the sample, weighted by coverage. Only the first and last row
+        // and column of the box carry a partial weight, exactly like
+        // SampleArea's cursor loop, and a tap outside the level or the atlas
+        // weighs nothing -- the CPU grid drops those the same way, so the rects
+        // agree even where the view straddles a level edge.
+        float x0 = sx - fw_x * 0.5;
+        float x1 = sx + fw_x * 0.5;
+        float y0 = sy - fw_y * 0.5;
+        float y1 = sy + fw_y * 0.5;
+        float total = (x1 - x0) * (y1 - y0);
+        if (!(total > 0.0))
+        {
+            dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        int ix_lo = max(0, (int)floor(x0));
+        int ix_hi = min((int)level_w, (int)ceil(x1));
+        int iy_lo = max(0, (int)floor(y0));
+        int iy_hi = min((int)level_h, (int)ceil(y1));
+        if (ix_lo >= ix_hi || iy_lo >= iy_hi)
+        {
+            dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        float3 acc_rgb = float3(0.0, 0.0, 0.0);
+        float acc_a = 0.0;
+        [loop] for (int iy = iy_lo; iy < iy_hi; ++iy)
+        {
+            float wy = (iy == iy_lo || iy == iy_hi - 1)
+                ? min(y1, (float)(iy + 1)) - max(y0, (float)iy)
+                : 1.0;
+            if (wy <= 0.0)
+                continue;
+            [loop] for (int ix = ix_lo; ix < ix_hi; ++ix)
+            {
+                float wx = (ix == ix_lo || ix == ix_hi - 1)
+                    ? min(x1, (float)(ix + 1)) - max(x0, (float)ix)
+                    : 1.0;
+                if (wx <= 0.0)
+                    continue;
+                float4 p = Tap(ix, iy);
+                float wgt = wx * wy * p.a;
+                acc_rgb += p.rgb * wgt;
+                acc_a += wgt;
+            }
+        }
+        if (acc_a <= 0.0)
+        {
+            dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        float3 boxed = acc_rgb / acc_a;
+        // The alpha of an area sample is the covered fraction of the whole
+        // footprint, so a box that runs past the level edge fades out instead
+        // of claiming full coverage.
+        dst[id.xy] = float4(Quantize8(boxed.r), Quantize8(boxed.g),
+            Quantize8(boxed.b), Quantize8(acc_a / total));
         return;
     }
     int ix = (int)sx - (int)region_x;
@@ -410,7 +474,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 params[0].ParameterType =
                     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
                 params[0].Constants.ShaderRegister = 0;
-                params[0].Constants.Num32BitValues = 16;
+                params[0].Constants.Num32BitValues = 18;
                 params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
                 D3D12_DESCRIPTOR_RANGE srv_range{};
@@ -800,7 +864,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     &uav_desc, uav);
 
                 list->SetComputeRootSignature(root.Get());
-                uint32_t constants[16] = {};
+                uint32_t constants[18] = {};
                 constants[0] = request.out_width;
                 constants[1] = request.out_height;
                 constants[2] = atr_w;
@@ -821,8 +885,13 @@ void main(uint3 id : SV_DispatchThreadID)
                 constants[12] = request.region_x;
                 constants[13] = request.region_y;
                 constants[14] = request.filter;
-                constants[15] = 0;
-                list->SetComputeRoot32BitConstants(0, 16, constants, 0);
+                // The footprint only means something to the AREA branch; the
+                // other two kernels read a fixed radius out of the weights.
+                const float footprint[2] = {
+                    static_cast<float>(request.fw_x),
+                    static_cast<float>(request.fw_y)};
+                std::memcpy(&constants[15], footprint, sizeof(footprint));
+                list->SetComputeRoot32BitConstants(0, 18, constants, 0);
                 ID3D12DescriptorHeap* heaps[1] = {heap.Get()};
                 list->SetDescriptorHeaps(1, heaps);
                 list->SetComputeRootDescriptorTable(1, srv_gpu);
@@ -937,9 +1006,10 @@ void main(uint3 id : SV_DispatchThreadID)
             if (!Enabled())
                 return reject("gpu view compose is off");
             if (request.filter != IVP_LOAD_FILTER_NEAREST &&
-                request.filter != IVP_LOAD_FILTER_BILINEAR)
+                request.filter != IVP_LOAD_FILTER_BILINEAR &&
+                request.filter != IVP_LOAD_FILTER_AREA)
             {
-                return reject("filter is not NEAREST or BILINEAR");
+                return reject("filter is not NEAREST, BILINEAR or AREA");
             }
             if (request.out_format != IVP_FORMAT_RGBA8)
                 return reject("output is not RGBA8");
@@ -954,6 +1024,20 @@ void main(uint3 id : SV_DispatchThreadID)
                 request.rotation != 180 && request.rotation != 270)
             {
                 return reject("unsupported rotation");
+            }
+            if (request.filter == IVP_LOAD_FILTER_AREA)
+            {
+                // SampleGrid only takes its box path for a footprint wider than
+                // one pixel and no wider than 32 taps; every other shape falls
+                // through to its bilinear kernel, so claiming AREA for those
+                // would make the two sides disagree instead of getting faster.
+                if (!(request.fw_x > 1.0 || request.fw_y > 1.0))
+                    return reject("AREA footprint is not wider than one pixel");
+                if (std::ceil(std::min(request.fw_x, 64.0)) > 32.0 ||
+                    std::ceil(std::min(request.fw_y, 64.0)) > 32.0)
+                {
+                    return reject("AREA footprint is too wide for the box");
+                }
             }
             if (request.region_x + request.region_width > request.level_width ||
                 request.region_y + request.region_height > request.level_height)
@@ -983,12 +1067,25 @@ void main(uint3 id : SV_DispatchThreadID)
             // Per output pixel: 4.7 ns for NEAREST (a texel copy, 39 ms over
             // 8.3 Mpx at 1:1) and about 35 ns for BILINEAR (four taps, four tile
             // lookups, double-precision accumulation: 292 ms over the same 8.3
-            // Mpx, §8.4.1). The bilinear figure is taken a little low here on
-            // purpose -- underestimating the kernel leaves the frame on the CPU,
-            // which is the harmless direction to be wrong in.
+            // Mpx, §8.4.1). The figures are taken a little low on purpose --
+            // underestimating the kernel leaves the frame on the CPU, which is
+            // the harmless direction to be wrong in. AREA is per tap instead of
+            // per pixel: one multiply-add and one cursor step each, and the tap
+            // count is the footprint.
+            double per_pixel_ns = 4.7;
+            if (request.filter == IVP_LOAD_FILTER_BILINEAR)
+            {
+                per_pixel_ns = 30.0;
+            }
+            else if (request.filter == IVP_LOAD_FILTER_AREA)
+            {
+                const double taps = std::max(1.0, request.fw_x) *
+                    std::max(1.0, request.fw_y);
+                per_pixel_ns = std::min(4096.0, taps) * 4.0;
+            }
             const double cpu_ns =
                 static_cast<double>(request.out_width) * request.out_height *
-                (request.filter == IVP_LOAD_FILTER_BILINEAR ? 30.0 : 4.7);
+                per_pixel_ns;
             const double overhead_ns = 1.5e6;
             return cpu_ns > move_ns + overhead_ns;
         }
