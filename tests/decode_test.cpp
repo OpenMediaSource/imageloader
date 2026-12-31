@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,7 @@
 #include "pixel_format.h"
 #include "tile_buffer_pool.h"
 #include "tile_cache.h"
+#include "view_compose.h"
 #include "view_renderer.h"
 #ifdef IMAGELOADER_HAS_D3D12
 #include "decoder_d3d12.h"
@@ -1786,6 +1788,128 @@ int main()
                 "a probe does not supersede the render that follows it");
         }
     }
+
+#ifdef IMAGELOADER_HAS_D3D12
+    // The GPU compose path (design §6.3) promises the same bytes as the CPU
+    // kernel, not "close enough", so the test is a memcmp of one frame rendered
+    // twice: once with the pass switched off and once with it on. The frame is
+    // 2048x2048 because that is roughly where the cost model starts to prefer the
+    // dispatch (WorthIt) -- a small view would take the CPU path in both runs and
+    // the comparison would prove nothing.
+    {
+        const std::string gpu_path = (std::filesystem::temp_directory_path() /
+            "imageloader_decode_test_gpu_view.tif").string();
+        const std::vector<uint8_t> gpu_file =
+            MakeSyntheticPyramidTiff(2048, 2048, 16, true);
+        const std::vector<uint8_t> gpu_path_bytes(gpu_path.begin(),
+            gpu_path.end());
+        {
+            std::ofstream f(gpu_path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(gpu_file.data()),
+                static_cast<std::streamsize>(gpu_file.size()));
+        }
+        IvpBuffer gb[2] = {};
+        gb[0].desc.struct_size = sizeof(IvpBufferDesc);
+        gb[0].desc.role = IVP_ROLE_INPUT;
+        gb[0].desc.size = gpu_path_bytes.size();
+        gb[0].data = const_cast<uint8_t*>(gpu_path_bytes.data());
+        gb[1].desc.struct_size = sizeof(IvpBufferDesc);
+        gb[1].desc.role = IVP_ROLE_OUTPUT;
+        gb[1].desc.size = sizeof(IvpLoadInstanceDesc);
+        IvpLoadInstanceDesc gpu_inst{};
+        gb[1].data = &gpu_inst;
+        IvpConfigBlob gpu_open{};
+        gpu_open.kind = IVP_LOAD_CONFIG_OPEN;
+        IvpInvokeResponse gr{};
+        Check(Call(session, IVP_LOAD_OPEN, gpu_open, gb, 2, gr) == IVP_STATUS_OK,
+            "the 2048x2048 source opens");
+
+        auto render_compose = [&](std::vector<uint8_t>& pixels,
+                                  IvpLoadViewInfo& meta) -> IvpStatus {
+            IvpLoadViewRequest vr{};
+            vr.struct_size = sizeof(vr);
+            vr.handle = gpu_inst.handle;
+            vr.src_width = 2048.0;
+            vr.src_height = 2048.0;
+            vr.dst_width = 2048;
+            vr.dst_height = 2048;
+            vr.format = IVP_FORMAT_RGBA8;
+            vr.filter = IVP_LOAD_FILTER_NEAREST;
+            vr.quality = IVP_LOAD_QUALITY_NORMAL;
+            // NO_CACHE so the second run decodes its own tiles instead of
+            // sampling the first run's viewport cache: the two frames have to be
+            // independent for the comparison to mean anything.
+            vr.flags = IVP_LOAD_VIEW_NO_CACHE;
+            vr.view_id = 1;
+            return view(vr, pixels, meta);
+        };
+
+        imageloader::view_compose::Reset();
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+        std::vector<uint8_t> cpu_pixels;
+        IvpLoadViewInfo cpu_meta{};
+        Check(render_compose(cpu_pixels, cpu_meta) == IVP_STATUS_OK,
+            "the 1:1 2048x2048 view renders on the CPU");
+        const imageloader::view_compose::Stats cpu_stats =
+            imageloader::view_compose::GetStats();
+
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+        std::vector<uint8_t> gpu_pixels;
+        IvpLoadViewInfo gpu_meta{};
+        Check(render_compose(gpu_pixels, gpu_meta) == IVP_STATUS_OK,
+            "the same view renders with the compose pass enabled");
+        const imageloader::view_compose::Stats gpu_stats =
+            imageloader::view_compose::GetStats();
+        std::printf("gpu view compose: frames %llu, fallbacks %llu, atlas "
+                    "%llu B, %llu us (%s)\n",
+            static_cast<unsigned long long>(gpu_stats.frames),
+            static_cast<unsigned long long>(gpu_stats.fallbacks),
+            static_cast<unsigned long long>(gpu_stats.atlas_bytes),
+            static_cast<unsigned long long>(gpu_stats.total_us),
+            gpu_stats.error.empty() ? "ok" : gpu_stats.error.c_str());
+
+        // Either the dispatch ran or the pass said why it could not: a silent
+        // fall-through would make the byte check below prove nothing.
+        const bool engaged = gpu_stats.frames > cpu_stats.frames;
+        Check(engaged || gpu_stats.fallbacks > 0,
+            "the compose pass either ran or reported its reason");
+        Check(cpu_pixels.size() == 2048u * 2048u * 4u &&
+                gpu_pixels.size() == cpu_pixels.size(),
+            "both compose frames have the expected size");
+        Check(!cpu_pixels.empty() &&
+                std::memcmp(cpu_pixels.data(), gpu_pixels.data(),
+                    cpu_pixels.size()) == 0,
+            "GPU compose reproduces the CPU kernel byte for byte");
+        Check((gpu_meta.flags & IVP_LOAD_INFO_PARTIAL) == 0 &&
+                gpu_meta.tiles_missing == 0 &&
+                gpu_meta.tiles_decoded == cpu_meta.tiles_decoded,
+            "a composed frame reports itself complete and decodes the same tiles");
+
+        // A second frame measures the steady state: the first one also paid for
+        // the device, the PSO and the D3DCompile, which is a one-off a viewer pays
+        // once and a per-frame number should not include.
+        std::vector<uint8_t> warm_pixels;
+        IvpLoadViewInfo warm_meta{};
+        Check(render_compose(warm_pixels, warm_meta) == IVP_STATUS_OK,
+            "a second composed frame succeeds");
+        const imageloader::view_compose::Stats warm_stats =
+            imageloader::view_compose::GetStats();
+        std::printf("gpu view compose steady state: %llu us for %ux%u\n",
+            static_cast<unsigned long long>(warm_stats.total_us), 2048u, 2048u);
+        Check(warm_pixels.size() == gpu_pixels.size() &&
+                std::memcmp(warm_pixels.data(), gpu_pixels.data(),
+                    gpu_pixels.size()) == 0,
+            "a warm composed frame matches the cold one");
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "");
+
+        uint32_t gh = gpu_inst.handle;
+        IvpConfigBlob gpu_close{};
+        gpu_close.kind = IVP_LOAD_CONFIG_CLOSE;
+        gpu_close.size = sizeof(gh);
+        gpu_close.data = &gh;
+        Call(session, IVP_LOAD_CLOSE, gpu_close, nullptr, 0, gr);
+    }
+#endif
 
 #ifdef IMAGELOADER_HAS_D3D12
     // The D3D12 backend is the only hardware backend in this build. Two facts

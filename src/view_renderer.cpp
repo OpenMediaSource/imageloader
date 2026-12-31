@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -11,6 +13,7 @@
 
 #include "pixel_format.h"
 #include "thread_pool.h"
+#include "view_compose.h"
 
 namespace imageloader
 {
@@ -1126,7 +1129,135 @@ namespace imageloader
             }
         };
 
-        if (band_count > 1)
+        // The GPU half of the sampler (design §6.3): one dispatch over a texture
+        // atlas of the region this view touches, in place of the per-pixel kernel.
+        // It claims a whole frame only when three things hold -- the kernel is
+        // NEAREST (the one kernel whose result is a texel copy, so GPU output can
+        // be asserted byte-identical to the CPU's instead of "close"), the frame
+        // and the tiles are RGBA8, and the measured cost model says the taps cost
+        // more than the two transfers (WorthIt). Everything else stays on the CPU,
+        // and a failed compose falls back to it without the host ever seeing an
+        // error.
+        bool gpu_done = false;
+        if (!has_blend && rgba8_output && !partial && !slots.empty() &&
+            plan.effective_filter == IVP_LOAD_FILTER_NEAREST)
+        {
+            uint32_t gx0 = 0;
+            uint32_t gy0 = 0;
+            uint32_t gx1 = 0;
+            uint32_t gy1 = 0;
+            if (TileRange(level, plan.lx0 - margin, plan.ly0 - margin,
+                    plan.lx0 + plan.lw + margin, plan.ly0 + plan.lh + margin,
+                    gx0, gy0, gx1, gy1))
+            {
+                view_compose::Request request;
+                request.level_width = level.width;
+                request.level_height = level.height;
+                request.out_width = plan.out_width;
+                request.out_height = plan.out_height;
+                request.region_x = gx0 * level.tile_width;
+                request.region_y = gy0 * level.tile_height;
+                request.region_width =
+                    std::min(level.width, (gx1 + 1) * level.tile_width) -
+                    request.region_x;
+                request.region_height =
+                    std::min(level.height, (gy1 + 1) * level.tile_height) -
+                    request.region_y;
+                request.lx0 = plan.lx0;
+                request.ly0 = plan.ly0;
+                request.lw = plan.lw;
+                request.lh = plan.lh;
+                request.filter = plan.effective_filter;
+                request.rotation = plan.rotation;
+                request.flip_x = plan.flip_x;
+                request.flip_y = plan.flip_y;
+                request.out_format = plan.format;
+                request.tile_format = plan.internal_format;
+                request.dst_stride = dst_stride;
+
+                std::vector<view_compose::TileRef> refs;
+                refs.reserve(tiles.size());
+                uint64_t covered = 0;
+                for (const auto& entry : tiles)
+                {
+                    const std::shared_ptr<const DecodedTile>& tile = entry.second;
+                    // A borrowed tile is write-combined read-back memory; the
+                    // upload would read it at PCIe speed and the CPU kernel would
+                    // still walk the same bytes afterwards. Only owned pixels go
+                    // up (design §7.2.6). The map is what carries the tiles: the
+                    // slot list has already moved its pointers into it.
+                    if (!tile || !tile->Owned())
+                    {
+                        refs.clear();
+                        break;
+                    }
+                    view_compose::TileRef ref;
+                    ref.pixels = tile->Data();
+                    ref.stride = tile->stride;
+                    ref.x = static_cast<uint32_t>(entry.first >> 32) *
+                        level.tile_width;
+                    ref.y = static_cast<uint32_t>(entry.first & 0xffffffffu) *
+                        level.tile_height;
+                    ref.width = tile->width;
+                    ref.height = tile->height;
+                    covered += static_cast<uint64_t>(ref.width) * ref.height;
+                    refs.push_back(ref);
+                }
+
+                std::string compose_reason;
+                const bool compose_supported =
+                    !refs.empty() && view_compose::Supported(request, &compose_reason);
+                if (!compose_supported && compose_reason.empty())
+                {
+                    compose_reason = refs.empty()
+                        ? (slots.empty() ? "no tiles" : "a tile is borrowed or missing")
+                        : "unsupported";
+                }
+                const bool compose_worth =
+                    compose_supported && view_compose::WorthIt(request, covered);
+                if (!compose_worth &&
+                    std::getenv("IMAGELOADER_D3D12_TRACE") != nullptr)
+                {
+                    // One line saying why this frame stayed on the CPU. Without
+                    // it a fallback and a "never asked" look identical from
+                    // outside, which is exactly the confusion the compose pass
+                    // cannot afford.
+                    std::fprintf(stderr,
+                        "imageloader: gpu view skipped (%s)\n",
+                        compose_supported
+                            ? "cost model prefers the CPU kernel"
+                            : (compose_reason.empty() ? "unsupported"
+                                                      : compose_reason.c_str()));
+                }
+                if (compose_worth)
+                {
+                    if (cancelled && cancelled())
+                    {
+                        error = "request cancelled";
+                        return IVP_STATUS_CANCELLED;
+                    }
+                    std::string compose_error;
+                    if (view_compose::Compose(request, refs, dst, compose_error))
+                    {
+                        gpu_done = true;
+                        // The dispatch cannot look at the gesture generation, so
+                        // the check happens here: a frame that went stale while it
+                        // was being composed is complete but no longer wanted, and
+                        // saying so keeps INFO's PARTIAL honest.
+                        if (superseded && superseded())
+                            partial = true;
+                    }
+                }
+            }
+        }
+
+        if (gpu_done)
+        {
+            // Every output pixel was written by the dispatch. The bands keep their
+            // `stopped_at == end_row`, which is what the completion check below
+            // reads, so the frame reports itself complete without a second pass.
+        }
+        else if (band_count > 1)
             pool->RunParallel(band_count, render_band);
         else
             render_band(0);
