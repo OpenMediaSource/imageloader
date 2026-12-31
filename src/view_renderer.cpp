@@ -1129,18 +1129,22 @@ namespace imageloader
             }
         };
 
-        // The GPU half of the sampler (design §6.3): one dispatch over a texture
+        // The GPU half of the sampler (design §8.4.1): one dispatch over a texture
         // atlas of the region this view touches, in place of the per-pixel kernel.
-        // It claims a whole frame only when three things hold -- the kernel is
-        // NEAREST (the one kernel whose result is a texel copy, so GPU output can
-        // be asserted byte-identical to the CPU's instead of "close"), the frame
-        // and the tiles are RGBA8, and the measured cost model says the taps cost
-        // more than the two transfers (WorthIt). Everything else stays on the CPU,
-        // and a failed compose falls back to it without the host ever seeing an
-        // error.
+        // It claims a whole frame only when three things hold -- the kernel is one
+        // the shader transcribes (NEAREST, whose result is a texel copy and so is
+        // byte-identical on both sides, or BILINEAR, which re-does SampleGrid's
+        // alpha-weighted four taps and is exact wherever the sample lands on a
+        // texel centre), the frame and the tiles are RGBA8, and the measured cost
+        // model says the taps cost more than the two transfers (WorthIt).
+        // Everything else -- AREA, BICUBIC, the adjacent-level blend, 16-bit
+        // output -- stays on the CPU, and a failed compose falls back to it
+        // without the host ever seeing an error.
         bool gpu_done = false;
+        const bool compose_filter = plan.effective_filter == IVP_LOAD_FILTER_NEAREST ||
+            plan.effective_filter == IVP_LOAD_FILTER_BILINEAR;
         if (!has_blend && rgba8_output && !partial && !slots.empty() &&
-            plan.effective_filter == IVP_LOAD_FILTER_NEAREST)
+            compose_filter)
         {
             uint32_t gx0 = 0;
             uint32_t gy0 = 0;
@@ -1155,13 +1159,21 @@ namespace imageloader
                 request.level_height = level.height;
                 request.out_width = plan.out_width;
                 request.out_height = plan.out_height;
-                request.region_x = gx0 * level.tile_width;
-                request.region_y = gy0 * level.tile_height;
-                request.region_width =
-                    std::min(level.width, (gx1 + 1) * level.tile_width) -
+                // A single-block level reports tile_width/height as 0, meaning
+                // "the block is the tile" -- TileRange reads it that way, and so
+                // must the region arithmetic, or the rect collapses to nothing
+                // and the pass rejects a frame it could have taken.
+                const uint32_t tile_w = level.tile_width == 0
+                    ? level.width
+                    : level.tile_width;
+                const uint32_t tile_h = level.tile_height == 0
+                    ? level.height
+                    : level.tile_height;
+                request.region_x = gx0 * tile_w;
+                request.region_y = gy0 * tile_h;
+                request.region_width = std::min(level.width, (gx1 + 1) * tile_w) -
                     request.region_x;
-                request.region_height =
-                    std::min(level.height, (gy1 + 1) * level.tile_height) -
+                request.region_height = std::min(level.height, (gy1 + 1) * tile_h) -
                     request.region_y;
                 request.lx0 = plan.lx0;
                 request.ly0 = plan.ly0;
@@ -1194,10 +1206,9 @@ namespace imageloader
                     view_compose::TileRef ref;
                     ref.pixels = tile->Data();
                     ref.stride = tile->stride;
-                    ref.x = static_cast<uint32_t>(entry.first >> 32) *
-                        level.tile_width;
+                    ref.x = static_cast<uint32_t>(entry.first >> 32) * tile_w;
                     ref.y = static_cast<uint32_t>(entry.first & 0xffffffffu) *
-                        level.tile_height;
+                        tile_h;
                     ref.width = tile->width;
                     ref.height = tile->height;
                     covered += static_cast<uint64_t>(ref.width) * ref.height;
@@ -1223,11 +1234,14 @@ namespace imageloader
                     // outside, which is exactly the confusion the compose pass
                     // cannot afford.
                     std::fprintf(stderr,
-                        "imageloader: gpu view skipped (%s)\n",
+                        "imageloader: gpu view skipped (%s) %ux%u filter %u "
+                        "covered %llu\n",
                         compose_supported
                             ? "cost model prefers the CPU kernel"
                             : (compose_reason.empty() ? "unsupported"
-                                                      : compose_reason.c_str()));
+                                                      : compose_reason.c_str()),
+                        request.out_width, request.out_height, request.filter,
+                        static_cast<unsigned long long>(covered));
                 }
                 if (compose_worth)
                 {

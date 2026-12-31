@@ -1,10 +1,10 @@
 #ifndef IMAGELOADER_VIEW_COMPOSE_H
 #define IMAGELOADER_VIEW_COMPOSE_H
 
-// GPU half of the viewport sampler (design §6.3): the NEAREST mapping that
-// RenderView's CPU kernel performs per output pixel, run as one compute
-// dispatch over a texture atlas of the level region the view touches, then read
-// back into the caller's frame.
+// GPU half of the viewport sampler (design §8.4): the sampling kernels that
+// RenderView performs per output pixel -- NEAREST and BILINEAR -- run as one
+// compute dispatch over a texture atlas of the level region the view touches,
+// then read back into the caller's frame.
 //
 // Why this module owns its own device: the pass has to work on a machine that
 // decodes nothing on the GPU -- a card with no decoder profile at all, which is
@@ -14,17 +14,21 @@
 // of its own, created on first use, dropped on device loss and re-created on the
 // next frame.
 //
-// What it claims is narrow on purpose: NEAREST only, RGBA8 tiles into an RGBA8
-// frame, one level. NEAREST is the one kernel whose result is a pure copy of a
-// texel, so the GPU output can be asserted byte-identical to the CPU path
-// instead of "close" -- the bilinear kernel is alpha-weighted (SampleGrid
-// divides by Σw·a) and a hardware sampler does not reproduce that, so it stays
-// on the CPU until there is a shader that does the same arithmetic.
+// What it claims is narrow on purpose: NEAREST and BILINEAR only, RGBA8 tiles
+// into an RGBA8 frame, one level, no adjacent-level blend. NEAREST is a pure
+// texel copy, so its output is asserted byte-identical to the CPU path. BILINEAR
+// is SampleGrid's four-tap alpha-weighted kernel, re-done in the shader because
+// a hardware sampler does not divide by Sum(w*a) and disagrees wherever tiles
+// are transparent; it is bit-exact wherever the sample lands on a texel centre
+// (the 1:1 pan, which is what AUTO picks bilinear for) and within one code value
+// elsewhere, the residue of double on the CPU against float on the GPU. AREA --
+// the box filter AUTO picks for shrinking -- stays on the CPU.
 //
 // And it is opt-in by measurement, not by default: a 1:1 4K view costs two
 // transfers (33 MB up, 33 MB back) that the CPU kernel never pays, so the pass
 // only wins once the CPU kernel is slower than moving those bytes. WorthIt() is
-// that test; the numbers come from the standalone probe recorded in §6.3.
+// that test, per filter; the numbers come from the standalone probe recorded in
+// §8.4.1.
 
 #include <cstddef>
 #include <cstdint>
@@ -64,7 +68,7 @@ namespace imageloader
             double ly0 = 0.0;
             double lw = 0.0;
             double lh = 0.0;
-            uint32_t filter = 0;      // IVP_LOAD_FILTER_*: NEAREST only
+            uint32_t filter = 0;      // IVP_LOAD_FILTER_*: NEAREST or BILINEAR
             uint32_t rotation = 0;    // 0 / 90 / 180 / 270
             bool flip_x = false;
             bool flip_y = false;
@@ -87,9 +91,9 @@ namespace imageloader
         // `IMAGELOADER_D3D12_GPU_VIEW=0` opts a D3D build out of the pass.
         bool Enabled();
 
-        // Whether this request is a shape the shader reproduces exactly and whose
-        // atlas fits `IMAGELOADER_D3D12_GPU_VIEW_MAX_MB` (default 256 MiB). A
-        // `reason` out-parameter exists for the trace line, not for control flow.
+        // Whether this request is a shape the shader reproduces and whose atlas
+        // fits `IMAGELOADER_D3D12_GPU_VIEW_MAX_MB` (default 256 MiB). A `reason`
+        // out-parameter exists for the trace line, not for control flow.
         bool Supported(const Request& request, std::string* reason = nullptr);
 
         // The measurement: the CPU kernel's estimated tap cost against the bytes

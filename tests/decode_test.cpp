@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1824,31 +1825,51 @@ int main()
         Check(Call(session, IVP_LOAD_OPEN, gpu_open, gb, 2, gr) == IVP_STATUS_OK,
             "the 2048x2048 source opens");
 
-        auto render_compose = [&](std::vector<uint8_t>& pixels,
+        auto render_compose = [&](uint32_t filter, uint32_t dst_w, uint32_t dst_h,
+                                  uint32_t flags, std::vector<uint8_t>& pixels,
                                   IvpLoadViewInfo& meta) -> IvpStatus {
             IvpLoadViewRequest vr{};
             vr.struct_size = sizeof(vr);
             vr.handle = gpu_inst.handle;
             vr.src_width = 2048.0;
             vr.src_height = 2048.0;
-            vr.dst_width = 2048;
-            vr.dst_height = 2048;
+            vr.dst_width = dst_w;
+            vr.dst_height = dst_h;
             vr.format = IVP_FORMAT_RGBA8;
-            vr.filter = IVP_LOAD_FILTER_NEAREST;
+            vr.filter = filter;
             vr.quality = IVP_LOAD_QUALITY_NORMAL;
             // NO_CACHE so the second run decodes its own tiles instead of
             // sampling the first run's viewport cache: the two frames have to be
             // independent for the comparison to mean anything.
-            vr.flags = IVP_LOAD_VIEW_NO_CACHE;
+            vr.flags = flags;
             vr.view_id = 1;
             return view(vr, pixels, meta);
+        };
+        // Worst absolute step between a CPU frame and a composed one, and how
+        // many bytes moved. The nearest case has to report 0/0; the bilinear
+        // cases are allowed one code value, never more.
+        auto diff_frames = [](const std::vector<uint8_t>& cpu,
+                               const std::vector<uint8_t>& gpu, int& worst,
+                               size_t& differing) {
+            worst = 0;
+            differing = 0;
+            const size_t count = std::min(cpu.size(), gpu.size());
+            for (size_t i = 0; i < count; ++i)
+            {
+                const int step = std::abs(static_cast<int>(cpu[i]) -
+                    static_cast<int>(gpu[i]));
+                if (step != 0)
+                    ++differing;
+                worst = std::max(worst, step);
+            }
         };
 
         imageloader::view_compose::Reset();
         _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
         std::vector<uint8_t> cpu_pixels;
         IvpLoadViewInfo cpu_meta{};
-        Check(render_compose(cpu_pixels, cpu_meta) == IVP_STATUS_OK,
+        Check(render_compose(IVP_LOAD_FILTER_NEAREST, 2048, 2048,
+                IVP_LOAD_VIEW_NO_CACHE, cpu_pixels, cpu_meta) == IVP_STATUS_OK,
             "the 1:1 2048x2048 view renders on the CPU");
         const imageloader::view_compose::Stats cpu_stats =
             imageloader::view_compose::GetStats();
@@ -1856,7 +1877,8 @@ int main()
         _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
         std::vector<uint8_t> gpu_pixels;
         IvpLoadViewInfo gpu_meta{};
-        Check(render_compose(gpu_pixels, gpu_meta) == IVP_STATUS_OK,
+        Check(render_compose(IVP_LOAD_FILTER_NEAREST, 2048, 2048,
+                IVP_LOAD_VIEW_NO_CACHE, gpu_pixels, gpu_meta) == IVP_STATUS_OK,
             "the same view renders with the compose pass enabled");
         const imageloader::view_compose::Stats gpu_stats =
             imageloader::view_compose::GetStats();
@@ -1890,7 +1912,8 @@ int main()
         // once and a per-frame number should not include.
         std::vector<uint8_t> warm_pixels;
         IvpLoadViewInfo warm_meta{};
-        Check(render_compose(warm_pixels, warm_meta) == IVP_STATUS_OK,
+        Check(render_compose(IVP_LOAD_FILTER_NEAREST, 2048, 2048,
+                IVP_LOAD_VIEW_NO_CACHE, warm_pixels, warm_meta) == IVP_STATUS_OK,
             "a second composed frame succeeds");
         const imageloader::view_compose::Stats warm_stats =
             imageloader::view_compose::GetStats();
@@ -1900,7 +1923,123 @@ int main()
                 std::memcmp(warm_pixels.data(), gpu_pixels.data(),
                     gpu_pixels.size()) == 0,
             "a warm composed frame matches the cold one");
+
+        // BILINEAR at 1:1 is the case this kernel exists for: AUTO picks bilinear
+        // whenever the footprint is exactly 1, so a 100 % pan is bilinear and not
+        // nearest. Every sample lands on a texel centre, which the shader
+        // short-circuits to a copy, so both sides have to agree byte for byte.
+        const imageloader::view_compose::Stats before_bilinear =
+            imageloader::view_compose::GetStats();
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+        std::vector<uint8_t> cpu_bilinear;
+        IvpLoadViewInfo cpu_bilinear_meta{};
+        Check(render_compose(IVP_LOAD_FILTER_BILINEAR, 2048, 2048,
+                IVP_LOAD_VIEW_NO_CACHE, cpu_bilinear, cpu_bilinear_meta) ==
+                IVP_STATUS_OK,
+            "the 1:1 2048x2048 view renders on the CPU with BILINEAR");
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+        std::vector<uint8_t> gpu_bilinear;
+        IvpLoadViewInfo gpu_bilinear_meta{};
+        Check(render_compose(IVP_LOAD_FILTER_BILINEAR, 2048, 2048,
+                IVP_LOAD_VIEW_NO_CACHE, gpu_bilinear, gpu_bilinear_meta) ==
+                IVP_STATUS_OK,
+            "the same view renders with the compose pass on BILINEAR");
+        const imageloader::view_compose::Stats bilinear_stats =
+            imageloader::view_compose::GetStats();
+        std::printf("gpu view compose bilinear 1:1: frames %llu, %llu us "
+                    "(cpu %u us, gpu %u us)\n",
+            static_cast<unsigned long long>(
+                bilinear_stats.frames - before_bilinear.frames),
+            static_cast<unsigned long long>(bilinear_stats.total_us),
+            cpu_bilinear_meta.elapsed_us, gpu_bilinear_meta.elapsed_us);
+        int bilinear_worst = 0;
+        size_t bilinear_diff = 0;
+        diff_frames(cpu_bilinear, gpu_bilinear, bilinear_worst, bilinear_diff);
+        std::printf("gpu view compose bilinear 1:1: worst %d, %zu bytes differ\n",
+            bilinear_worst, bilinear_diff);
+        Check(bilinear_stats.frames > before_bilinear.frames,
+            "the bilinear 1:1 frame took the compose pass");
+        Check(!cpu_bilinear.empty() && bilinear_worst == 0 &&
+                bilinear_diff == 0,
+            "BILINEAR at 1:1 reproduces the CPU kernel byte for byte");
+        Check((gpu_bilinear_meta.flags & IVP_LOAD_INFO_PARTIAL) == 0 &&
+                gpu_bilinear_meta.tiles_decoded ==
+                    cpu_bilinear_meta.tiles_decoded,
+            "a composed bilinear frame reports itself complete");
+
+        // The alpha-weighted divide is the whole reason a hardware sampler cannot
+        // do this kernel, so the comparison needs a source whose alpha actually
+        // varies. A 3x1 RGBA PNG stretched to 512x512 spends 262144 output pixels
+        // on four taps -- about 9 ms on the CPU at 35 ns/px -- so WorthIt takes
+        // the frame, and the taps clamp against the level edges as well.
+        const std::string alpha_compose_path =
+            (std::filesystem::temp_directory_path() /
+                "imageloader_compose_alpha.png").string();
+        uint32_t alpha_compose_handle = 0;
+        IvpLoadInstanceDesc alpha_compose_inst{};
+        Check(OpenTempFile(session, alpha_compose_path, MakeAlphaPng(),
+                alpha_compose_handle, alpha_compose_inst),
+            "the alpha PNG opens for the compose comparison");
+        auto render_alpha = [&](std::vector<uint8_t>& pixels,
+                                IvpLoadViewInfo& meta) -> IvpStatus {
+            IvpLoadViewRequest vr{};
+            vr.struct_size = sizeof(vr);
+            vr.handle = alpha_compose_handle;
+            vr.src_width = 3.0;
+            vr.src_height = 1.0;
+            vr.dst_width = 512;
+            vr.dst_height = 512;
+            vr.format = IVP_FORMAT_RGBA8;
+            vr.filter = IVP_LOAD_FILTER_BILINEAR;
+            vr.quality = IVP_LOAD_QUALITY_NORMAL;
+            vr.flags = IVP_LOAD_VIEW_NO_CACHE | IVP_LOAD_VIEW_ALLOW_UPSCALE;
+            vr.view_id = 1;
+            return view(vr, pixels, meta);
+        };
+        const imageloader::view_compose::Stats before_alpha =
+            imageloader::view_compose::GetStats();
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+        std::vector<uint8_t> cpu_alpha;
+        IvpLoadViewInfo cpu_alpha_meta{};
+        Check(render_alpha(cpu_alpha, cpu_alpha_meta) == IVP_STATUS_OK,
+            "the upscaled alpha view renders on the CPU");
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+        std::vector<uint8_t> gpu_alpha;
+        IvpLoadViewInfo gpu_alpha_meta{};
+        Check(render_alpha(gpu_alpha, gpu_alpha_meta) == IVP_STATUS_OK,
+            "the same view renders with the compose pass on BILINEAR");
+        const imageloader::view_compose::Stats alpha_stats =
+            imageloader::view_compose::GetStats();
+        int alpha_worst = 0;
+        size_t alpha_diff = 0;
+        diff_frames(cpu_alpha, gpu_alpha, alpha_worst, alpha_diff);
+        // The reference must actually carry transparent coverage, otherwise the
+        // alpha divide was never exercised and this comparison proves nothing.
+        std::set<int> alpha_values;
+        for (size_t i = 3; i < cpu_alpha.size(); i += 4)
+            alpha_values.insert(static_cast<int>(cpu_alpha[i]));
+        std::printf("gpu view compose alpha upscale: frames %llu, worst %d, "
+                    "%zu bytes differ, %zu alpha levels (cpu %u us, gpu %u us)\n",
+            static_cast<unsigned long long>(alpha_stats.frames - before_alpha.frames),
+            alpha_worst, alpha_diff, alpha_values.size(),
+            cpu_alpha_meta.elapsed_us, gpu_alpha_meta.elapsed_us);
+        Check(alpha_stats.frames > before_alpha.frames,
+            "the alpha upscale took the compose pass");
+        Check(alpha_values.size() >= 8,
+            "the alpha reference really varies across the frame");
+        Check(alpha_worst <= 1,
+            "the alpha-weighted bilinear kernel stays within one code value");
+        Check((gpu_alpha_meta.flags & IVP_LOAD_INFO_PARTIAL) == 0,
+            "a composed alpha frame reports itself complete");
+
         _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "");
+        uint32_t alpha_close = alpha_compose_handle;
+        IvpConfigBlob alpha_blob{};
+        alpha_blob.kind = IVP_LOAD_CONFIG_CLOSE;
+        alpha_blob.size = sizeof(alpha_close);
+        alpha_blob.data = &alpha_close;
+        Call(session, IVP_LOAD_CLOSE, alpha_blob, nullptr, 0, gr);
+        std::filesystem::remove(alpha_compose_path);
 
         uint32_t gh = gpu_inst.handle;
         IvpConfigBlob gpu_close{};

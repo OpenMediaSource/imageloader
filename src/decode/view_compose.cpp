@@ -70,15 +70,23 @@ namespace imageloader
 #ifdef IMAGELOADER_HAS_D3D12
             using Microsoft::WRL::ComPtr;
 
-            // The shader the CPU kernel's NEAREST branch transcribes. Everything
-            // is integer except the sample position, and the position uses the
-            // same (px + 0.5) / out * length mapping; `int sx` truncates toward
-            // zero, which is floor for the non-negative values the bounds check
-            // lets through -- the same floor the CPU kernel takes, so a sample
-            // that lands exactly on an integer boundary lands on the same texel
-            // on both sides. (The probe showed what happens when the shader
-            // nudges the coordinate with an epsilon instead: at an exact 2x
-            // downscale the two sides disagree by one column. Don't add one.)
+            // The shader the CPU kernel's two landed branches transcribe. The
+            // sample position uses the same (px + 0.5) / out * length mapping;
+            // `(int)sx` truncates toward zero, which is floor for the
+            // non-negative values the bounds check lets through -- the same floor
+            // the CPU kernel takes, so a sample that lands exactly on an integer
+            // boundary lands on the same texel on both sides. (The probe showed
+            // what happens when the shader nudges the coordinate with an epsilon
+            // instead: at an exact 2x downscale the two sides disagree by one
+            // column. Don't add one.)
+            //
+            // NEAREST (`filter == 1`) is a texel copy on both sides. BILINEAR
+            // (`filter == 2`) reproduces SampleGrid's four-tap kernel: the same
+            // clamp-to-level-edge taps, the same weights from `sx - 0.5`, and --
+            // the part a hardware sampler cannot do -- the alpha-weighted
+            // normalisation `sum(rgb * w * a) / sum(w * a)`. Radii do not enter:
+            // this is the enlarge kernel, the AREA box filter for shrinking is
+            // still CPU-only.
             const char* kComposeShader = R"(
 RWTexture2D<float4> dst : register(u0);
 Texture2D<float4> src : register(t0);
@@ -103,6 +111,29 @@ cbuffer Params : register(b0)
     uint filter;
     uint pad;
 };
+
+// The CPU kernel quantises to 16 bits and the RGBA8 writer then drops the low
+// byte (`pixel.r >> 8`), so the shader has to run the same two steps. A plain
+// round(v * 255) puts its threshold a hair elsewhere and would disagree on
+// interpolated pixels that sit right on a boundary.
+float Quantize8(float value)
+{
+    float v16 = min(65535.0, floor(value * 65535.0 + 0.5));
+    return (float)((uint)v16 >> 8) * (1.0 / 255.0);
+}
+
+// A tap outside the atlas is a tile this frame does not hold: the CPU kernel
+// weights it by its alpha, so returning zero is what it does too. The region is
+// a tile-aligned rect with a 2-pixel margin, so a bilinear tap one pixel outside
+// the view rect is still inside it -- this is a guard, not a common path.
+float4 Tap(int gx, int gy)
+{
+    int ix = gx - (int)region_x;
+    int iy = gy - (int)region_y;
+    if (ix < 0 || iy < 0 || ix >= (int)atr_w || iy >= (int)atr_h)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    return src.Load(int3(ix, iy, 0));
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -141,6 +172,56 @@ void main(uint3 id : SV_DispatchThreadID)
         !(sx < (float)level_w) || !(sy < (float)level_h))
     {
         dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    if (filter == 2)
+    {
+        float fx = sx - 0.5;
+        float fy = sy - 0.5;
+        int x0 = (int)floor(fx);
+        int y0 = (int)floor(fy);
+        float ax = fx - (float)x0;
+        float ay = fy - (float)y0;
+        int x_max = (int)level_w - 1;
+        int y_max = (int)level_h - 1;
+        int cx0 = clamp(x0, 0, x_max);
+        int cx1 = clamp(x0 + 1, 0, x_max);
+        int cy0 = clamp(y0, 0, y_max);
+        int cy1 = clamp(y0 + 1, 0, y_max);
+        // A sample that lands on a texel centre (the 100 % pan, where AUTO picks
+        // BILINEAR with a footprint of exactly 1) is a copy on the CPU as well:
+        // three taps weigh nothing and the division is exact. Copying here makes
+        // that case bit-exact instead of merely inside a rounding step.
+        if (ax == 0.0 && ay == 0.0)
+        {
+            int ix = cx0 - (int)region_x;
+            int iy = cy0 - (int)region_y;
+            if (ix < 0 || iy < 0 || ix >= (int)atr_w || iy >= (int)atr_h)
+            {
+                dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+                return;
+            }
+            dst[id.xy] = src.Load(int3(ix, iy, 0));
+            return;
+        }
+        float4 p00 = Tap(cx0, cy0);
+        float4 p10 = Tap(cx1, cy0);
+        float4 p01 = Tap(cx0, cy1);
+        float4 p11 = Tap(cx1, cy1);
+        float4 wgt = float4((1.0 - ax) * (1.0 - ay), ax * (1.0 - ay),
+            (1.0 - ax) * ay, ax * ay);
+        float4 sw = wgt * float4(p00.a, p10.a, p01.a, p11.a);
+        float3 sum_rgb = p00.rgb * sw.x + p10.rgb * sw.y +
+            p01.rgb * sw.z + p11.rgb * sw.w;
+        float sum_a = sw.x + sw.y + sw.z + sw.w;
+        if (sum_a <= 0.0)
+        {
+            dst[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        float3 colour = sum_rgb / sum_a;
+        dst[id.xy] = float4(Quantize8(colour.r), Quantize8(colour.g),
+            Quantize8(colour.b), Quantize8(sum_a));
         return;
     }
     int ix = (int)sx - (int)region_x;
@@ -543,10 +624,11 @@ void main(uint3 id : SV_DispatchThreadID)
                 const uint32_t atr_h = request.region_height;
                 // The atlas footprint is exactly the region, no padding: the
                 // region is tile-aligned and the tiles fetched for the view carry
-                // a 2-pixel margin (RenderView's `margin`), so the nearest sample
-                // can never leave it. A pixel that does land outside is written
-                // as transparent black by the shader, matching SampleGrid's
-                // bounds test.
+                // a 2-pixel margin (RenderView's `margin`), so neither the nearest
+                // sample nor a bilinear tap one pixel outside the view rect can
+                // leave it. A pixel that does land outside is written as
+                // transparent black by the shader, matching SampleGrid's bounds
+                // test.
                 if (FAILED(EnsureTexture(*this, atlas, atlas_w, atlas_h, atr_w,
                         atr_h, DXGI_FORMAT_R8G8B8A8_UNORM,
                         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)))
@@ -563,8 +645,18 @@ void main(uint3 id : SV_DispatchThreadID)
                     error = "compose target";
                     return false;
                 }
-                const uint64_t atlas_row_pitch =
-                    static_cast<uint64_t>(atlas_w) * 4;
+                // A placed footprint's RowPitch has to be a multiple of
+                // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, which a region width that
+                // is not a multiple of 64 pixels never gives on its own (a 3x1
+                // level is 12 bytes a row). The padding is dead bytes between
+                // rows; the copy still moves exactly `region_width` texels.
+                const auto align_pitch = [](uint64_t bytes) {
+                    return (bytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
+                        ~static_cast<uint64_t>(
+                            D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+                };
+                const uint64_t atlas_row_pitch = align_pitch(
+                    static_cast<uint64_t>(atlas_w) * 4);
                 if (FAILED(EnsureBuffer(*this, upload, upload_bytes,
                         atlas_row_pitch * atlas_h, D3D12_HEAP_TYPE_UPLOAD,
                         D3D12_RESOURCE_STATE_GENERIC_READ, &upload_ptr, error)))
@@ -574,8 +666,9 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 const uint64_t out_row_bytes =
                     static_cast<uint64_t>(request.out_width) * 4;
+                const uint64_t out_row_pitch = align_pitch(out_row_bytes);
                 if (FAILED(EnsureBuffer(*this, readback, readback_bytes,
-                        out_row_bytes * request.out_height,
+                        out_row_pitch * request.out_height,
                         D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
                         &readback_ptr, error)))
                 {
@@ -751,7 +844,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 frame.PlacedFootprint.Footprint.Height = request.out_height;
                 frame.PlacedFootprint.Footprint.Depth = 1;
                 frame.PlacedFootprint.Footprint.RowPitch =
-                    static_cast<UINT>(out_row_bytes);
+                    static_cast<UINT>(out_row_pitch);
                 D3D12_TEXTURE_COPY_LOCATION target_copy{};
                 target_copy.pResource = target.Get();
                 target_copy.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -789,7 +882,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 for (uint32_t row = 0; row < request.out_height; ++row)
                 {
                     std::memcpy(dst + static_cast<size_t>(row) * request.dst_stride,
-                        readback_ptr + static_cast<size_t>(row) * out_row_bytes,
+                        readback_ptr + static_cast<size_t>(row) * out_row_pitch,
                         static_cast<size_t>(out_row_bytes));
                 }
                 return true;
@@ -843,8 +936,11 @@ void main(uint3 id : SV_DispatchThreadID)
             };
             if (!Enabled())
                 return reject("gpu view compose is off");
-            if (request.filter != IVP_LOAD_FILTER_NEAREST)
-                return reject("filter is not NEAREST");
+            if (request.filter != IVP_LOAD_FILTER_NEAREST &&
+                request.filter != IVP_LOAD_FILTER_BILINEAR)
+            {
+                return reject("filter is not NEAREST or BILINEAR");
+            }
             if (request.out_format != IVP_FORMAT_RGBA8)
                 return reject("output is not RGBA8");
             if (request.tile_format != IVP_FORMAT_RGBA8)
@@ -884,11 +980,15 @@ void main(uint3 id : SV_DispatchThreadID)
                 static_cast<double>(request.out_width) * request.out_height * 4.0;
             const double move_ns =
                 (static_cast<double>(covered_bytes) + out_bytes) / 2.5;
-            // 4.7 ns per output pixel: the measured 1:1 4K nearest kernel
-            // (39 ms / 8.3 Mpx). It is a per-pixel cost, so it is what grows when
-            // the frame gets taller, which is the trade this test is making.
+            // Per output pixel: 4.7 ns for NEAREST (a texel copy, 39 ms over
+            // 8.3 Mpx at 1:1) and about 35 ns for BILINEAR (four taps, four tile
+            // lookups, double-precision accumulation: 292 ms over the same 8.3
+            // Mpx, §8.4.1). The bilinear figure is taken a little low here on
+            // purpose -- underestimating the kernel leaves the frame on the CPU,
+            // which is the harmless direction to be wrong in.
             const double cpu_ns =
-                static_cast<double>(request.out_width) * request.out_height * 4.7;
+                static_cast<double>(request.out_width) * request.out_height *
+                (request.filter == IVP_LOAD_FILTER_BILINEAR ? 30.0 : 4.7);
             const double overhead_ns = 1.5e6;
             return cpu_ns > move_ns + overhead_ns;
         }
