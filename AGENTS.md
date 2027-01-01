@@ -63,7 +63,7 @@ ImageViewer 宿主
 - HEIF/AVIF 容器在 `src/format_isobmff.*`：`PROBE`/`OPEN` 只解析 ISOBMFF（`ftyp`/`meta`/`iinf`/`iloc`/`iref`/`iprp`/`idat`/`mdat`），不解像素；支持非 grid 单帧、grid（cell 映射为 level tile，边缘按输出尺寸裁剪）、`auxl` alpha 合并、`iloc` v0/v1、`hvcC`/`av1C`。`clap`/`irot`/`imir`、受保护 item、`construction_method=2`、序列/动图、非 alpha/缺失/重复辅助项、grid 载荷尾随字节与尺寸不匹配必须明确拒绝；`thmb` 已当预览层接入（level 1、`NO_RANDOM_ACCESS | PREVIEW_AVAILABLE`、源标志 `NATIVE_PYRAMID | PREVIEW_AVAILABLE`；缩略项解不出、不小于主图或宽高比偏差超 2% 就跳过，不判坏文件）。所有 box 偏移/长度在分配前做 64 位溢出与文件边界校验。测试 fixture 为 `tests/data/avif_still.avif`、`tests/data/avif_grid_alpha.avif`，以及复用 `hevc_still.265` 构造的 HEIF。
 - 后端可用性走 `IDecodeBackend::Available()`：`BackendSet::Ordered()` 排序前剔除不可用后端，`HasAcceleratedCodec(codec)` 供 INFO 按本源各层 codec 判定 `IVP_LOAD_CAP_HARDWARE_DECODE`，`CanDecodePixels(codec)` 供单块适配器在 `OPEN` 前判断本构建是否有可用像素后端；新增后端要同时实现这些，不要绕过它们直接置能力位。
 - 畸形容器必须被有界拒绝，而不是先分配再失败：`FileReader::ReadVector` 先校验 `offset/size` 再 `resize`；TIFF 的目录链/SubIFD 用 visited 集合与 `depth < 8` 限深，`tiles_x*tiles_y*planes` 受 `kMaxIndexEntries` 约束，标签读取受 `kMaxTagBytes`、瓦片载荷受 `kMaxCompressedTileBytes`/`kMaxTilePayloadBytes` 约束。新增解析路径时沿用这些上限，不要在 `resize`/`assign` 之后再校验长度。
-- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，pin 在 `sdk-v1.5.0`、当前 `IVP_LOAD_CONTRACT_VERSION` **4**）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。契约 4 只把 `IvpLoadViewInfo` 原先的 `reserved` dword 定成 `decode_us`（取瓦片阶段的墙钟耗时，`elapsed_us - decode_us` 即采样+装配），结构体仍是 56 字节，所以宿主侧旧二进制读到的还是 0、不需要改代码。填写口径：`decode_us` 必须量**整个取瓦片阶段**（缓存查找 + 并行读取解码，墙上时间而非线程时间之和），并在 `decode_us > elapsed_us` 时钳到 `elapsed_us`，否则宿主会算出负的采样时间。
+- 契约头由 SDK 发布（`third_party/image-plugin-sdk/include/imageloader/loader_contract.h`，pin 在 `sdk-v1.5.0` 之后的主线 `feb2480`——**尚未打 tag**，当前 `IVP_LOAD_CONTRACT_VERSION` **4**）；本仓库不持有副本，也不得再建 `include/imageloader/`。契约需要改字段时，先在 SDK 侧追加并升 `IVP_LOAD_CONTRACT_VERSION`，本仓库只跟着升 pin。契约 4 只把 `IvpLoadViewInfo` 原先的 `reserved` dword 定成 `decode_us`（取瓦片阶段的墙钟耗时，`elapsed_us - decode_us` 即采样+装配），结构体仍是 56 字节，所以宿主侧旧二进制读到的还是 0、不需要改代码。填写口径：`decode_us` 必须量**整个取瓦片阶段**（缓存查找 + 并行读取解码，墙上时间而非线程时间之和），并在 `decode_us > elapsed_us` 时钳到 `elapsed_us`，否则宿主会算出负的采样时间。
 - 许可证策略待定，当前构建不含许可门禁（与 imagegl-plugin 的 licchk 门禁不同，不要假设存在）；`third_party/stb` 随附 stb 许可证。
 
 ## 目录速览
@@ -135,7 +135,7 @@ cmake/aarch64-linux-gnu.cmake    Linux arm64 交叉工具链
 scripts/build_windows.cmd        Visual Studio 2022 本地构建
 scripts/build_dav1d.cmake        dav1d 静态库构建入口（`cmake -P`，内部驱动 meson + ninja；AVIF/AV1 需要）
 .github/workflows/ci.yml         三平台编译门禁 + 测试
-third_party/image-plugin-sdk     SDK 子模块（pin sdk-v1.5.0；契约头 include/imageloader/loader_contract.h 在这里）
+third_party/image-plugin-sdk     SDK 子模块（pin `feb2480`，sdk-v1.5.0 之后的主线、未打 tag；契约头 include/imageloader/loader_contract.h 在这里）
 third_party/libde265             HEVC 软件解码子模块（pin v1.1.3）
 third_party/dav1d                AV1 软件解码子模块（pin 1.5.5）
 third_party/openjpeg             JPEG 2000 软件解码子模块（pin v2.5.3，直接引用上游 uclouvain/openjpeg）
