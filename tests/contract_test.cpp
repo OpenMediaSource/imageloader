@@ -59,7 +59,7 @@ int main()
         }
     }
 
-    Check(IVP_LOAD_CONTRACT_VERSION == 3, "contract version is 3");
+    Check(IVP_LOAD_CONTRACT_VERSION == 4, "contract version is 4");
     Check(std::strcmp(IVP_LOAD_PRODUCT, "imageloader-plugin") == 0, "product tag");
 
     // Host budgets travel in append-only structs; the sizes are part of the wire

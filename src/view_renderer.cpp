@@ -836,6 +836,12 @@ namespace imageloader
         uint64_t source_bytes = 0;
         bool partial = false;
 
+        // What the tile-acquisition phase cost, as wall time: this is the number
+        // the host needs to separate "still paying for decode" from "paying for
+        // resampling" (info.decode_us), and it is wall time rather than summed
+        // thread time because the workers overlap.
+        uint32_t decode_us = 0;
+
         struct TileSlot
         {
             uint32_t tx = 0;
@@ -900,6 +906,7 @@ namespace imageloader
             ~PinGuard() { source.UnpinTiles(keys); }
         } pin_guard{source, pinned};
 
+        const auto decode_start = std::chrono::steady_clock::now();
         if (!slots.empty())
         {
             // Every worker owns exactly one slot, so decoding needs no lock; the
@@ -969,6 +976,12 @@ namespace imageloader
                 target.emplace(AlignTileKey(slot.tx, slot.ty),
                     std::move(slot.tile));
             }
+        }
+        {
+            const uint64_t us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - decode_start).count());
+            decode_us = us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us);
         }
 
         LevelGrid coarse_grid;
@@ -1322,7 +1335,11 @@ namespace imageloader
         info.tiles_missing = missing;
         info.elapsed_us = us > UINT32_MAX ? UINT32_MAX
                                           : static_cast<uint32_t>(us);
-        info.reserved = 0;
+        // Acquiring tiles versus everything after it: the sampling, blending and
+        // assembly of the frame are elapsed_us - decode_us. Clamped, since a
+        // clock that reads coarse on a tiny frame must not produce a negative
+        // implied sample time for the host.
+        info.decode_us = decode_us > info.elapsed_us ? info.elapsed_us : decode_us;
         return IVP_STATUS_OK;
     }
 

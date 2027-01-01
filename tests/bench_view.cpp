@@ -753,6 +753,7 @@ int main(int argc, char** argv)
 
             _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
             std::vector<double> cpu_ms;
+            std::vector<double> cpu_decode_ms;
             ViewResult cpu_view;
             std::vector<uint8_t> cpu_frame;
             for (uint32_t r = 0; r < opts.compose_reps; ++r)
@@ -762,12 +763,15 @@ int main(int argc, char** argv)
                 if (cpu_view.status != IVP_STATUS_OK)
                     break;
                 cpu_ms.push_back(static_cast<double>(cpu_view.micros) / 1000.0);
+                cpu_decode_ms.push_back(
+                    static_cast<double>(cpu_view.info.decode_us) / 1000.0);
             }
 
             _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
             const imageloader::view_compose::Stats before =
                 imageloader::view_compose::GetStats();
             std::vector<double> gpu_ms;
+            std::vector<double> gpu_decode_ms;
             ViewResult gpu_view;
             std::vector<uint8_t> gpu_frame;
             for (uint32_t r = 0; r < opts.compose_reps; ++r)
@@ -777,6 +781,8 @@ int main(int argc, char** argv)
                 if (gpu_view.status != IVP_STATUS_OK)
                     break;
                 gpu_ms.push_back(static_cast<double>(gpu_view.micros) / 1000.0);
+                gpu_decode_ms.push_back(
+                    static_cast<double>(gpu_view.info.decode_us) / 1000.0);
             }
             const imageloader::view_compose::Stats after =
                 imageloader::view_compose::GetStats();
@@ -810,6 +816,8 @@ int main(int argc, char** argv)
             // makes front()/back() the spread the median came out of.
             std::sort(cpu_ms.begin(), cpu_ms.end());
             std::sort(gpu_ms.begin(), gpu_ms.end());
+            const double cpu_dec = median_of(cpu_decode_ms);
+            const double gpu_dec = median_of(gpu_decode_ms);
             const double cpu_med = median_of(cpu_ms);
             const double gpu_med = median_of(gpu_ms);
             char label[32] = {};
@@ -823,6 +831,13 @@ int main(int argc, char** argv)
                 std::printf("  spread (n=%u): cpu %.2f .. %.2f, gpu %.2f .. %.2f ms\n",
                     opts.compose_reps, cpu_ms.front(), cpu_ms.back(), gpu_ms.front(),
                     gpu_ms.back());
+            // decode_us is the tile-acquisition phase as the plugin reports it, so
+            // the remainder is sampling; a negative remainder would mean the two
+            // clocks disagree, hence the clamp rather than a signed number.
+            std::printf("  split: cpu decode %.2f + sample %.2f, gpu decode %.2f + "
+                        "sample %.2f ms\n",
+                cpu_dec, std::max(0.0, cpu_med - cpu_dec), gpu_dec,
+                std::max(0.0, gpu_med - gpu_dec));
         }
         _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "");
     }
