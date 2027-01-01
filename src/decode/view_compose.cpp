@@ -1064,13 +1064,22 @@ void main(uint3 id : SV_DispatchThreadID)
         bool WorthIt(const Request& request, uint64_t covered_bytes)
         {
             // Two transfers the CPU kernel does not pay (tiles up, frame back)
-            // against the taps it does. 2.5 GB/s is the read-back floor measured
-            // on the 4K path (§9), well under what the probe actually reached, so
-            // this errs toward keeping a frame on the CPU.
+            // against the taps it does. A seven-point sweep of 1:1 windows on the
+            // 4K source (0.9 / 2.1 / 3.7 / 8.3 / 14.7 / 23.0 / 33.2 MB frames)
+            // fits t = 0.683 ms/MB x frame + 1.42 ms, i.e. 2.9 GB/s steady and
+            // 1.4 ms of dispatch, barrier and map -- see §8.4.1. This keeps
+            // 2.5 GB/s and 1.5 ms anyway: the fit's residuals run to +-1.7 ms and
+            // a pessimistic rate leaves the frame on the CPU, which is the
+            // harmless direction to be wrong in. The two disagree by about 15 %,
+            // so a decision either side of the line is a frame that costs the
+            // same both ways.
+            constexpr double kTransferGbPerSec = 2.5;
+            constexpr double kFixedOverheadNs = 1.5e6;
             const double out_bytes =
                 static_cast<double>(request.out_width) * request.out_height * 4.0;
             const double move_ns =
-                (static_cast<double>(covered_bytes) + out_bytes) / 2.5;
+                (static_cast<double>(covered_bytes) + out_bytes) /
+                kTransferGbPerSec;
             // Per output pixel: 4.7 ns for NEAREST (a texel copy, 39 ms over
             // 8.3 Mpx at 1:1) and about 38 ns for BILINEAR -- 378.9 ms over the
             // same 8.3 Mpx at 1:1 on this machine, 35 ns over 4.2 Mpx (§8.4.1).
@@ -1095,7 +1104,7 @@ void main(uint3 id : SV_DispatchThreadID)
             const double cpu_ns =
                 static_cast<double>(request.out_width) * request.out_height *
                 per_pixel_ns;
-            const double overhead_ns = 1.5e6;
+            const double overhead_ns = kFixedOverheadNs;
             return cpu_ns > move_ns + overhead_ns;
         }
 
