@@ -1062,7 +1062,7 @@ src/viewport_renderer.cpp/.h    选层、覆盖计算、GPU 采样/缩放/色彩
 src/tile_cache.cpp/.h           GPU 纹理 LRU + CPU 瓦片/回读缓存与统计
 src/thread_pool.cpp/.h          解码、预取与拷贝调度
 shaders/                        视口采样、缩放、YUV→RGB、格式转换着色器
-third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.4.0（契约头在此）
+third_party/image-plugin-sdk    SDK 子模块，pin 到 sdk-v1.6.0（契约头在此）
 ```
 
 构建约束（与 `imagegl-plugin` 保持一致）：C++17、CMake ≥ 3.16、MSVC 使用静态 CRT `/MT`、`/utf-8 /W3`；子模块未检出时在 configure 阶段用 `FATAL_ERROR` 明确提示 `git submodule update --init --recursive`，不要留到链接期报缺符号。Windows 首版构建可选启用 D3D12 后端；未启用或非 Windows 平台编译 CPU 路径与空后端桩，保证同一套契约可构建。第三方格式/解码库按阶段用 CMake 选项启用（JPEG/Deflate → J2K/HTJ2K → JXL/AVIF/HEIF），未启用时 `PROBE`/`OPEN` 明确回报不支持，不留半链接状态；发布包附带对应 LICENSE 与专利说明。

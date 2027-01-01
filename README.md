@@ -298,7 +298,7 @@ third_party/openjpeg          JPEG 2000 软件解码子模块（pin v2.5.3）
 third_party/openjph           HTJ2K 软件解码子模块（pin 0.33.0）
 third_party/libjxl            JPEG XL 软件解码子模块（pin v0.11.1，嵌套 brotli/highway/skcms）
 third_party/zlib              zlib 子模块（pin v1.3.1，系统无 zlib 时的 TIFF Deflate 兜底）
-third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.5.0，加载契约来自这里）
+third_party/image-plugin-sdk  SDK 子模块（pin sdk-v1.6.0，加载契约来自这里）
 docs/design.md                设计文档（契约、数据模型、解码与视口管线）
 ```
 
@@ -306,7 +306,7 @@ docs/design.md                设计文档（契约、数据模型、解码与�
 
 ```bash
 git submodule add https://github.com/OpenMediaSource/image-plugin-sdk.git third_party/image-plugin-sdk
-cd third_party/image-plugin-sdk && git checkout sdk-v1.5.0
+cd third_party/image-plugin-sdk && git checkout sdk-v1.6.0
 ```
 
 HEVC 的 libde265（`third_party/libde265`，pin `v1.1.3`）、AV1 的 dav1d（`third_party/dav1d`，pin `1.5.5`）、JPEG 2000 的 OpenJPEG（`third_party/openjpeg`，pin `v2.5.3`，直接引用上游 `uclouvain/openjpeg`，不 fork）、HTJ2K 的 OpenJPH（`third_party/openjph`，pin `0.33.0`，直接引用上游 `aous72/OpenJPH`，不 fork）与 JPEG XL 的 libjxl（`third_party/libjxl`，pin `v0.11.1`，直接引用上游 `libjxl/libjxl`，不 fork；嵌套 brotli/highway/skcms 必须一起初始化）也是子模块；zlib（`third_party/zlib`，pin `v1.3.1`，直接引用上游 `madler/zlib`，不 fork）同样是子模块，只在系统没有 zlib 时启用（Windows 恒走这条路径），因此 `git submodule update --init --recursive` 之后 TIFF Deflate 即可用；dav1d 是 meson 工程，首次构建前运行 `scripts/build_dav1d.cmake` 生成静态库。OpenJPEG、OpenJPH 与 libjxl 都在其子目录里以 `add_subdirectory` 构建，configure 期间临时把 `CMAKE_TRY_COMPILE_TARGET_TYPE` 设为 `STATIC_LIBRARY`（否则 OpenJPEG 的 `check_include_file` 会在本机卡在 try_compile 链接上），并强制 `BUILD_SHARED_LIBS=OFF`；OpenJPH 额外关掉命令行工具、TIFF 支持、测试与 stream expander，libjxl 额外关掉 tools/viewers/examples/benchmark/manpages/doxygen/JNI/sjpeg/OpenEXR/JPEGLI 与 JPEG 重压缩。zlib 不走它的 CMakeLists（那一步会把子模块里被跟踪的 `zconf.h` 改名成 `zconf.h.included` 再生成一份，等于永久弄脏第三方目录），改由顶层 CMake 以 `imageloader_zlib` 静态目标直接编译它的源文件并 `add_library(ZLIB::ZLIB ALIAS ...)`，头文件用子模块自带的 `zconf.h`；`/W0` 让 vendored C 代码不受本项目的告警等级约束。宿主与插件必须 pin 同一个 SDK tag，否则握手会以明确的版本错误失败，而不是半工作状态。
