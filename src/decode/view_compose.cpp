@@ -1065,23 +1065,25 @@ void main(uint3 id : SV_DispatchThreadID)
             const double move_ns =
                 (static_cast<double>(covered_bytes) + out_bytes) / 2.5;
             // Per output pixel: 4.7 ns for NEAREST (a texel copy, 39 ms over
-            // 8.3 Mpx at 1:1) and about 35 ns for BILINEAR (four taps, four tile
-            // lookups, double-precision accumulation: 292 ms over the same 8.3
-            // Mpx, §8.4.1). The figures are taken a little low on purpose --
-            // underestimating the kernel leaves the frame on the CPU, which is
-            // the harmless direction to be wrong in. AREA is per tap instead of
-            // per pixel: one multiply-add and one cursor step each, and the tap
-            // count is the footprint.
+            // 8.3 Mpx at 1:1) and about 38 ns for BILINEAR -- 378.9 ms over the
+            // same 8.3 Mpx at 1:1 on this machine, 35 ns over 4.2 Mpx (§8.4.1).
+            // AREA is per tap instead of per pixel: one multiply-add plus one
+            // cursor step, measured at 9-10 ns on this CPU across three whole-
+            // image shrinks (4x4 and 8x8 at 4K, 4x4 at 2048). Both used to be
+            // priced below their measurement on purpose -- underestimating the
+            // kernel leaves the frame on the CPU, which is the harmless direction
+            // to be wrong in -- but at 2.5x the real cost that stopped being
+            // conservative and started declining frames the pass would have won.
             double per_pixel_ns = 4.7;
             if (request.filter == IVP_LOAD_FILTER_BILINEAR)
             {
-                per_pixel_ns = 30.0;
+                per_pixel_ns = 40.0;
             }
             else if (request.filter == IVP_LOAD_FILTER_AREA)
             {
                 const double taps = std::max(1.0, request.fw_x) *
                     std::max(1.0, request.fw_y);
-                per_pixel_ns = std::min(4096.0, taps) * 4.0;
+                per_pixel_ns = std::min(4096.0, taps) * 10.0;
             }
             const double cpu_ns =
                 static_cast<double>(request.out_width) * request.out_height *
