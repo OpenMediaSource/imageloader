@@ -874,11 +874,18 @@ void main(uint3 id : SV_DispatchThreadID)
                 constants[6] = request.rotation;
                 constants[7] = (request.flip_x ? 1u : 0u) |
                     (request.flip_y ? 2u : 0u);
-                // Rebase the mapping onto the atlas: the shader only ever sees
-                // region-local coordinates.
+                // Level coordinates, not atlas ones: the shader's Tap() is what
+                // subtracts the region origin, and its bounds test compares the
+                // sample against level_width/height. Handing it a rebased rect
+                // makes it subtract the origin twice -- which zeroes the left
+                // `region_x` texels of the view and shifts the rest by the same
+                // amount. The bench's synthetic pattern is 256-periodic, so a
+                // shift equal to a whole tile count is invisible there; a centred
+                // 1920x1080 crop, whose origin is 192 px inside a tile, is what
+                // exposes it.
                 const float rect[4] = {
-                    static_cast<float>(request.lx0 - request.region_x),
-                    static_cast<float>(request.ly0 - request.region_y),
+                    static_cast<float>(request.lx0),
+                    static_cast<float>(request.ly0),
                     static_cast<float>(request.lw),
                     static_cast<float>(request.lh)};
                 std::memcpy(&constants[8], rect, sizeof(rect));

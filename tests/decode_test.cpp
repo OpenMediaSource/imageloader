@@ -1825,14 +1825,18 @@ int main()
         Check(Call(session, IVP_LOAD_OPEN, gpu_open, gb, 2, gr) == IVP_STATUS_OK,
             "the 2048x2048 source opens");
 
-        auto render_compose = [&](uint32_t filter, uint32_t dst_w, uint32_t dst_h,
-                                  uint32_t flags, std::vector<uint8_t>& pixels,
-                                  IvpLoadViewInfo& meta) -> IvpStatus {
+        auto render_compose_rect = [&](uint32_t filter, double src_x, double src_y,
+                                       double src_w, double src_h, uint32_t dst_w,
+                                       uint32_t dst_h, uint32_t flags,
+                                       std::vector<uint8_t>& pixels,
+                                       IvpLoadViewInfo& meta) -> IvpStatus {
             IvpLoadViewRequest vr{};
             vr.struct_size = sizeof(vr);
             vr.handle = gpu_inst.handle;
-            vr.src_width = 2048.0;
-            vr.src_height = 2048.0;
+            vr.src_x = src_x;
+            vr.src_y = src_y;
+            vr.src_width = src_w;
+            vr.src_height = src_h;
             vr.dst_width = dst_w;
             vr.dst_height = dst_h;
             vr.format = IVP_FORMAT_RGBA8;
@@ -1844,6 +1848,12 @@ int main()
             vr.flags = flags;
             vr.view_id = 1;
             return view(vr, pixels, meta);
+        };
+        auto render_compose = [&](uint32_t filter, uint32_t dst_w, uint32_t dst_h,
+                                  uint32_t flags, std::vector<uint8_t>& pixels,
+                                  IvpLoadViewInfo& meta) -> IvpStatus {
+            return render_compose_rect(filter, 0.0, 0.0, 2048.0, 2048.0, dst_w, dst_h,
+                flags, pixels, meta);
         };
         // Worst absolute step between a CPU frame and a composed one, and how
         // many bytes moved. The nearest case has to report 0/0; the bilinear
@@ -1966,6 +1976,44 @@ int main()
                 gpu_bilinear_meta.tiles_decoded ==
                     cpu_bilinear_meta.tiles_decoded,
             "a composed bilinear frame reports itself complete");
+
+        // A 1:1 window that does not start on a tile boundary. The whole-view case
+        // above cannot see an origin bug, because its region origin is 0 and both
+        // the shader's rect and its Tap() then agree by accident; with an origin
+        // inside a tile, subtracting it twice zeroes the left `region_x` texels of
+        // the frame and shifts everything else by the same amount. Source x 960
+        // puts the region origin at 768 (tile 3) and the offset at 192, which is
+        // not a whole tile -- a shift by a tile would hide in the 256-periodic
+        // synthetic pattern.
+        const imageloader::view_compose::Stats before_window =
+            imageloader::view_compose::GetStats();
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+        std::vector<uint8_t> cpu_window;
+        IvpLoadViewInfo cpu_window_meta{};
+        Check(render_compose_rect(IVP_LOAD_FILTER_BILINEAR, 960.0, 544.0, 1024.0,
+                512.0, 1024, 512, IVP_LOAD_VIEW_NO_CACHE, cpu_window,
+                cpu_window_meta) == IVP_STATUS_OK,
+            "a 1:1 window at an unaligned origin renders on the CPU");
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+        std::vector<uint8_t> gpu_window;
+        IvpLoadViewInfo gpu_window_meta{};
+        Check(render_compose_rect(IVP_LOAD_FILTER_BILINEAR, 960.0, 544.0, 1024.0,
+                512.0, 1024, 512, IVP_LOAD_VIEW_NO_CACHE, gpu_window,
+                gpu_window_meta) == IVP_STATUS_OK,
+            "the same window renders with the compose pass");
+        const imageloader::view_compose::Stats window_stats =
+            imageloader::view_compose::GetStats();
+        int window_worst = 0;
+        size_t window_diff = 0;
+        diff_frames(cpu_window, gpu_window, window_worst, window_diff);
+        std::printf("gpu view compose 1:1 window @960,544: frames %llu, worst %d, "
+                    "%zu bytes differ\n",
+            static_cast<unsigned long long>(window_stats.frames - before_window.frames),
+            window_worst, window_diff);
+        Check(window_stats.frames > before_window.frames,
+            "the unaligned 1:1 window took the compose pass");
+        Check(window_worst == 0 && window_diff == 0,
+            "a 1:1 window at an unaligned origin matches the CPU kernel exactly");
 
         // AREA is the shrinking kernel: 2048 to 512 is a 4x4 footprint, so every
         // output pixel integrates 16 taps against 262144 pixels -- both sides of

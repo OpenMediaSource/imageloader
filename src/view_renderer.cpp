@@ -1272,6 +1272,20 @@ namespace imageloader
                     if (view_compose::Compose(request, refs, dst, compose_error))
                     {
                         gpu_done = true;
+                        if (std::getenv("IMAGELOADER_D3D12_TRACE") != nullptr)
+                        {
+                            // The numbers the dispatch was given, so a frame that
+                            // differs from the CPU can be traced back to a rect or
+                            // an atlas origin instead of guessed at.
+                            std::fprintf(stderr,
+                                "imageloader: gpu view %ux%u filter %u region "
+                                "%u,%u %ux%u rect %.1f,%.1f %.1fx%.1f tiles %zu\n",
+                                request.out_width, request.out_height,
+                                request.filter, request.region_x, request.region_y,
+                                request.region_width, request.region_height,
+                                request.lx0, request.ly0, request.lw, request.lh,
+                                refs.size());
+                        }
                         // The dispatch cannot look at the gesture generation, so
                         // the check happens here: a frame that went stale while it
                         // was being composed is complete but no longer wanted, and
