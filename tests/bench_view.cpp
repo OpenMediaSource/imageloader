@@ -46,6 +46,13 @@ namespace
         // pass per tap whatever the output size, so shrinking further does not
         // make the kernel cheaper, only the frame smaller.
         std::vector<std::pair<uint32_t, uint32_t>> compose_sizes;
+        // Repeats per frame, reported as a median: one cold sample on this GPU
+        // swings by several ms, so a single number is not a baseline.
+        uint32_t compose_reps = 1;
+        // Keep the tile cache while composing. The frames then measure sampling
+        // only -- decode is out of the number -- which is the steady state a
+        // panned 1:1 view runs at.
+        bool compose_cache = false;
         std::string file;
     };
 
@@ -351,8 +358,11 @@ namespace
             "  --dst WxH       on-screen viewport (default 1920x1080)\n"
             "  --seed N        viewport placement seed (default 1)\n"
             "  --budget MiB    CPU cache budget to request from the plugin\n"
-            "  --compose WxH[,WxH..]  also measure the whole image shrunk into each\n"
+            "  --compose WxH[,WxH..]  also measure the whole image rendered into each\n"
             "                  frame, once with the GPU sampler off and once on\n"
+            "  --compose-reps N  repeat every compose frame N times, report the median\n"
+            "  --compose-cache keep the tile cache while composing, dropping one warm\n"
+            "                  frame: measures the sampling stage alone (steady state)\n"
             "  --file PATH     image path (default: temp)\n"
             "  --reuse         keep an existing image at --file\n"
             "  --keep          keep the generated image\n"
@@ -473,6 +483,21 @@ namespace
                     at = comma + 1;
                 }
             }
+            else if (arg == "--compose-reps")
+            {
+                const char* value = next("--compose-reps");
+                if (value == nullptr)
+                    return false;
+                const int reps = std::atoi(value);
+                if (reps < 1 || reps > 1000)
+                {
+                    std::printf("--compose-reps expects 1..1000\n");
+                    return false;
+                }
+                opts.compose_reps = static_cast<uint32_t>(reps);
+            }
+            else if (arg == "--compose-cache")
+                opts.compose_cache = true;
             else if (arg == "--keep")
                 opts.keep = true;
             else if (arg == "--no-cache")
@@ -670,49 +695,89 @@ int main(int argc, char** argv)
             ++failures;
     }
 
-    // The fixed compose item (design §8.4.1): the whole image shrunk into each
+    // The fixed compose item (design §8.4.1): the whole image rendered into each
     // requested frame, once with the GPU sampler off and once with it on. Fixed
     // rather than part of the random sweep so two runs are comparable, and meant
     // for a source of at least 4K -- below that the CPU kernel is not the cost
     // worth measuring. Several sizes because the interesting shape is the taper:
     // a whole-image shrink costs the CPU one pass per source pixel whatever the
     // output size, so a deeper zoom buys a smaller frame, not a cheaper kernel.
+    //
+    // Two knobs turn a single cold sample into a steady-state one: reps, to take
+    // a median instead of one number, and the tile cache, which strips the decode
+    // out and leaves only the sampling stage -- that is what a panned 1:1 view
+    // actually runs at, and it is the number to compare across kernel changes,
+    // whereas the cold number is the honest end-to-end figure.
     if (!opts.compose_sizes.empty())
     {
         const double w = static_cast<double>(opts.width);
         const double h = static_cast<double>(opts.height);
-        std::printf("\ncompose items: %ux%u whole image\n", opts.width, opts.height);
-        std::printf("%-12s %10s %10s %10s %7s %6s\n", "dst", "cpu ms", "gpu ms",
+        std::printf("\ncompose items: %ux%u whole image, %u rep%s, %s\n", opts.width,
+            opts.height, opts.compose_reps, opts.compose_reps == 1 ? "" : "s",
+            opts.compose_cache ? "tile cache on (steady state)"
+                               : "no cache (cold, decode included)");
+        std::printf("%-10s %9s %9s %8s %6s %6s\n", "dst", "cpu ms", "gpu ms",
             "speedup", "frames", "worst");
-        // One warm frame at the first size pays for the device, the PSO and the
-        // D3DCompile; none of that belongs to a per-frame number, and none of it
-        // depends on the output size.
-        bool warmed = false;
+
+        auto median_of = [](std::vector<double> samples) {
+            if (samples.empty())
+                return 0.0;
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+
+        // One warm frame at the first size, GPU on: it pays for the device, the
+        // PSO and the D3DCompile, and with the cache on it also fills the cache.
+        // Neither belongs to a steady-state number, and neither depends on the
+        // output size.
+        {
+            Options warm = opts;
+            warm.dst_width = opts.compose_sizes.front().first;
+            warm.dst_height = opts.compose_sizes.front().second;
+            warm.no_cache = !opts.compose_cache;
+            _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+            std::vector<uint8_t> warm_frame;
+            RenderView(session, handle, warm, 9201, 0.0, 0.0, w, h, warm_frame);
+        }
+
+        uint32_t request_id = 9210;
         for (const auto& size : opts.compose_sizes)
         {
             Options item = opts;
             item.dst_width = size.first;
             item.dst_height = size.second;
-            // No cache on either side, or the second run would sample the first
-            // one's viewport instead of doing the work again.
-            item.no_cache = true;
+            // With the cache on, the tiles survive between frames and a repeat
+            // measures the sampling; with it off every frame also re-decodes,
+            // which is why a repeat there is only worth it for the median.
+            item.no_cache = !opts.compose_cache;
+
             _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+            std::vector<double> cpu_ms;
+            ViewResult cpu_view;
             std::vector<uint8_t> cpu_frame;
-            const ViewResult cpu_view =
-                RenderView(session, handle, item, 9201, 0.0, 0.0, w, h, cpu_frame);
+            for (uint32_t r = 0; r < opts.compose_reps; ++r)
+            {
+                cpu_view = RenderView(session, handle, item, request_id++, 0.0, 0.0,
+                    w, h, cpu_frame);
+                if (cpu_view.status != IVP_STATUS_OK)
+                    break;
+                cpu_ms.push_back(static_cast<double>(cpu_view.micros) / 1000.0);
+            }
 
             _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
-            if (!warmed)
-            {
-                std::vector<uint8_t> warm_frame;
-                RenderView(session, handle, item, 9202, 0.0, 0.0, w, h, warm_frame);
-                warmed = true;
-            }
             const imageloader::view_compose::Stats before =
                 imageloader::view_compose::GetStats();
+            std::vector<double> gpu_ms;
+            ViewResult gpu_view;
             std::vector<uint8_t> gpu_frame;
-            const ViewResult gpu_view =
-                RenderView(session, handle, item, 9203, 0.0, 0.0, w, h, gpu_frame);
+            for (uint32_t r = 0; r < opts.compose_reps; ++r)
+            {
+                gpu_view = RenderView(session, handle, item, request_id++, 0.0, 0.0,
+                    w, h, gpu_frame);
+                if (gpu_view.status != IVP_STATUS_OK)
+                    break;
+                gpu_ms.push_back(static_cast<double>(gpu_view.micros) / 1000.0);
+            }
             const imageloader::view_compose::Stats after =
                 imageloader::view_compose::GetStats();
 
@@ -741,15 +806,23 @@ int main(int argc, char** argv)
                         gpu_view.error.c_str());
                 }
             }
-            const double cpu_ms = static_cast<double>(cpu_view.micros) / 1000.0;
-            const double gpu_ms = static_cast<double>(gpu_view.micros) / 1000.0;
+            // median_of took copies, so the samples survive: sorting them in place
+            // makes front()/back() the spread the median came out of.
+            std::sort(cpu_ms.begin(), cpu_ms.end());
+            std::sort(gpu_ms.begin(), gpu_ms.end());
+            const double cpu_med = median_of(cpu_ms);
+            const double gpu_med = median_of(gpu_ms);
             char label[32] = {};
             std::snprintf(label, sizeof(label), "%ux%u", size.first, size.second);
-            std::printf("%-12s %10.2f %10.2f %9.2fx %7llu %6d  (%zu B differ%s%s)\n",
-                label, cpu_ms, gpu_ms, gpu_ms > 0.0 ? cpu_ms / gpu_ms : 0.0,
+            std::printf("%-10s %9.2f %9.2f %7.2fx %6llu %6d  (%zu B differ%s%s)\n",
+                label, cpu_med, gpu_med, gpu_med > 0.0 ? cpu_med / gpu_med : 0.0,
                 static_cast<unsigned long long>(after.frames - before.frames),
                 worst, differing, after.fallbacks > before.fallbacks ? ", " : "",
                 after.fallbacks > before.fallbacks ? "fell back" : "");
+            if (opts.compose_reps > 1 && !cpu_ms.empty() && !gpu_ms.empty())
+                std::printf("  spread (n=%u): cpu %.2f .. %.2f, gpu %.2f .. %.2f ms\n",
+                    opts.compose_reps, cpu_ms.front(), cpu_ms.back(), gpu_ms.front(),
+                    gpu_ms.back());
         }
         _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "");
     }
