@@ -733,6 +733,7 @@ if(IMAGELOADER_BUILD_BENCH)
     add_executable(imageloader_bench tests/bench_view.cpp)
     target_include_directories(imageloader_bench PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/decode
     )
     target_link_libraries(imageloader_bench PRIVATE imageloader_core ImagePluginSdk)
     if(ZLIB_FOUND)

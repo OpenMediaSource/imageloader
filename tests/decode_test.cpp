@@ -2006,6 +2006,62 @@ int main()
                 gpu_area_meta.tiles_decoded == cpu_area_meta.tiles_decoded,
             "a composed AREA frame reports itself complete");
 
+        // AREA's second gate, pinned at the API: SampleGrid only takes its box
+        // path for a footprint wider than one pixel and no wider than 32 taps, and
+        // falls through to the bilinear kernel for everything else. If the pass
+        // accepted those shapes it would compute a box the CPU would not have --
+        // a disagreement, not a speed-up -- so the two rejections and the one
+        // acceptance are asserted here instead of being left to a fixture that
+        // happens to land on the right side.
+        {
+            imageloader::view_compose::Request area_gate;
+            area_gate.level_width = 2048;
+            area_gate.level_height = 2048;
+            area_gate.out_width = 512;
+            area_gate.out_height = 512;
+            area_gate.region_width = 2048;
+            area_gate.region_height = 2048;
+            area_gate.lw = 2048.0;
+            area_gate.lh = 2048.0;
+            area_gate.filter = IVP_LOAD_FILTER_AREA;
+            area_gate.out_format = IVP_FORMAT_RGBA8;
+            area_gate.tile_format = IVP_FORMAT_RGBA8;
+            area_gate.dst_stride = 512u * 4u;
+
+            std::string gate_reason;
+            area_gate.fw_x = 1.0;
+            area_gate.fw_y = 1.0;
+            Check(!imageloader::view_compose::Supported(area_gate, &gate_reason) &&
+                    gate_reason.find("footprint") != std::string::npos,
+                "AREA at a 1:1 footprint is refused, not boxed");
+
+            area_gate.fw_x = 64.0;
+            area_gate.fw_y = 64.0;
+            Check(!imageloader::view_compose::Supported(area_gate, &gate_reason),
+                "AREA wider than 32 taps per axis is refused");
+
+            area_gate.fw_x = 4.0;
+            area_gate.fw_y = 4.0;
+            Check(imageloader::view_compose::Supported(area_gate, &gate_reason),
+                "AREA at a 4x4 footprint is accepted");
+
+            // The same frame shape, three times the taps: NEAREST would leave it
+            // on the CPU (262144 pixels do not pay for 17 MB of transfers), so the
+            // only thing that takes this frame is the AREA cost tier.
+            area_gate.filter = IVP_LOAD_FILTER_NEAREST;
+            area_gate.fw_x = 1.0;
+            area_gate.fw_y = 1.0;
+            const bool nearest_wants_it =
+                imageloader::view_compose::WorthIt(area_gate, 2048ull * 2048ull * 4ull);
+            area_gate.filter = IVP_LOAD_FILTER_AREA;
+            area_gate.fw_x = 4.0;
+            area_gate.fw_y = 4.0;
+            const bool area_wants_it =
+                imageloader::view_compose::WorthIt(area_gate, 2048ull * 2048ull * 4ull);
+            Check(!nearest_wants_it && area_wants_it,
+                "the AREA cost tier is what takes a shrinking frame, not the shape");
+        }
+
         // The alpha-weighted divide is the whole reason a hardware sampler cannot
         // do this kernel, so the comparison needs a source whose alpha actually
         // varies. A 3x1 RGBA PNG stretched to 512x512 spends 262144 output pixels

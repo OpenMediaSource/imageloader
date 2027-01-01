@@ -14,15 +14,18 @@
 // of its own, created on first use, dropped on device loss and re-created on the
 // next frame.
 //
-// What it claims is narrow on purpose: NEAREST and BILINEAR only, RGBA8 tiles
-// into an RGBA8 frame, one level, no adjacent-level blend. NEAREST is a pure
-// texel copy, so its output is asserted byte-identical to the CPU path. BILINEAR
-// is SampleGrid's four-tap alpha-weighted kernel, re-done in the shader because
-// a hardware sampler does not divide by Sum(w*a) and disagrees wherever tiles
-// are transparent; it is bit-exact wherever the sample lands on a texel centre
-// (the 1:1 pan, which is what AUTO picks bilinear for) and within one code value
-// elsewhere, the residue of double on the CPU against float on the GPU. AREA --
-// the box filter AUTO picks for shrinking -- stays on the CPU.
+// What it claims is narrow on purpose: NEAREST, BILINEAR and AREA only, RGBA8
+// tiles into an RGBA8 frame, one level, no adjacent-level blend. NEAREST is a
+// pure texel copy, so its output is asserted byte-identical to the CPU path.
+// BILINEAR is SampleGrid's four-tap alpha-weighted kernel, re-done in the shader
+// because a hardware sampler does not divide by Sum(w*a) and disagrees wherever
+// tiles are transparent; it is bit-exact wherever the sample lands on a texel
+// centre (the 1:1 pan, which is what AUTO picks bilinear for) and within one code
+// value elsewhere, the residue of double on the CPU against float on the GPU.
+// AREA is SampleArea's weighted box for shrinking, including its covered-fraction
+// alpha, and it carries a second gate: the CPU only takes the box path for a
+// footprint wider than one pixel and no wider than 32 taps, so the pass must
+// reject every other shape rather than compute a box the CPU would not have.
 //
 // And it is opt-in by measurement, not by default: a 1:1 4K view costs two
 // transfers (33 MB up, 33 MB back) that the CPU kernel never pays, so the pass

@@ -20,6 +20,7 @@
 
 #include "imageloader/loader_contract.h"
 #include "loader_session.h"
+#include "view_compose.h"
 
 namespace
 {
@@ -38,6 +39,12 @@ namespace
         bool keep = false;
         bool reuse = false;
         bool no_cache = false;
+        // The fixed compose item: the whole image shrunk into one frame, measured
+        // with the GPU sampler off and on. Opt-in, since it is the only item here
+        // that flips an env var mid-run.
+        bool compose = false;
+        uint32_t compose_width = 960;
+        uint32_t compose_height = 540;
         std::string file;
     };
 
@@ -343,6 +350,8 @@ namespace
             "  --dst WxH       on-screen viewport (default 1920x1080)\n"
             "  --seed N        viewport placement seed (default 1)\n"
             "  --budget MiB    CPU cache budget to request from the plugin\n"
+            "  --compose WxH   also measure the whole image shrunk to WxH, once\n"
+            "                  with the GPU sampler off and once with it on\n"
             "  --file PATH     image path (default: temp)\n"
             "  --reuse         keep an existing image at --file\n"
             "  --keep          keep the generated image\n"
@@ -437,6 +446,19 @@ namespace
             }
             else if (arg == "--reuse")
                 opts.reuse = true;
+            else if (arg == "--compose")
+            {
+                const char* value = next("--compose");
+                if (value == nullptr)
+                    return false;
+                if (std::sscanf(value, "%ux%u", &opts.compose_width,
+                        &opts.compose_height) != 2)
+                {
+                    std::printf("--compose expects WxH\n");
+                    return false;
+                }
+                opts.compose = true;
+            }
             else if (arg == "--keep")
                 opts.keep = true;
             else if (arg == "--no-cache")
@@ -452,6 +474,12 @@ namespace
             opts.dst_width == 0 || opts.dst_height == 0)
         {
             std::printf("image, tile and viewport sizes must be positive\n");
+            return false;
+        }
+        if (opts.compose &&
+            (opts.compose_width == 0 || opts.compose_height == 0))
+        {
+            std::printf("--compose sizes must be positive\n");
             return false;
         }
         return true;
@@ -632,6 +660,77 @@ int main(int argc, char** argv)
             std::printf("  view error: %s\n", result.error.c_str());
         if (!ok)
             ++failures;
+    }
+
+    // The fixed compose item (design §8.4.1): the whole image shrunk into one
+    // frame, once with the GPU sampler off and once with it on. Fixed rather than
+    // part of the random sweep so two runs are comparable, and meant for a source
+    // of at least 4K -- below that the CPU kernel is not the cost worth measuring.
+    if (opts.compose)
+    {
+        Options item = opts;
+        item.dst_width = opts.compose_width;
+        item.dst_height = opts.compose_height;
+        // No cache on either side, or the second run would sample the first one's
+        // viewport instead of doing the work again.
+        item.no_cache = true;
+        const double w = static_cast<double>(opts.width);
+        const double h = static_cast<double>(opts.height);
+        std::printf("\ncompose item: %ux%u -> %ux%u (whole image)\n", opts.width,
+            opts.height, item.dst_width, item.dst_height);
+
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "0");
+        std::vector<uint8_t> cpu_frame;
+        const ViewResult cpu_view =
+            RenderView(session, handle, item, 9201, 0.0, 0.0, w, h, cpu_frame);
+
+        // One warm frame pays for the device, the PSO and the D3DCompile; none of
+        // that belongs to the per-frame number.
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "1");
+        std::vector<uint8_t> warm_frame;
+        RenderView(session, handle, item, 9202, 0.0, 0.0, w, h, warm_frame);
+        const imageloader::view_compose::Stats before =
+            imageloader::view_compose::GetStats();
+        std::vector<uint8_t> gpu_frame;
+        const ViewResult gpu_view =
+            RenderView(session, handle, item, 9203, 0.0, 0.0, w, h, gpu_frame);
+        const imageloader::view_compose::Stats after =
+            imageloader::view_compose::GetStats();
+        _putenv_s("IMAGELOADER_D3D12_GPU_VIEW", "");
+
+        int worst = 0;
+        size_t differing = 0;
+        if (cpu_view.status == IVP_STATUS_OK &&
+            gpu_view.status == IVP_STATUS_OK &&
+            !cpu_frame.empty() && cpu_frame.size() == gpu_frame.size())
+        {
+            for (size_t i = 0; i < cpu_frame.size(); ++i)
+            {
+                const int step = std::abs(static_cast<int>(cpu_frame[i]) -
+                    static_cast<int>(gpu_frame[i]));
+                if (step != 0)
+                    ++differing;
+                worst = std::max(worst, step);
+            }
+        }
+        else
+        {
+            ++failures;
+            worst = -1;
+            if (!cpu_view.error.empty() || !gpu_view.error.empty())
+            {
+                std::printf("  view error: %s%s\n", cpu_view.error.c_str(),
+                    gpu_view.error.c_str());
+            }
+        }
+        std::printf("  cpu kernel      %8.2f ms\n", 
+            static_cast<double>(cpu_view.micros) / 1000.0);
+        std::printf("  gpu compose     %8.2f ms (%llu frames, %llu fallbacks%s%s)\n",
+            static_cast<double>(gpu_view.micros) / 1000.0,
+            static_cast<unsigned long long>(after.frames - before.frames),
+            static_cast<unsigned long long>(after.fallbacks - before.fallbacks),
+            after.error.empty() ? "" : ", ", after.error.c_str());
+        std::printf("  worst / differ  %8d / %zu bytes\n", worst, differing);
     }
 
     {
